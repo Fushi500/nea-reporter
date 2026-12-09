@@ -1,8 +1,314 @@
 @import "tailwindcss";
 
+:root {
+  --bg: #ffffff;
+  --surface: #f5f5f7;
+  --surface-warm: #fbfbfd;
+
+  --fg: #1d1d1f;
+  --fg-2: #424245;
+  --muted: #6e6e73;
+  --meta: #86868b;
+
+  --border: #d2d2d7;
+  --border-soft: #e8e8ed;
+
+  --accent: #0071e3;
+  --accent-on: #ffffff;
+  --accent-hover: #0077ed;
+  --accent-active: #0066cc;
+
+  --success: #16a34a;
+  --warn: #eab308;
+  --danger: #dc2626;
+
+  --font-display:
+    "SF Pro Display", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --font-body:
+    "SF Pro Text", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --font-mono:
+    "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+
+  --elev-raised: 0 12px 32px rgba(0, 0, 0, 0.08);
+  --focus-ring: 0 0 0 4px color-mix(in oklab, var(--accent), transparent 65%);
+
+  /* Derived clinical data palette */
+  --tone-oa: var(--danger);
+  --tone-oh: color-mix(in oklab, var(--warn), var(--danger) 48%);
+  --tone-ca: var(--accent);
+  --tone-ch: color-mix(in oklab, var(--accent), var(--success) 54%);
+  --tone-rera: #0d9488;
+  --tone-fl: #059669;
+  --tone-snore: #7c3aed;
+
+  --tone-ok-ink: color-mix(in oklab, var(--success), var(--fg) 30%);
+  --tone-warn-ink: color-mix(in oklab, var(--warn), var(--fg) 48%);
+  --tone-bad-ink: color-mix(in oklab, var(--danger), var(--fg) 18%);
+  --tone-ch-ink: color-mix(in oklab, var(--accent), var(--success) 54%);
+}
+
 @layer base {
+  html,
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    background-color: var(--surface);
+    color: var(--fg);
+    font-family: var(--font-body);
+    letter-spacing: -0.011em;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+    letter-spacing: -0.015em;
+  }
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clinical pills */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 980px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: currentColor;
+  flex: none;
+}
+
+.pill-ok {
+  color: var(--tone-ok-ink);
+  background: color-mix(in oklab, var(--success), transparent 88%);
+}
+
+.pill-warn {
+  color: var(--tone-warn-ink);
+  background: color-mix(in oklab, var(--warn), transparent 82%);
+}
+
+.pill-bad {
+  color: var(--tone-bad-ink);
+  background: color-mix(in oklab, var(--danger), transparent 88%);
+}
+
+.pill-neutral {
+  color: var(--fg-2);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+}
+
+.pill-accent {
+  color: var(--accent-active);
+  background: color-mix(in oklab, var(--accent), transparent 90%);
+}
+
+/* Scored event tags */
+.ev-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+}
+
+.ev-OA {
+  color: var(--tone-bad-ink);
+  background: color-mix(in oklab, var(--tone-oa), transparent 88%);
+}
+
+.ev-OH {
+  color: var(--tone-warn-ink);
+  background: color-mix(in oklab, var(--tone-oh), transparent 86%);
+}
+
+.ev-CA {
+  color: var(--accent-active);
+  background: color-mix(in oklab, var(--tone-ca), transparent 89%);
+}
+
+.ev-CH {
+  color: var(--tone-ch-ink);
+  background: color-mix(in oklab, var(--tone-ch), transparent 88%);
+}
+
+.ev-RERA {
+  color: #0f766e;
+  background: color-mix(in oklab, var(--tone-rera), transparent 86%);
+}
+
+.ev-FL {
+  color: #047857;
+  background: color-mix(in oklab, var(--tone-fl), transparent 86%);
+}
+
+.ev-SNORE {
+  color: #6d28d9;
+  background: color-mix(in oklab, var(--tone-snore), transparent 88%);
+}
+
+/* Frosted header & cards */
+.app-header-frosted {
+  background: color-mix(in oklab, var(--bg), transparent 16%);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.panel-card {
+  background: var(--bg);
+  border: 1px solid var(--border-soft);
+  border-radius: 18px;
+}
+
+.setting-cell {
+  background: var(--surface-warm);
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  padding: 12px;
+}
+
+/* Segmented controls */
+.seg-shell {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: 980px;
+  gap: 2px;
+}
+
+.seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 7px 15px;
+  border-radius: 980px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition:
+    background-color 150ms cubic-bezier(0.28, 0, 0.22, 1),
+    color 150ms cubic-bezier(0.28, 0, 0.22, 1),
+    box-shadow 150ms cubic-bezier(0.28, 0, 0.22, 1);
+}
+
+.seg-btn:hover {
+  color: var(--fg);
+}
+
+.seg-btn[aria-selected="true"] {
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.08),
+    0 0 0 1px var(--border-soft);
+}
+
+.preset-shell {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.preset-pill {
+  border: 0;
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 150ms cubic-bezier(0.28, 0, 0.22, 1),
+    color 150ms cubic-bezier(0.28, 0, 0.22, 1);
+}
+
+.preset-pill:hover {
+  color: var(--fg);
+}
+
+.preset-pill[aria-pressed="true"] {
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.filter-chip {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg-2);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 980px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 150ms cubic-bezier(0.28, 0, 0.22, 1),
+    border-color 150ms cubic-bezier(0.28, 0, 0.22, 1),
+    color 150ms cubic-bezier(0.28, 0, 0.22, 1);
+}
+
+.filter-chip:hover {
+  border-color: var(--meta);
+  color: var(--fg);
+}
+
+.filter-chip[aria-pressed="true"] {
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }
 
@@ -14,7 +320,8 @@
 
   body {
     background: #ffffff !important;
-    color: #0f172a !important;
+    color: #1d1d1f !important;
+    font-size: 12px;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
@@ -35,5 +342,12 @@
   .print-page-break {
     break-before: page;
     page-break-before: always;
+  }
+
+  .report-print-input {
+    border-color: transparent !important;
+    padding-left: 0 !important;
+    background: transparent !important;
+    resize: none !important;
   }
 }

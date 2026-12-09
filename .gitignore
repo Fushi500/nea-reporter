@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# Node / Web UI
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+
+# Local CPAP medical data, SQLite DBs, raw captures, CSV exports (NEVER commit!)
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.jsonl
+ble_sync_*.json
+SEFAM_Nea_CSV*/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

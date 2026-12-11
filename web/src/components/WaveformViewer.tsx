@@ -1,1389 +1,825 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Activity, ChevronLeft, ChevronRight, RotateCcw } from "lucide-react";
 import { fetchSessionDetail, fetchWaveforms, formatHours, formatNum } from "../api";
 import type {
-  RespiratoryEvent,
   SessionDetailResponse,
   SessionRecord,
+  SessionSlice,
   WaveformResponse,
   WaveformTrack,
 } from "../types";
+import { sourceLabel } from "../therapy";
+import "./WaveformViewer.css";
 
 interface WaveformViewerProps {
   sessions: SessionRecord[];
   selectedSessionId: number | null;
   onSelectSession: (id: number) => void;
+  demo?: boolean;
 }
 
-type EventFilter = "ALL" | "OA" | "CA" | "OH" | "CH" | "OTHER";
+interface WindowRange {
+  start: number;
+  end: number;
+}
 
-interface EventMeta {
+interface Marker extends WindowRange {
+  id: number;
+  type: string;
+  ahi: boolean;
+  count: number;
+  duration: number | null;
+}
+
+interface Series {
   name: string;
   color: string;
-  tagClass: string;
+  track?: WaveformTrack;
 }
 
-const EVENT_META: Record<string, EventMeta> = {
-  OA: { name: "Obstructive Apnea", color: "#dc2626", tagClass: "ev-OA" },
-  OH: { name: "Obstructive Hypopnea", color: "#d97706", tagClass: "ev-OH" },
-  CA: { name: "Central Apnea", color: "#0071e3", tagClass: "ev-CA" },
-  CH: { name: "Central Hypopnea", color: "#0d9488", tagClass: "ev-CH" },
-  RERA: { name: "RERA", color: "#0f766e", tagClass: "ev-RERA" },
-  FL: { name: "Flow Limitation", color: "#059669", tagClass: "ev-FL" },
-  SNORE: { name: "Snore", color: "#7c3aed", tagClass: "ev-SNORE" },
-};
-
+const MINUTE = 60_000;
+const LEFT = 40;
+const RIGHT = 12;
 const ZOOM_PRESETS = [
-  { id: "10s", label: "10s", ms: 10_000 },
-  { id: "15s", label: "15s", ms: 15_000 },
-  { id: "1m", label: "1m", ms: 60_000 },
-  { id: "5m", label: "5m", ms: 5 * 60_000 },
-  { id: "30m", label: "30m", ms: 30 * 60_000 },
-  { id: "2h", label: "2h", ms: 2 * 3600_000 },
-  { id: "full", label: "Full Session", ms: 0 },
+  ["10s", 10_000], ["15s", 15_000], ["1m", MINUTE], ["5m", 5 * MINUTE],
+  ["15m", 15 * MINUTE], ["30m", 30 * MINUTE], ["2h", 120 * MINUTE],
 ] as const;
+const EVENTS = new Map([
+  ["OA", { name: "Obstructive apnea", color: "#b53952" }],
+  ["CA", { name: "Central apnea", color: "#4754be" }],
+  ["OH", { name: "Obstructive hypopnea", color: "#a65b09" }],
+  ["CH", { name: "Central hypopnea", color: "#087a78" }],
+  ["SNORE", { name: "Snore", color: "#7143aa" }],
+  ["FL", { name: "Flow limitation", color: "#117254" }],
+  ["RERA", { name: "Respiratory effort-related arousal", color: "#12658c" }],
+]);
 
-const TRACK_PAD = { top: 20, right: 16, bottom: 24, left: 48 };
+function eventInfo(type: string) {
+  return EVENTS.get(type) ?? { name: type, color: "#53627b" };
+}
 
-function fmtClock(ms: number, includeSeconds: boolean): string {
+function clock(ms: number, seconds = false): string {
+  // Both importers store the wall clock in the local timezone of the importing computer.
   const d = new Date(ms);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  if (!includeSeconds) return `${hh}:${mm}`;
-  const ss = String(d.getSeconds()).padStart(2, "0");
-  return `${hh}:${mm}:${ss}`;
+  const parts = [d.getHours(), d.getMinutes()];
+  if (seconds) parts.push(d.getSeconds());
+  return parts.map((p) => String(p).padStart(2, "0")).join(":");
 }
 
-function fmtOffset(offsetMs: number): string {
-  const totalSec = Math.max(0, Math.round(offsetMs / 1000));
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  return `+${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
+function minuteStart(ms: number, start: number) {
+  return start + Math.floor((ms - start) / MINUTE) * MINUTE;
 }
 
-function ahiPillClass(ahi: number): string {
-  if (ahi < 5) return "pill-ok";
-  if (ahi < 15) return "pill-warn";
-  return "pill-bad";
-}
-
-function sampleTrackAt(track: WaveformTrack | undefined, timeMs: number): number | null {
-  if (!track || track.mode === "empty" || track.count === 0) return null;
-  const idx = Math.round((timeMs - track.start_ms) / track.step_ms);
-  if (idx < 0 || idx >= track.count) return null;
-  if (track.mode === "raw") return track.values[idx] ?? null;
-  return track.avg[idx] ?? null;
-}
-
-function computeTrackBounds(
-  track: WaveformTrack | undefined,
-  vStart: number,
-  vEnd: number,
-): { min: number; max: number } | null {
-  if (!track || track.mode === "empty" || track.count === 0) return null;
-  let mn = Infinity;
-  let mx = -Infinity;
-  const i0 = Math.max(0, Math.floor((vStart - track.start_ms) / track.step_ms) - 1);
-  const i1 = Math.min(track.count - 1, Math.ceil((vEnd - track.start_ms) / track.step_ms) + 1);
-  if (track.mode === "raw") {
-    for (let i = i0; i <= i1; i++) {
-      const v = track.values[i];
-      if (v != null && Number.isFinite(v)) {
-        if (v < mn) mn = v;
-        if (v > mx) mx = v;
-      }
+function sessionMarkers({ events, session }: SessionDetailResponse): Marker[] {
+  const ble = session.source_type === "ble";
+  const grouped = new Map<string, Marker>();
+  for (const event of events) {
+    // BLE stores counts per minute. Older imports assigned artificial offsets and durations.
+    const start = ble ? minuteStart(event.start_ms, session.start_time_ms) : event.start_ms;
+    const key = ble ? `${start}-${event.event_type}` : String(event.id);
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.count++;
+      continue;
     }
-  } else {
-    for (let i = i0; i <= i1; i++) {
-      const lo = track.min[i];
-      const hi = track.max[i];
-      if (lo != null && Number.isFinite(lo) && lo < mn) mn = lo;
-      if (hi != null && Number.isFinite(hi) && hi > mx) mx = hi;
-    }
-  }
-  if (!Number.isFinite(mn) || !Number.isFinite(mx)) return null;
-  return { min: mn, max: mx };
-}
-
-function niceAxisTicks(yMin: number, yMax: number, count = 5): number[] {
-  const span = Math.max(0.5, yMax - yMin);
-  const rough = span / Math.max(1, count - 1);
-  const mag = Math.pow(10, Math.floor(Math.log10(rough)));
-  const norm = rough / mag;
-  const step = norm <= 1.2 ? mag : norm <= 2.5 ? 2 * mag : norm <= 5 ? 5 * mag : 10 * mag;
-  const start = Math.ceil(yMin / step) * step;
-  const ticks: number[] = [];
-  for (let v = start; v <= yMax + 1e-6; v += step) {
-    ticks.push(Number(v.toFixed(1)));
-  }
-  return ticks;
-}
-
-export function WaveformViewer({ sessions, selectedSessionId, onSelectSession }: WaveformViewerProps) {
-  const wfSessions = useMemo(() => sessions.filter((s) => s.has_waveforms === 1), [sessions]);
-  const activeId = selectedSessionId ?? wfSessions[0]?.id ?? null;
-  const activeIdx = useMemo(
-    () => wfSessions.findIndex((s) => s.id === activeId),
-    [wfSessions, activeId],
-  );
-
-  const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
-  const [wfData, setWfData] = useState<WaveformResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [eventFilter, setEventFilter] = useState<EventFilter>("ALL");
-  const [selectedEventId, setSelectedEventId] = useState<number | null>(null);
-  const [viewRange, setViewRange] = useState<[number, number] | null>(null);
-  const [hoverMs, setHoverMs] = useState<number | null>(null);
-  const [trackWidth, setTrackWidth] = useState(840);
-
-  const tracksWrapRef = useRef<HTMLDivElement | null>(null);
-  const minimapRef = useRef<HTMLCanvasElement | null>(null);
-  const flowCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const pressCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const leakCanvasRef = useRef<HTMLCanvasElement | null>(null);
-
-  const dragRef = useRef<{ active: boolean; startX: number; origStart: number; origEnd: number }>({
-    active: false,
-    startX: 0,
-    origStart: 0,
-    origEnd: 0,
-  });
-  const minimapDragRef = useRef(false);
-  const abortRef = useRef<AbortController | null>(null);
-  const fetchTimerRef = useRef<number | null>(null);
-
-  // Keep latest viewRange & detail in refs for non-passive wheel listeners
-  const viewRangeRef = useRef<[number, number] | null>(null);
-  viewRangeRef.current = viewRange;
-
-  // Observe container width for crisp HiDPI rendering
-  useEffect(() => {
-    const el = tracksWrapRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      const w = Math.floor(entries[0]?.contentRect.width ?? 840);
-      if (w > 220) setTrackWidth(w);
+    grouped.set(key, {
+      id: event.id,
+      type: event.event_type,
+      ahi: event.counts_for_ahi === 1,
+      start,
+      end: ble ? Math.min(start + MINUTE, session.end_time_ms) : event.end_ms,
+      count: 1,
+      duration: !ble && event.duration_sec > 0 ? event.duration_sec : null,
     });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  }
+  return [...grouped.values()].sort((a, b) => a.start - b.start);
+}
 
-  // Load session metadata + initial full-night waveform overview
-  useEffect(() => {
-    if (activeId == null) {
-      setDetail(null);
-      setWfData(null);
-      setViewRange(null);
-      setSelectedEventId(null);
-      return;
+function sampleAt(track: WaveformTrack | undefined, ms: number) {
+  if (!track || track.mode === "empty") return null;
+  const offset = (ms - track.start_ms) / track.step_ms;
+  if (offset < 0 || offset >= track.count) return null;
+  // Envelopes and BLE minutes describe intervals. Never advance to the next interval early.
+  if (track.mode === "envelope") return track.avg[Math.floor(offset)] ?? null;
+  const idx = track.step_ms >= MINUTE ? Math.floor(offset) : Math.min(Math.round(offset), track.count - 1);
+  return track.values[idx] ?? null;
+}
+
+function resolution(track: WaveformTrack | undefined) {
+  if (!track || track.mode === "empty") return "No samples";
+  if (track.mode === "envelope") return `${track.step_ms / 1000}s min / max / mean`;
+  return track.step_ms === MINUTE ? "1 min" : `${track.sample_rate_hz} Hz`;
+}
+
+function clamp(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function visibleIndices(track: Exclude<WaveformTrack, { mode: "empty" }>, view: WindowRange) {
+  return [
+    Math.max(0, Math.floor((view.start - track.start_ms) / track.step_ms)),
+    Math.min(track.count - 1, Math.ceil((view.end - track.start_ms) / track.step_ms)),
+  ];
+}
+
+function scaleFor(series: Series[], view: WindowRange, kind: string) {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (const { track } of series) {
+    if (!track || track.mode === "empty") continue;
+    const [first, last] = visibleIndices(track, view);
+    for (let i = first; i <= last; i++) {
+      const min = track.mode === "raw" ? track.values[i] : track.min[i];
+      const max = track.mode === "raw" ? track.values[i] : track.max[i];
+      if (min != null) lo = Math.min(lo, min);
+      if (max != null) hi = Math.max(hi, max);
     }
-    let cancelled = false;
-    setLoading(true);
-    setHoverMs(null);
-    setEventFilter("ALL");
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  if (kind === "flow") {
+    hi = Math.max(Math.abs(lo), Math.abs(hi), 10);
+    lo = -hi;
+  } else if (kind === "leak") {
+    lo = 0;
+    hi = Math.max(hi, 4);
+  } else {
+    lo = Math.max(0, lo - 0.5);
+    hi += 0.5;
+  }
+  const rough = (hi - lo) / 4;
+  const magnitude = 10 ** Math.floor(Math.log10(rough));
+  const step = ([1, 2, 2.5, 5, 10].find((v) => v * magnitude >= rough) ?? 10) * magnitude;
+  return { min: Math.floor(lo / step) * step, max: Math.ceil(hi / step) * step, step };
+}
 
-    fetchSessionDetail(activeId)
-      .then((res) => {
-        if (cancelled) return;
-        setDetail(res);
-        const s = res.session.start_time_ms;
-        const e = res.session.end_time_ms;
-        setViewRange([s, e]);
-        const firstAhi = res.events.find((ev) => ev.counts_for_ahi === 1);
-        setSelectedEventId(firstAhi?.id ?? res.events[0]?.id ?? null);
-        return fetchWaveforms(activeId, s, e, 2200);
-      })
-      .then((wf) => {
-        if (!cancelled && wf) setWfData(wf);
-      })
-      .catch(() => {
-        if (!cancelled) setWfData(null);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+function contextFor(canvas: HTMLCanvasElement) {
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.round(width * dpr)) canvas.width = Math.round(width * dpr);
+  if (canvas.height !== Math.round(height * dpr)) canvas.height = Math.round(height * dpr);
+  const ctx = canvas.getContext("2d");
+  if (!ctx || !width || !height) return null;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  return { ctx, width, height };
+}
 
-    return () => {
-      cancelled = true;
-    };
-  }, [activeId]);
-
-  // Debounced LOD refinement fetch when zooming/panning
-  const requestRefinedData = useCallback(
-    (sid: number, sMs: number, eMs: number, sessStart: number, sessEnd: number) => {
-      if (fetchTimerRef.current != null) window.clearTimeout(fetchTimerRef.current);
-      fetchTimerRef.current = window.setTimeout(() => {
-        abortRef.current?.abort();
-        const ctrl = new AbortController();
-        abortRef.current = ctrl;
-        const span = eMs - sMs;
-        const pad = span * 0.35;
-        const fetchS = Math.max(sessStart, sMs - pad);
-        const fetchE = Math.min(sessEnd, eMs + pad);
-        fetchWaveforms(sid, fetchS, fetchE, Math.max(1600, trackWidth * 2), ctrl.signal)
-          .then((res) => setWfData(res))
-          .catch((err) => {
-            if (err instanceof DOMException && err.name === "AbortError") return;
-          });
-      }, 70);
-    },
-    [trackWidth],
-  );
-
-  const clampAndSetView = useCallback(
-    (nextS: number, nextE: number) => {
-      if (!detail || activeId == null) return;
-      const sessS = detail.session.start_time_ms;
-      const sessE = detail.session.end_time_ms;
-      const totalSpan = Math.max(10_000, sessE - sessS);
-      const minSpan = 10_000;
-      const span = Math.max(minSpan, Math.min(totalSpan, nextE - nextS));
-      let s = nextS;
-      let e = s + span;
-      if (s < sessS) {
-        s = sessS;
-        e = sessS + span;
+function plotSeries(
+  ctx: CanvasRenderingContext2D,
+  { track, color }: Series,
+  view: WindowRange,
+  x: (ms: number) => number,
+  y: (value: number) => number,
+) {
+  if (!track || track.mode === "empty") return;
+  const [first, last] = visibleIndices(track, view);
+  const step = x(track.start_ms + track.step_ms) - x(track.start_ms);
+  ctx.fillStyle = ctx.strokeStyle = color;
+  ctx.lineWidth = 1.65;
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  let connected = false;
+  for (let i = first; i <= last; i++) {
+    const value = track.mode === "raw" ? track.values[i] : track.avg[i];
+    if (value == null) {
+      connected = false;
+      continue;
+    }
+    const px = x(track.start_ms + i * track.step_ms);
+    const py = y(value);
+    if (track.mode === "envelope") {
+      const min = track.min[i];
+      const max = track.max[i];
+      if (min != null && max != null) {
+        ctx.globalAlpha = 0.25;
+        ctx.fillRect(px, y(max), Math.max(1, step), Math.max(1, y(min) - y(max)));
+        ctx.globalAlpha = 1;
       }
-      if (e > sessE) {
-        e = sessE;
-        s = Math.max(sessS, sessE - span);
-      }
-      setViewRange([s, e]);
-      requestRefinedData(activeId, s, e, sessS, sessE);
-    },
-    [activeId, detail, requestRefinedData],
-  );
+    }
+    if (connected) ctx.lineTo(px, py);
+    else ctx.moveTo(px, py);
+    if (track.step_ms >= MINUTE || track.mode === "envelope") {
+      ctx.lineTo(px + step, py);
+    } else if (step > 6 || !connected) {
+      ctx.fillRect(px - 1.5, py - 1.5, 3, 3);
+    }
+    connected = true;
+  }
+  ctx.stroke();
+}
 
-  // Attach non-passive wheel zoom/pan listeners to all 3 track canvases
+interface Plot {
+  kind: "flow" | "pressure" | "leak";
+  title: string;
+  unit: string;
+  series: Series[];
+}
+
+interface Overlay {
+  markers: Marker[];
+  selected: number | null;
+  gaps: SessionSlice[];
+  ble: boolean;
+}
+
+function paintOverlay(
+  ctx: CanvasRenderingContext2D, overlay: Overlay, view: WindowRange, x: (ms: number) => number,
+  top: number, bottom: number, labels: boolean,
+) {
+  const { gaps, markers, selected, ble } = overlay;
+  const left = x(view.start);
+  const right = x(view.end);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, 0, right - left, bottom);
+  ctx.clip();
+  ctx.fillStyle = "#64748b24";
+  for (const gap of gaps) {
+    ctx.fillRect(x(gap.start_ms), top, x(gap.end_ms) - x(gap.start_ms), bottom - top);
+  }
+  let badgeRight = -Infinity;
+  const current = selected == null ? undefined : markers.find((m) => m.id === selected);
+  ctx.font = "600 11px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const event of markers) {
+    const active = event.id === selected;
+    if (!event.ahi && !active) continue;
+    if (event.end < view.start || event.start > view.end || (ble && (event.end === view.start || event.start === view.end))) continue;
+    const { color } = eventInfo(event.type);
+    const x1 = x(event.start);
+    const x2 = x(event.end);
+    ctx.strokeStyle = ctx.fillStyle = color;
+    if (x2 > x1) {
+      ctx.globalAlpha = active ? 0.21 : 0.10;
+      ctx.fillRect(x1, top, x2 - x1, bottom - top);
+      ctx.globalAlpha = 1;
+    }
+    ctx.lineWidth = active ? 2.5 : 1.4;
+    ctx.setLineDash(!ble && !event.duration ? [3, 3] : []);
+    ctx.beginPath();
+    ctx.moveTo(x1, top);
+    ctx.lineTo(x1, bottom);
+    ctx.stroke();
+    if (!labels && !(active && top > 16)) continue;
+    const label = event.count > 1 ? `${event.type} ×${event.count}` : event.type;
+    const width = ctx.measureText(label).width + 10;
+    const bx = clamp(x1 - width / 2, left, right - width);
+    if (bx < badgeRight + 3) continue;
+    if (!active && current && current.start >= view.start && current.start < view.end
+      && Math.abs(x(current.start) - (bx + width / 2)) < width / 2 + 32) continue;
+    ctx.beginPath();
+    ctx.roundRect(bx, 1, width, 16, 4);
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.fillText(label, bx + width / 2, 9);
+    badgeRight = bx + width;
+  }
+  ctx.restore();
+}
+
+function paintTrack(
+  canvas: HTMLCanvasElement, plot: Plot, overlay: Overlay, view: WindowRange, cursor: number | null, labels: boolean,
+) {
+  const surface = contextFor(canvas);
+  if (!surface) return;
+  const { ctx, width, height } = surface;
+  const top = 23;
+  const bottom = height - 23;
+  const right = width - RIGHT;
+  const span = view.end - view.start;
+  const x = (ms: number) => LEFT + ((ms - view.start) / span) * (right - LEFT);
+  const scale = scaleFor(plot.series, view, plot.kind);
+  ctx.font = "11px ui-monospace, monospace";
+  ctx.fillStyle = "#55647a";
+  const seconds = !overlay.ble && span < 10 * MINUTE;
+  const maxTicks = overlay.ble ? clamp(Math.floor(span / MINUTE), 1, 7) : 7;
+  const count = clamp(Math.floor((right - LEFT) / (seconds ? 105 : 76)), 1, maxTicks);
+  for (let i = 0; i <= count; i++) {
+    const t = view.start + (span * i) / count;
+    ctx.fillStyle = "#edf0f5";
+    ctx.fillRect(Math.round(x(t)), top, 1, bottom - top);
+    ctx.fillStyle = "#55647a";
+    ctx.textAlign = i === 0 ? "left" : i === count ? "right" : "center";
+    ctx.fillText(clock(t, seconds), x(t), bottom + 16);
+  }
+
+  if (scale) {
+    const { min, max, step } = scale;
+    const y = (v: number) => bottom - ((v - min) / (max - min)) * (bottom - top);
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (let v = min; v < max + step / 2; v += step) {
+      ctx.fillStyle = Math.abs(v) < 0.001 ? "#c2ccd9" : "#e4e9f1";
+      ctx.fillRect(LEFT, Math.round(y(v)), right - LEFT, 1);
+      ctx.fillStyle = "#55647a";
+      ctx.fillText(String(Number(v.toFixed(2))), LEFT - 7, y(v));
+    }
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(LEFT, top - 1, right - LEFT, bottom - top + 2);
+    ctx.clip();
+    for (const series of plot.series) plotSeries(ctx, series, view, x, y);
+    ctx.restore();
+
+    if (cursor != null) {
+      ctx.fillStyle = "#25335688";
+      ctx.fillRect(x(cursor), top, 1, bottom - top);
+      for (const { track, color } of plot.series) {
+        const value = sampleAt(track, cursor);
+        if (value == null) continue;
+        ctx.fillStyle = color;
+        ctx.strokeStyle = "white";
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.arc(x(cursor), y(value), 3.75, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+  }
+  paintOverlay(ctx, overlay, view, x, top, bottom, labels);
+  if (!scale && plot.series.some((s) => s.track)) {
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#55647a";
+    ctx.fillText("No samples in this interval", width / 2, height / 2, width - 18);
+  }
+}
+
+function paintTimeline(canvas: HTMLCanvasElement, overlay: Overlay, bounds: WindowRange, view: WindowRange) {
+  const surface = contextFor(canvas);
+  if (!surface) return;
+  const { ctx, width, height } = surface;
+  const x = (ms: number) => ((ms - bounds.start) / (bounds.end - bounds.start)) * width;
+  paintOverlay(ctx, overlay, bounds, x, 6, height - 6, false);
+  const boxWidth = Math.max(6, x(view.end) - x(view.start));
+  const left = clamp((x(view.start) + x(view.end) - boxWidth) / 2, 0, width - boxWidth);
+  ctx.fillStyle = "#5156c51a";
+  ctx.fillRect(left, 0, boxWidth, height);
+  ctx.strokeStyle = "#6254de";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(left + 1, 1, boxWidth - 2, height - 2);
+}
+
+function createPlots(channels: string[], data: WaveformResponse | null, ble: boolean, totalLeak: boolean) {
+  const plots: Plot[] = [];
+  const series = (name: string, key: string, color: string): Series => ({ name, color, track: data?.tracks[key] });
+  if (!ble && channels.includes("flow")) {
+    plots.push({ kind: "flow", title: "Airflow", unit: "L/min", series: [series("Flow", "flow", "#6254de")] });
+  }
+  const pressure: Series[] = [];
+  if (!ble && channels.includes("mask_pressure")) pressure.push(series("Mask", "mask_pressure", "#28385d"));
+  if (channels.includes("therapy_pressure")) {
+    pressure.push(series(ble ? "Pressure" : "Smoothed", "therapy_pressure", "#087d75"));
+  } else if (ble && channels.includes("mask_pressure")) {
+    pressure.push(series("Pressure", "mask_pressure", "#087d75"));
+  }
+  if (pressure.length) plots.push({ kind: "pressure", title: "Pressure", unit: "cmH₂O", series: pressure });
+  const leakChannel = totalLeak ? "leak_total" : "leak_unintentional";
+  if (channels.includes(leakChannel)) {
+    plots.push({
+      kind: "leak", title: totalLeak ? "Total leak" : "Unintentional leak", unit: "L/min",
+      series: [series("Leak", leakChannel, "#a45a0a")],
+    });
+  }
+  return plots;
+}
+
+function useSamples(id: number, start: number, end: number, width: number, demo: boolean, ble: boolean) {
+  const [data, setData] = useState<WaveformResponse | null>(null);
+  const [error, setError] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const [retry, setRetry] = useState(0);
+  const points = ble ? 12000 : clamp(width * 2, 1600, 12000);
+
   useEffect(() => {
-    const canvases = [flowCanvasRef.current, pressCanvasRef.current, leakCanvasRef.current].filter(
-      (c): c is HTMLCanvasElement => c != null,
-    );
-    if (!canvases.length || !detail) return;
-
-    const onWheel = (e: WheelEvent) => {
-      const vr = viewRangeRef.current;
-      if (!vr) return;
-      e.preventDefault();
-      const target = e.currentTarget as HTMLCanvasElement;
-      const rect = target.getBoundingClientRect();
-      const plotW = Math.max(1, rect.width - TRACK_PAD.left - TRACK_PAD.right);
-      const relX = Math.max(0, Math.min(1, (e.clientX - rect.left - TRACK_PAD.left) / plotW));
-      const [curS, curE] = vr;
-      const curSpan = curE - curS;
-      const anchorMs = curS + relX * curSpan;
-
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && !e.ctrlKey) {
-        const shift = (e.deltaX / plotW) * curSpan * 0.8;
-        clampAndSetView(curS + shift, curE + shift);
-        return;
+    const controller = new AbortController();
+    setBusy(true);
+    setError(false);
+    const timer = window.setTimeout(async () => {
+      try {
+        const next = await fetchWaveforms(id, start, end, points, controller.signal, demo);
+        if (next.session_id !== id) throw new Error("Session changed");
+        if (!controller.signal.aborted) setData(next);
+      } catch {
+        if (!controller.signal.aborted) {
+          setData(null);
+          setError(true);
+        }
+      } finally {
+        if (!controller.signal.aborted) setBusy(false);
       }
-      const zoomFactor = Math.exp(e.deltaY * 0.0022);
-      const nextSpan = curSpan * zoomFactor;
-      const nextS = anchorMs - relX * nextSpan;
-      clampAndSetView(nextS, nextS + nextSpan);
-    };
-
-    canvases.forEach((c) => c.addEventListener("wheel", onWheel, { passive: false }));
+    }, 60);
     return () => {
-      canvases.forEach((c) => c.removeEventListener("wheel", onWheel));
+      window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [detail, clampAndSetView]);
+  }, [demo, id, start, end, points, retry]);
 
-  // Event counts and filtered list
-  const eventCounts = useMemo(() => {
-    const counts = { ALL: 0, OA: 0, CA: 0, OH: 0, CH: 0, OTHER: 0 };
-    if (!detail) return counts;
-    for (const ev of detail.events) {
-      if (ev.counts_for_ahi === 1) {
-        counts.ALL += 1;
-        if (ev.event_type === "OA") counts.OA += 1;
-        else if (ev.event_type === "CA") counts.CA += 1;
-        else if (ev.event_type === "OH") counts.OH += 1;
-        else if (ev.event_type === "CH") counts.CH += 1;
-      } else {
-        counts.OTHER += 1;
-      }
+  return { data, busy, error, retry: () => setRetry((n) => n + 1) };
+}
+
+interface EventListProps {
+  markers: Marker[];
+  selected: number | null;
+  ble: boolean;
+  start: number;
+  onJump: (marker: Marker) => void;
+  hasAhi: boolean;
+}
+
+const EventList = memo(function EventList({ markers, selected, ble, start, onJump, hasAhi }: EventListProps) {
+  const [filter, setFilter] = useState(markers.some((m) => m.ahi) ? "AHI" : "Other");
+  const groups = useMemo(() => {
+    const counts = new Map([["AHI", 0], ["OA", 0], ["CA", 0], ["OH", 0], ["CH", 0], ["Other", 0]]);
+    for (const event of markers) {
+      const group = event.ahi ? "AHI" : "Other";
+      counts.set(group, (counts.get(group) ?? 0) + event.count);
+      if (event.ahi && counts.has(event.type)) counts.set(event.type, (counts.get(event.type) ?? 0) + event.count);
     }
     return counts;
-  }, [detail]);
-
-  const filteredEvents = useMemo(() => {
-    if (!detail) return [];
-    return detail.events.filter((ev) => {
-      if (eventFilter === "ALL") return ev.counts_for_ahi === 1;
-      if (eventFilter === "OTHER") return ev.counts_for_ahi === 0;
-      return ev.event_type === eventFilter;
-    });
-  }, [detail, eventFilter]);
-
-  const selectedEvent = useMemo(
-    () => detail?.events.find((e) => e.id === selectedEventId) ?? null,
-    [detail, selectedEventId],
+  }, [markers]);
+  const filtered = markers.filter((m) =>
+    filter === "AHI" ? m.ahi : filter === "Other" ? !m.ahi : m.type === filter,
   );
+  const current = markers.find((m) => m.id === selected);
+  const title = ble ? "Event minutes" : "Events";
+  return (
+    <aside className="wf-panel wf-events" aria-label="Respiratory events">
+      <h2>{title}</h2>
+      <p>{ble ? "Select a minute to inspect its readings. Exact event times and durations are unavailable." :
+        "Select an event to center the charts on it."}</p>
+      {!hasAhi && <p>AHI is unavailable for this recording.</p>}
+      {markers.length ? (
+        <>
+          <div className="wf-filters" role="group" aria-label="Filter events">
+            {[...groups].map(([group, count]) => (
+              <button
+                key={group} type="button" aria-pressed={group === filter}
+                disabled={!count && group !== filter}
+                title={EVENTS.get(group)?.name ?? (group === "AHI" ? "Events counted in AHI" : "Other markers")}
+                onClick={() => setFilter(group)}
+              >
+                {group === "AHI" ? "AHI events" : group} <span>{count}</span>
+              </button>
+            ))}
+          </div>
+          {current && (
+            <div className="wf-selected" role="status">
+              <strong>{eventInfo(current.type).name}</strong>
+              {ble
+                ? <span>Minute {1 + Math.floor((current.start - start) / MINUTE)} · {current.ahi ? `${current.count} recorded` : "Detected"}</span>
+                : current.duration != null
+                  ? <span>{clock(current.start, true)} – {clock(current.end, true)} · {current.duration.toFixed(1)} s</span>
+                  : <span>Marker at {clock(current.end, true)} · Duration unavailable</span>}
+            </div>
+          )}
+          <div className="wf-event-list" key={filter}>
+            {!filtered.length && <p>No events in this group.</p>}
+            {filtered.map((event) => {
+              const { color, name } = eventInfo(event.type);
+              const minute = 1 + Math.floor((event.start - start) / MINUTE);
+              const label = ble
+                ? (event.ahi ? `×${event.count}` : "Detected")
+                : event.duration != null ? `${event.duration.toFixed(1)} s` : "Marker";
+              return (
+                <button
+                  type="button" key={event.id} aria-current={event.id === selected}
+                  onClick={() => onJump(event)}
+                >
+                  <span className="wf-event-type" style={{ color }} title={name}>
+                    <span aria-hidden="true">{event.type}</span>
+                    <span className="wf-sr">{name}</span>
+                  </span>
+                  <span>{clock(event.start, !ble)}{ble && <small> · Min {minute}</small>}</span>
+                  <small>{label}</small>
+                </button>
+              );
+            })}
+          </div>
+        </>
+      ) : <p>No markers recorded for this session.</p>}
+    </aside>
+  );
+});
 
-  // Render Minimap + 3 Synchronized Track Canvases at 60fps
-  useEffect(() => {
-    if (!detail || !viewRange) return;
-    const rafId = window.requestAnimationFrame(() => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const [vStart, vEnd] = viewRange;
-      const vSpan = Math.max(1, vEnd - vStart);
-      const sessS = detail.session.start_time_ms;
-      const sessE = detail.session.end_time_ms;
-      const totalSpan = Math.max(1, sessE - sessS);
+function SessionPlots({ detail, demo }: { detail: SessionDetailResponse; demo: boolean }) {
+  const { session, available_channels: channels } = detail;
+  const ble = session.source_type === "ble";
+  const bounds = useMemo(() => ({ start: session.start_time_ms, end: session.end_time_ms }), [session]);
+  const full = bounds.end - bounds.start;
+  const minimum = Math.min(full, ble ? 5 * MINUTE : 10_000);
+  const [view, setView] = useState(bounds);
+  const span = view.end - view.start;
+  const [cursor, setCursor] = useState<number | null>(null);
+  const [selected, setSelected] = useState<number | null>(null);
+  const [width, setWidth] = useState(0);
+  const [totalLeak, setTotalLeak] = useState(!channels.includes("leak_unintentional"));
+  const viewer = useRef<HTMLDivElement>(null);
+  const timeline = useRef<HTMLCanvasElement>(null);
+  const tracks = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ startX: number; view: WindowRange } | null>(null);
+  const markers = useMemo(() => sessionMarkers(detail), [detail]);
+  const gaps = useMemo(() => detail.slices.filter((slice) => slice.status !== 1), [detail]);
+  const overlay = useMemo(() => ({ markers, gaps, ble, selected }), [markers, gaps, ble, selected]);
 
-      // ── 1. Draw Scrubbable Minimap ──
-      const mm = minimapRef.current;
-      if (mm) {
-        const mmW = Math.max(240, Math.floor(mm.parentElement?.clientWidth ?? trackWidth - 24));
-        const mmH = 46;
-        if (mm.width !== Math.floor(mmW * dpr) || mm.height !== Math.floor(mmH * dpr)) {
-          mm.width = Math.floor(mmW * dpr);
-          mm.height = Math.floor(mmH * dpr);
-        }
-        const mctx = mm.getContext("2d");
-        if (mctx) {
-          mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          mctx.fillStyle = "#f5f5f7";
-          mctx.fillRect(0, 0, mmW, mmH);
-          const mxOf = (t: number) => ((t - sessS) / totalSpan) * mmW;
+  // One minute per sample fits an entire Bluetooth session. SD zoom levels need fresh envelopes.
+  const pad = span * 0.3;
+  const samples = useSamples(
+    session.id, ble ? bounds.start : Math.max(bounds.start, Math.floor(view.start - pad)),
+    ble ? bounds.end : Math.min(bounds.end, Math.ceil(view.end + pad)), width, demo, ble,
+  );
+  const data = samples.data && samples.data.start_ms <= view.start && samples.data.end_ms >= view.end
+    ? samples.data : null;
+  const plots = useMemo(() => createPlots(channels, data, ble, totalLeak), [channels, data, ble, totalLeak]);
 
-          // Hour gridlines
-          mctx.strokeStyle = "#e8e8ed";
-          mctx.lineWidth = 1;
-          for (let sec = 3600; sec < totalSpan / 1000; sec += 3600) {
-            const x = Math.round(mxOf(sessS + sec * 1000)) + 0.5;
-            mctx.beginPath();
-            mctx.moveTo(x, 0);
-            mctx.lineTo(x, mmH);
-            mctx.stroke();
-          }
+  const setWindow = useCallback((center: number, duration: number, anchor = 0.5) => {
+    const length = clamp(Math.round(duration), minimum, full);
+    const start = clamp(Math.round(center - length * anchor), bounds.start, bounds.end - length);
+    setCursor(null);
+    setView((old) => old.start === start && old.end === start + length ? old : { start, end: start + length });
+  }, [bounds, full, minimum]);
 
-          // Blower-off spans
-          for (const sl of detail.slices) {
-            if (sl.status === 1) continue;
-            const x1 = mxOf(sl.start_ms);
-            const x2 = mxOf(sl.end_ms);
-            mctx.fillStyle = "rgba(29, 29, 31, 0.08)";
-            mctx.fillRect(x1, 0, Math.max(2, x2 - x1), mmH);
-          }
+  const jump = useCallback((event: Marker) => {
+    setSelected(event.id);
+    const duration = ble ? 15 * MINUTE : Math.max(MINUTE, event.end - event.start + 20_000);
+    setWindow((event.start + event.end) / 2, duration);
+    const element = viewer.current;
+    if (element && element.getBoundingClientRect().top < -120) element.scrollIntoView({ block: "start" });
+  }, [ble, setWindow]);
 
-          // Scored AHI event ticks
-          for (const ev of detail.events) {
-            if (ev.counts_for_ahi !== 1 && ev.id !== selectedEventId) continue;
-            const x = mxOf(ev.start_ms);
-            const meta = EVENT_META[ev.event_type] ?? EVENT_META.OA;
-            const isSel = ev.id === selectedEventId;
-            mctx.fillStyle = meta.color;
-            mctx.fillRect(x - (isSel ? 2 : 1), isSel ? 7 : 13, isSel ? 4 : 2, isSel ? mmH - 14 : mmH - 22);
-          }
+  useLayoutEffect(() => {
+    const panel = viewer.current;
+    if (!panel) return;
+    const observer = new ResizeObserver(() => setWidth(panel.clientWidth));
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, []);
 
-          // Active viewport box
-          const vx1 = mxOf(vStart);
-          const vx2 = mxOf(vEnd);
-          const vw = Math.max(10, vx2 - vx1);
-          const drawX = Math.min(mmW - vw, Math.max(0, vx1));
-          mctx.fillStyle = "rgba(0, 113, 227, 0.14)";
-          mctx.fillRect(drawX, 1, vw, mmH - 2);
-          mctx.strokeStyle = "#0071e3";
-          mctx.lineWidth = 1.75;
-          mctx.strokeRect(drawX + 0.5, 1.5, vw - 1, mmH - 3);
-        }
-      }
-
-      // ── Helper to draw any track canvas ──
-      const drawTrack = (
-        canvas: HTMLCanvasElement | null,
-        opts: {
-          height: number;
-          primary: WaveformTrack | undefined;
-          secondary?: WaveformTrack | undefined;
-          yMin: number;
-          yMax: number;
-          yTicks: number[];
-          zeroLine?: number | null;
-          strokeColor: string;
-          fillColor: string;
-          secondaryStroke?: string;
-          fillToZero?: boolean;
-          showEventBadges?: boolean;
-          thresholdValue?: number | null;
-          emptyMessage?: string;
-          sessionMedian?: number | null;
-        },
-      ) => {
-        if (!canvas) return;
-        const w = Math.max(260, trackWidth);
-        const h = opts.height;
-        if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-          canvas.width = Math.floor(w * dpr);
-          canvas.height = Math.floor(h * dpr);
-        }
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-        const cw = Math.max(1, w - TRACK_PAD.left - TRACK_PAD.right);
-        const ch = Math.max(1, h - TRACK_PAD.top - TRACK_PAD.bottom);
-        const xOf = (t: number) => TRACK_PAD.left + ((t - vStart) / vSpan) * cw;
-        const yOf = (val: number) => {
-          const clamped = Math.max(opts.yMin, Math.min(opts.yMax, val));
-          return TRACK_PAD.top + ch - ((clamped - opts.yMin) / Math.max(0.1, opts.yMax - opts.yMin)) * ch;
-        };
-
-        // White background
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(0, 0, w, h);
-
-        // Horizontal Y grid + labels
-        ctx.font = '11px "SF Mono", ui-monospace, Menlo, monospace';
-        ctx.textAlign = "right";
-        ctx.textBaseline = "middle";
-        for (const tv of opts.yTicks) {
-          if (tv < opts.yMin - 0.01 || tv > opts.yMax + 0.01) continue;
-          const y = Math.round(yOf(tv)) + 0.5;
-          const isZero = opts.zeroLine != null && tv === opts.zeroLine;
-          ctx.strokeStyle = isZero ? "#d2d2d7" : "#e8e8ed";
-          ctx.lineWidth = isZero ? 1.2 : 1;
-          ctx.beginPath();
-          ctx.moveTo(TRACK_PAD.left, y);
-          ctx.lineTo(w - TRACK_PAD.right, y);
-          ctx.stroke();
-
-          ctx.fillStyle = "#6e6e73";
-          ctx.fillText(String(tv), TRACK_PAD.left - 8, y);
-        }
-
-        // Optional clinical threshold line (e.g. 24 L/min large leak)
-        if (opts.thresholdValue != null && opts.thresholdValue >= opts.yMin && opts.thresholdValue <= opts.yMax) {
-          const ty = Math.round(yOf(opts.thresholdValue)) + 0.5;
-          ctx.save();
-          ctx.setLineDash([4, 4]);
-          ctx.strokeStyle = "#d97706";
-          ctx.lineWidth = 1.1;
-          ctx.beginPath();
-          ctx.moveTo(TRACK_PAD.left, ty);
-          ctx.lineTo(w - TRACK_PAD.right, ty);
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        // Vertical time ticks (5 evenly spaced)
-        const includeSec = vSpan <= 10 * 60_000;
-        const tickCount = Math.max(4, Math.min(6, Math.floor(cw / 120)));
-        ctx.textBaseline = "top";
-        for (let i = 0; i <= tickCount; i++) {
-          const t = vStart + (i / tickCount) * vSpan;
-          const x = Math.round(xOf(t)) + 0.5;
-          ctx.strokeStyle = "#f0f0f4";
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(x, TRACK_PAD.top);
-          ctx.lineTo(x, TRACK_PAD.top + ch);
-          ctx.stroke();
-
-          ctx.fillStyle = "#6e6e73";
-          if (i === 0) ctx.textAlign = "left";
-          else if (i === tickCount) ctx.textAlign = "right";
-          else ctx.textAlign = "center";
-          ctx.fillText(fmtClock(t, includeSec), x, TRACK_PAD.top + ch + 6);
-        }
-
-        // Blower-off shaded curtains
-        for (const sl of detail.slices) {
-          if (sl.status === 1) continue;
-          if (sl.end_ms < vStart || sl.start_ms > vEnd) continue;
-          const x1 = Math.max(TRACK_PAD.left, xOf(sl.start_ms));
-          const x2 = Math.min(w - TRACK_PAD.right, xOf(sl.end_ms));
-          ctx.fillStyle = "rgba(29, 29, 31, 0.05)";
-          ctx.fillRect(x1, TRACK_PAD.top, Math.max(2, x2 - x1), ch);
-        }
-
-        // Scored event markers & badges
-        const visibleEvents = detail.events.filter(
-          (ev) =>
-            (ev.counts_for_ahi === 1 || ev.id === selectedEventId) &&
-            Math.max(ev.end_ms, ev.start_ms) >= vStart - 1000 &&
-            ev.start_ms <= vEnd + 1000,
-        );
-        let lastBadgeRight = -Infinity;
-        for (const ev of visibleEvents) {
-          const meta = EVENT_META[ev.event_type] ?? EVENT_META.OA;
-          const x1 = Math.max(TRACK_PAD.left, xOf(ev.start_ms));
-          const x2 = Math.min(w - TRACK_PAD.right, xOf(Math.max(ev.end_ms, ev.start_ms)));
-          const isSel = ev.id === selectedEventId;
-
-          if (ev.duration_sec > 0 && x2 - x1 >= 2) {
-            ctx.save();
-            ctx.fillStyle = meta.color;
-            ctx.globalAlpha = isSel ? 0.18 : 0.09;
-            ctx.fillRect(x1, TRACK_PAD.top, x2 - x1, ch);
-            ctx.restore();
-          }
-
-          ctx.save();
-          ctx.strokeStyle = meta.color;
-          ctx.lineWidth = isSel ? 2 : 1.2;
-          ctx.setLineDash(ev.duration_sec > 0 ? [] : [3, 3]);
-          ctx.beginPath();
-          ctx.moveTo(x1, TRACK_PAD.top);
-          ctx.lineTo(x1, TRACK_PAD.top + ch);
-          ctx.stroke();
-          ctx.restore();
-
-          if (opts.showEventBadges && (vSpan <= 30 * 60_000 || isSel || visibleEvents.length <= 24)) {
-            const label = ev.duration_sec > 0 && vSpan <= 5 * 60_000 ? `${ev.event_type} ${ev.duration_sec.toFixed(0)}s` : ev.event_type;
-            ctx.font = '600 10px "SF Pro Text", -apple-system, sans-serif';
-            const tw = ctx.measureText(label).width + 10;
-            const bx = Math.min(w - TRACK_PAD.right - tw, Math.max(TRACK_PAD.left, x1 - tw / 2));
-            if (isSel || bx > lastBadgeRight + 3) {
-              ctx.fillStyle = meta.color;
-              ctx.beginPath();
-              ctx.roundRect(bx, 2, tw, 15, 4);
-              ctx.fill();
-              ctx.fillStyle = "#ffffff";
-              ctx.textAlign = "center";
-              ctx.textBaseline = "middle";
-              ctx.fillText(label, bx + tw / 2, 9.5);
-              lastBadgeRight = Math.max(lastBadgeRight, bx + tw);
-            }
-          }
-        }
-
-        // Plot signal helper
-        const renderSeries = (
-          track: WaveformTrack | undefined,
-          stroke: string,
-          fill: string,
-          lw: number,
-          fillBaseline: boolean,
-        ): boolean => {
-          if (!track || track.mode === "empty" || track.count === 0) return false;
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(TRACK_PAD.left, TRACK_PAD.top, cw, ch);
-          ctx.clip();
-
-          let drewAny = false;
-          if (track.mode === "raw") {
-            const i0 = Math.max(0, Math.floor((vStart - track.start_ms) / track.step_ms) - 2);
-            const i1 = Math.min(track.count - 1, Math.ceil((vEnd - track.start_ms) / track.step_ms) + 2);
-
-            if (fillBaseline) {
-              const baseY = yOf(opts.zeroLine ?? 0);
-              ctx.fillStyle = fill;
-              ctx.globalAlpha = 0.12;
-              ctx.beginPath();
-              let inSeg = false;
-              let segStartX = 0;
-              let lastX = 0;
-              for (let i = i0; i <= i1; i++) {
-                const val = track.values[i];
-                const t = track.start_ms + i * track.step_ms;
-                const x = xOf(t);
-                if (val != null) {
-                  if (!inSeg) {
-                    ctx.moveTo(x, baseY);
-                    segStartX = x;
-                    inSeg = true;
-                  }
-                  ctx.lineTo(x, yOf(val));
-                  lastX = x;
-                } else if (inSeg) {
-                  ctx.lineTo(lastX, baseY);
-                  ctx.lineTo(segStartX, baseY);
-                  ctx.closePath();
-                  inSeg = false;
-                }
-              }
-              if (inSeg) {
-                ctx.lineTo(lastX, baseY);
-                ctx.lineTo(segStartX, baseY);
-                ctx.closePath();
-              }
-              ctx.fill();
-              ctx.globalAlpha = 1;
-            }
-
-            ctx.strokeStyle = stroke;
-            ctx.lineWidth = lw;
-            ctx.lineJoin = "round";
-            ctx.beginPath();
-            let started = false;
-            for (let i = i0; i <= i1; i++) {
-              const val = track.values[i];
-              if (val == null) {
-                started = false;
-                continue;
-              }
-              const x = xOf(track.start_ms + i * track.step_ms);
-              const y = yOf(val);
-              if (!started) {
-                ctx.moveTo(x, y);
-                started = true;
-              } else {
-                ctx.lineTo(x, y);
-              }
-              drewAny = true;
-            }
-            ctx.stroke();
-
-            // Subtle sample dots on sparse 1 Hz signals when zoomed close
-            if (track.sample_rate_hz <= 1.0 && i1 - i0 <= 45) {
-              ctx.fillStyle = stroke;
-              for (let i = i0; i <= i1; i++) {
-                const val = track.values[i];
-                if (val == null) continue;
-                ctx.beginPath();
-                ctx.arc(xOf(track.start_ms + i * track.step_ms), yOf(val), 2.3, 0, Math.PI * 2);
-                ctx.fill();
-              }
-            }
-          } else {
-            // Envelope mode (min/max vertical bars + avg stroke)
-            const i0 = Math.max(0, Math.floor((vStart - track.start_ms) / track.step_ms) - 1);
-            const i1 = Math.min(track.count - 1, Math.ceil((vEnd - track.start_ms) / track.step_ms) + 1);
-            const pxW = Math.max(1.2, (track.step_ms / vSpan) * cw);
-            ctx.fillStyle = fill;
-            ctx.globalAlpha = 0.22;
-            for (let i = i0; i <= i1; i++) {
-              const mn = track.min[i];
-              const mx = track.max[i];
-              if (mn == null || mx == null) continue;
-              const x = xOf(track.start_ms + i * track.step_ms);
-              const yTop = yOf(mx);
-              const yBot = yOf(mn);
-              ctx.fillRect(x, yTop, pxW, Math.max(1.2, yBot - yTop));
-              drewAny = true;
-            }
-            ctx.globalAlpha = 1;
-
-            ctx.strokeStyle = stroke;
-            ctx.lineWidth = lw;
-            ctx.lineJoin = "round";
-            ctx.beginPath();
-            let started = false;
-            for (let i = i0; i <= i1; i++) {
-              const avg = track.avg[i];
-              if (avg == null) {
-                started = false;
-                continue;
-              }
-              const x = xOf(track.start_ms + i * track.step_ms);
-              const y = yOf(avg);
-              if (!started) {
-                ctx.moveTo(x, y);
-                started = true;
-              } else {
-                ctx.lineTo(x, y);
-              }
-              drewAny = true;
-            }
-            ctx.stroke();
-          }
-
-          ctx.restore();
-          return drewAny;
-        };
-
-        const drewSecondary = opts.secondary
-          ? renderSeries(opts.secondary, opts.secondaryStroke ?? "#0071e3", opts.secondaryStroke ?? "#0071e3", 1.35, false)
-          : false;
-        const drewPrimary = renderSeries(
-          opts.primary,
-          opts.strokeColor,
-          opts.fillColor,
-          1.75,
-          Boolean(opts.fillToZero),
-        );
-
-        if (!drewPrimary && !drewSecondary) {
-          if (opts.sessionMedian != null) {
-            const ym = yOf(opts.sessionMedian);
-            ctx.save();
-            ctx.strokeStyle = opts.strokeColor;
-            ctx.globalAlpha = 0.35;
-            ctx.setLineDash([5, 5]);
-            ctx.lineWidth = 1.4;
-            ctx.beginPath();
-            ctx.moveTo(TRACK_PAD.left, ym);
-            ctx.lineTo(w - TRACK_PAD.right, ym);
-            ctx.stroke();
-            ctx.restore();
-          }
-          if (opts.emptyMessage) {
-            ctx.font = '500 12px "SF Pro Text", -apple-system, sans-serif';
-            ctx.fillStyle = "#86868b";
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.fillText(opts.emptyMessage, TRACK_PAD.left + cw / 2, TRACK_PAD.top + ch / 2);
-          }
-        }
-
-        // Synchronized hover crosshair + dot
-        if (hoverMs != null && hoverMs >= vStart && hoverMs <= vEnd) {
-          const hx = Math.round(xOf(hoverMs)) + 0.5;
-          ctx.save();
-          ctx.strokeStyle = "#1d1d1f";
-          ctx.globalAlpha = 0.4;
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(hx, TRACK_PAD.top);
-          ctx.lineTo(hx, TRACK_PAD.top + ch);
-          ctx.stroke();
-          ctx.restore();
-
-          const val = sampleTrackAt(opts.primary, hoverMs) ?? sampleTrackAt(opts.secondary, hoverMs);
-          if (val != null) {
-            ctx.fillStyle = opts.strokeColor;
-            ctx.beginPath();
-            ctx.arc(hx, yOf(val), 4, 0, Math.PI * 2);
-            ctx.fill();
-            ctx.strokeStyle = "#ffffff";
-            ctx.lineWidth = 1.5;
-            ctx.stroke();
-          }
-        }
-      };
-
-      // Compute smart bounds for each track
-      const flowTrack = wfData?.tracks.flow;
-      const flowBounds = computeTrackBounds(flowTrack, vStart, vEnd);
-      const flowAbsMax = flowBounds
-        ? Math.max(28, Math.ceil(Math.max(Math.abs(flowBounds.min), Math.abs(flowBounds.max)) / 12) * 12)
-        : 36;
-      const flowMin = -flowAbsMax;
-      const flowMax = flowAbsMax;
-      const flowStep = flowAbsMax <= 36 ? 12 : flowAbsMax <= 60 ? 20 : 30;
-      const flowTicks: number[] = [];
-      for (let v = -flowAbsMax; v <= flowAbsMax; v += flowStep) flowTicks.push(v);
-
-      const maskPTrack = wfData?.tracks.mask_pressure;
-      const therPTrack = wfData?.tracks.therapy_pressure;
-      const pBounds1 = computeTrackBounds(maskPTrack, vStart, vEnd);
-      const pBounds2 = computeTrackBounds(therPTrack, vStart, vEnd);
-      const pRawMin = Math.min(
-        pBounds1?.min ?? Infinity,
-        pBounds2?.min ?? Infinity,
-        detail.session.pressure_min ?? 6,
-      );
-      const pRawMax = Math.max(
-        pBounds1?.max ?? -Infinity,
-        pBounds2?.max ?? -Infinity,
-        detail.session.pressure_max ?? 12,
-      );
-      const pMin = Number.isFinite(pRawMin) ? Math.max(2, Math.floor(pRawMin - 1)) : 4;
-      const pMax = Number.isFinite(pRawMax) ? Math.max(pMin + 4, Math.ceil(pRawMax + 1)) : 14;
-      const pTicks = niceAxisTicks(pMin, pMax, 5);
-
-      const leakUTrack = wfData?.tracks.leak_unintentional;
-      const leakBounds = computeTrackBounds(leakUTrack, vStart, vEnd);
-      const leakMaxRaw = Math.max(leakBounds?.max ?? 0, detail.session.leak_unintentional_p95 ?? 4);
-      const leakMax = leakMaxRaw <= 6.5 ? 8 : Math.ceil((leakMaxRaw * 1.2) / 5) * 5;
-      const leakTicks = leakMax <= 8 ? [0, 2, 4, 6, 8] : niceAxisTicks(0, leakMax, 5);
-
-      drawTrack(flowCanvasRef.current, {
-        height: 176,
-        primary: flowTrack,
-        yMin: flowMin,
-        yMax: flowMax,
-        yTicks: flowTicks,
-        zeroLine: 0,
-        strokeColor: "#0071e3",
-        fillColor: "#0071e3",
-        fillToZero: true,
-        showEventBadges: true,
-        emptyMessage:
-          detail.session.source_type === "ble"
-            ? "1-min Bluetooth session — breath-by-breath airflow requires SD card data"
-            : "Loading airflow trace...",
-      });
-
-      drawTrack(pressCanvasRef.current, {
-        height: 136,
-        primary: maskPTrack && maskPTrack.mode !== "empty" ? maskPTrack : therPTrack,
-        secondary:
-          maskPTrack && maskPTrack.mode !== "empty" && therPTrack && therPTrack.mode !== "empty"
-            ? therPTrack
-            : undefined,
-        yMin: pMin,
-        yMax: pMax,
-        yTicks: pTicks,
-        zeroLine: null,
-        strokeColor: "#1d1d1f",
-        fillColor: "#1d1d1f",
-        secondaryStroke: "#0071e3",
-        sessionMedian: detail.session.pressure_median,
-        emptyMessage: "No pressure samples in this window",
-      });
-
-      drawTrack(leakCanvasRef.current, {
-        height: 122,
-        primary: leakUTrack,
-        yMin: 0,
-        yMax: leakMax,
-        yTicks: leakTicks,
-        zeroLine: 0,
-        strokeColor: "#0d9488",
-        fillColor: "#0d9488",
-        fillToZero: true,
-        thresholdValue: leakMax >= 24 ? 24 : null,
-        sessionMedian: detail.session.leak_unintentional_median,
-        emptyMessage: "No unintentional leak samples in this window",
+  useLayoutEffect(() => {
+    const canvases = tracks.current?.querySelectorAll("canvas");
+    if (!canvases || !width) return;
+    const frame = requestAnimationFrame(() => {
+      if (timeline.current) paintTimeline(timeline.current, overlay, bounds, view);
+      plots.forEach((plot, i) => {
+        if (canvases[i]) paintTrack(canvases[i], plot, overlay, view, cursor, i === 0);
       });
     });
+    return () => cancelAnimationFrame(frame);
+  }, [bounds, view, plots, overlay, cursor, width]);
 
-    return () => window.cancelAnimationFrame(rafId);
-  }, [detail, wfData, viewRange, trackWidth, hoverMs, selectedEventId]);
-
-  // Pointer handlers shared across all 3 track canvases
-  const handleTrackPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!viewRange) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dragRef.current = {
-      active: true,
-      startX: e.clientX,
-      origStart: viewRange[0],
-      origEnd: viewRange[1],
-    };
-  };
-
-  const handleTrackPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!viewRange) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const plotW = Math.max(1, rect.width - TRACK_PAD.left - TRACK_PAD.right);
-    const relX = Math.max(0, Math.min(1, (e.clientX - rect.left - TRACK_PAD.left) / plotW));
-    setHoverMs(viewRange[0] + relX * (viewRange[1] - viewRange[0]));
-
-    if (dragRef.current.active) {
-      const dx = e.clientX - dragRef.current.startX;
-      const origSpan = dragRef.current.origEnd - dragRef.current.origStart;
-      const shiftMs = -(dx / plotW) * origSpan;
-      clampAndSetView(dragRef.current.origStart + shiftMs, dragRef.current.origEnd + shiftMs);
+  useEffect(() => {
+    const area = tracks.current;
+    if (!area) return;
+    function wheel(event: WheelEvent) {
+      if (!(event.target instanceof HTMLCanvasElement)) return;
+      const rect = event.target.getBoundingClientRect();
+      const plotWidth = Math.max(1, rect.width - LEFT - RIGHT);
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        const ratio = clamp((event.clientX - rect.left - LEFT) / plotWidth, 0, 1);
+        setWindow(view.start + span * ratio, span * Math.exp(event.deltaY * 0.0025), ratio);
+      } else if (span < full && Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+        event.preventDefault();
+        setWindow(view.start + (event.deltaX / plotWidth) * span, span, 0);
+      }
     }
-  };
+    area.addEventListener("wheel", wheel, { passive: false });
+    return () => area.removeEventListener("wheel", wheel);
+  }, [setWindow, view, span, full]);
 
-  const handleTrackPointerUp = () => {
-    dragRef.current.active = false;
-  };
+  const mid = (view.start + view.end) / 2;
+  const timeRange = `${clock(view.start, !ble)} – ${clock(view.end, !ble)}`;
+  const selectedMarker = markers.find((m) => m.id === selected);
+  const eventTime = selectedMarker ? (selectedMarker.start + selectedMarker.end) / 2 : null;
+  const selectedVisible = eventTime != null && eventTime >= view.start && eventTime < view.end;
+  const readAt = cursor ?? (selectedVisible ? eventTime : mid);
+  const canSwitchLeak = channels.includes("leak_total") && channels.includes("leak_unintentional");
+  const fullView = span === full;
 
-  const handleTrackPointerLeave = () => {
-    if (!dragRef.current.active) setHoverMs(null);
-  };
-
-  const handleTrackDoubleClick = () => {
-    if (detail) clampAndSetView(detail.session.start_time_ms, detail.session.end_time_ms);
-  };
-
-  // Minimap scrub handlers
-  const scrubMinimap = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!detail || !viewRange) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    const sessS = detail.session.start_time_ms;
-    const sessE = detail.session.end_time_ms;
-    const targetMs = sessS + ratio * (sessE - sessS);
-    const span = viewRange[1] - viewRange[0];
-    clampAndSetView(targetMs - span / 2, targetMs + span / 2);
-  };
-
-  function zoomToDuration(durationMs: number) {
-    if (!detail || !viewRange) return;
-    const mid = (viewRange[0] + viewRange[1]) / 2;
-    clampAndSetView(mid - durationMs / 2, mid + durationMs / 2);
+  function scrub(event: React.PointerEvent<HTMLCanvasElement>) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const relative = clamp((event.clientX - rect.left) / rect.width, 0, 1);
+    setWindow(bounds.start + relative * full, fullView ? Math.min(full, 30 * MINUTE) : span);
   }
 
-  function panBy(fraction: number) {
-    if (!viewRange) return;
-    const span = viewRange[1] - viewRange[0];
-    clampAndSetView(viewRange[0] + span * fraction, viewRange[1] + span * fraction);
-  }
-
-  function jumpToEvent(ev: RespiratoryEvent) {
-    setSelectedEventId(ev.id);
-    const center = ev.duration_sec > 0 ? (ev.start_ms + ev.end_ms) / 2 : ev.start_ms;
-    const halfWin = detail?.session.source_type === "ble" ? 7.5 * 60_000 : 30_000;
-    clampAndSetView(center - halfWin, center + halfWin);
-  }
-
-  // Empty state
-  if (wfSessions.length === 0) {
-    return (
-      <div className="panel-card px-6 py-14 text-center">
-        <div className="mx-auto mb-3 grid h-11 w-11 place-items-center rounded-xl bg-[var(--surface)] text-[var(--muted)]">
-          <Activity className="h-5 w-5" />
-        </div>
-        <h3 className="text-base font-semibold text-[var(--fg)]">No Session Waveforms Yet</h3>
-        <p className="mx-auto mt-1.5 max-w-md text-sm text-[var(--muted)]">
-          Click <strong>Sync Bluetooth</strong> to pull 1-minute pressure, leak, and event timelines directly from your
-          SEFAM Néa Auto, or drop an SD card folder for 10 Hz breath-by-breath airflow waveforms.
-        </p>
-      </div>
-    );
-  }
-
-  const sess = detail?.session ?? wfSessions[activeIdx] ?? wfSessions[0];
-  const fullSpan = Math.max(1, sess.end_time_ms - sess.start_time_ms);
-  const currentSpan = viewRange ? viewRange[1] - viewRange[0] : fullSpan;
-
-  // Determine active zoom preset pill
-  const activeZoomId = (() => {
-    if (Math.abs(currentSpan - fullSpan) / fullSpan < 0.03) return "full";
-    for (const p of ZOOM_PRESETS) {
-      if (p.ms > 0 && Math.abs(currentSpan - p.ms) / p.ms < 0.08) return p.id;
+  function onTrackMove(event: React.PointerEvent<HTMLCanvasElement>) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const plotWidth = Math.max(1, rect.width - LEFT - RIGHT);
+    if (drag.current && event.currentTarget.hasPointerCapture(event.pointerId)) {
+      const { startX, view: original } = drag.current;
+      const shift = ((startX - event.clientX) / plotWidth) * span;
+      if (Math.abs(event.clientX - startX) >= 3 && !fullView) {
+        setWindow(original.start + shift, span, 0);
+        return;
+      }
     }
-    return "";
-  })();
+    const ratio = clamp((event.clientX - rect.left - LEFT) / plotWidth, 0, 1);
+    setCursor(Math.min(view.end - 1, view.start + span * ratio));
+  }
 
-  // Live cursor readout (defaults to viewport center when not hovering)
-  const readoutMs = hoverMs ?? (viewRange ? (viewRange[0] + viewRange[1]) / 2 : sess.start_time_ms);
-  const roFlow = sampleTrackAt(wfData?.tracks.flow, readoutMs);
-  const roMaskP = sampleTrackAt(wfData?.tracks.mask_pressure, readoutMs);
-  const roTherP = sampleTrackAt(wfData?.tracks.therapy_pressure, readoutMs);
-  const roPress = roMaskP ?? roTherP;
-  const roLeakU = sampleTrackAt(wfData?.tracks.leak_unintentional, readoutMs);
-
-  const flowModeLabel =
-    wfData?.tracks.flow?.mode === "raw"
-      ? `${wfData.tracks.flow.sample_rate_hz.toFixed(1)} Hz · L/min · Zero-flow baseline`
-      : detail?.session.source_type === "ble" || wfData?.tracks.flow?.mode === "empty"
-        ? "1-min BLE · No breath airflow"
-        : "1s Envelope · L/min · Zoom in for 10 Hz raw";
-
-  const pressModeLabel =
-    wfData?.tracks.mask_pressure?.mode === "raw"
-      ? `${wfData.tracks.mask_pressure.sample_rate_hz.toFixed(1)} Hz · cmH₂O · EPAP / IPAP cycle`
-      : detail?.session.source_type === "ble"
-        ? "1-min BLE · cmH₂O"
-        : "1s Envelope · cmH₂O · Mask & therapy pressure";
-
-  const leakModeLabel =
-    wfData?.tracks.leak_unintentional?.mode === "raw"
-      ? `${wfData.tracks.leak_unintentional.sample_rate_hz.toFixed(1)} Hz · L/min`
-      : detail?.session.source_type === "ble"
-        ? "1-min BLE · L/min"
-        : "1s Envelope · L/min";
-
-  const compliant = sess.usage_seconds >= 14_400;
-  const selMeta = selectedEvent ? (EVENT_META[selectedEvent.event_type] ?? EVENT_META.OA) : null;
-  const selInView =
-    selectedEvent != null &&
-    viewRange != null &&
-    Math.max(selectedEvent.end_ms, selectedEvent.start_ms) >= viewRange[0] &&
-    selectedEvent.start_ms <= viewRange[1];
+  function moveTimeline(e: React.KeyboardEvent<HTMLCanvasElement>) {
+    const duration = fullView ? Math.min(full, 30 * MINUTE) : span;
+    switch (e.key) {
+      case "ArrowLeft":
+      case "ArrowDown": setWindow(mid - duration / 2, duration); break;
+      case "ArrowRight":
+      case "ArrowUp": setWindow(mid + duration / 2, duration); break;
+      case "Home": setWindow(bounds.start, duration); break;
+      case "End": setWindow(bounds.end, duration); break;
+      case "+":
+      case "=": setWindow(mid, span / 2); break;
+      case "-": setWindow(mid, span * 2); break;
+      case "Escape": setWindow(mid, full); break;
+      default: return;
+    }
+    e.preventDefault();
+  }
 
   return (
-    <div className="space-y-4">
-      {/* Top Session Bar */}
-      <div className="panel-card flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={activeIdx < 0 || activeIdx >= wfSessions.length - 1}
-            onClick={() => {
-              const older = wfSessions[activeIdx + 1];
-              if (older) onSelectSession(older.id);
-            }}
-            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-white px-2.5 py-1.5 text-xs font-medium text-[var(--fg)] transition hover:bg-[var(--surface-warm)] disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <ChevronLeft className="h-3.5 w-3.5" />
-            Older
-          </button>
-
-          <select
-            aria-label="Select therapy night"
-            value={activeId ?? ""}
-            onChange={(e) => onSelectSession(Number(e.target.value))}
-            className="num min-w-[240px] rounded-lg border border-[var(--border)] bg-white px-3 py-1.5 text-[13px] font-medium text-[var(--fg)] focus:border-[var(--accent)] focus:outline-none"
-          >
-            {wfSessions.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.sleep_date} · {formatHours(s.usage_seconds / 3600)} · AHI {formatNum(s.ahi, 2)} ·{" "}
-                {s.source_type === "ble" ? "BLE 1-min" : "SD 10 Hz"}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            disabled={activeIdx <= 0}
-            onClick={() => {
-              const newer = wfSessions[activeIdx - 1];
-              if (newer) onSelectSession(newer.id);
-            }}
-            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-white px-2.5 py-1.5 text-xs font-medium text-[var(--fg)] transition hover:bg-[var(--surface-warm)] disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            Newer
-            <ChevronRight className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        {/* Session Summary Pills */}
-        <div className="flex flex-wrap items-center gap-2 num">
-          <span className="pill pill-neutral mono">
-            {fmtClock(sess.start_time_ms, false)}–{fmtClock(sess.end_time_ms, false)}
-          </span>
-          <span className={`pill ${compliant ? "pill-ok" : "pill-warn"}`}>
-            {formatHours(sess.usage_seconds / 3600)}
-          </span>
-          <span className={`pill ${ahiPillClass(sess.ahi)}`}>AHI {formatNum(sess.ahi, 2)} /h</span>
-          <span className="pill pill-neutral">p95 {formatNum(sess.pressure_p95, 2)} cmH₂O</span>
-          <span className="pill pill-neutral">
-            Leak p95 {formatNum(sess.leak_unintentional_p95, 2)} L/min
-          </span>
-        </div>
-      </div>
-
-      {/* Main Split: Synchronized 3-Track Canvas + Scored Events Sidebar */}
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_336px]">
-        {/* Left Main Panel */}
-        <div className="panel-card flex flex-col gap-4 p-5">
-          {/* Zoom Preset Pill Bar + Pan Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="preset-shell" role="group" aria-label="Waveform zoom presets">
-                {ZOOM_PRESETS.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className="preset-pill"
-                    aria-pressed={activeZoomId === p.id}
-                    onClick={() => {
-                      if (p.id === "full" && detail) {
-                        clampAndSetView(detail.session.start_time_ms, detail.session.end_time_ms);
-                      } else {
-                        zoomToDuration(p.ms);
-                      }
-                    }}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="inline-flex items-center gap-1">
-                <button
-                  type="button"
-                  title="Pan earlier"
-                  aria-label="Pan earlier"
-                  onClick={() => panBy(-0.5)}
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-soft)] bg-[var(--surface)] text-[var(--fg-2)] transition hover:border-[var(--border)] hover:bg-white hover:text-[var(--fg)]"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title="Pan later"
-                  aria-label="Pan later"
-                  onClick={() => panBy(0.5)}
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-soft)] bg-[var(--surface)] text-[var(--fg-2)] transition hover:border-[var(--border)] hover:bg-white hover:text-[var(--fg)]"
-                >
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title="Reset to full session"
-                  aria-label="Reset zoom"
-                  onClick={handleTrackDoubleClick}
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-soft)] bg-[var(--surface)] text-[var(--fg-2)] transition hover:border-[var(--border)] hover:bg-white hover:text-[var(--fg)]"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {viewRange && (
-                <span className="mono text-xs text-[var(--muted)]">
-                  {fmtClock(viewRange[0], true)} – {fmtClock(viewRange[1], true)}
-                </span>
-              )}
-              <span className="pill pill-accent">
-                {wfData?.tracks.flow?.mode === "raw"
-                  ? "10 Hz Raw"
-                  : detail?.session.source_type === "ble" || wfData?.tracks.flow?.mode === "empty"
-                    ? "1-min BLE"
-                    : "1s Envelope"}
-              </span>
-            </div>
-          </div>
-
-          {/* Live 4-Column Cursor Readout Strip */}
-          <div className="grid grid-cols-2 gap-3 rounded-xl border border-[var(--border-soft)] bg-[var(--surface-warm)] px-4 py-3 sm:grid-cols-4 num">
-            <div>
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
-                Cursor Time
-              </div>
-              <div className="mono mt-0.5 text-[13px] font-semibold text-[var(--fg)]">
-                {fmtClock(readoutMs, true)}{" "}
-                <span className="font-normal text-[var(--muted)]">
-                  ({fmtOffset(readoutMs - sess.start_time_ms)})
-                </span>
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
-                Airflow
-              </div>
-              <div className="mt-0.5 text-[13px] font-semibold text-[var(--fg)]">
-                {roFlow != null
-                  ? `${roFlow >= 0 ? "+" : ""}${roFlow.toFixed(1)} L/min`
-                  : detail?.session.source_type === "ble"
-                    ? "BLE (no flow)"
-                    : "—"}
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
-                Mask Pressure
-              </div>
-              <div className="mt-0.5 text-[13px] font-semibold text-[var(--fg)]">
-                {roPress != null
-                  ? `${roPress.toFixed(1)} cmH₂O`
-                  : sess.pressure_median != null
-                    ? `Med ${sess.pressure_median.toFixed(2)} cmH₂O`
-                    : "—"}
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
-                Unintentional Leak
-              </div>
-              <div className="mt-0.5 text-[13px] font-semibold text-[var(--fg)]">
-                {roLeakU != null
-                  ? `${roLeakU.toFixed(1)} L/min`
-                  : sess.leak_unintentional_median != null
-                    ? `Med ${sess.leak_unintentional_median.toFixed(2)} L/min`
-                    : "—"}
-              </div>
-            </div>
-          </div>
-
-          {/* Scrubbable Session Timeline Overview */}
-          <div className="rounded-xl border border-[var(--border-soft)] bg-[var(--surface-warm)] px-3 py-2">
-            <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--muted)] num">
-              <span>Session Timeline Overview · Drag or click to scrub</span>
-              <span className="mono">
-                {fmtClock(sess.start_time_ms, false)} – {fmtClock(sess.end_time_ms, false)} (
-                {formatHours(sess.span_seconds / 3600)})
-              </span>
-            </div>
-            <canvas
-              ref={minimapRef}
-              style={{ width: "100%", height: "46px" }}
-              className="block cursor-ew-resize rounded-md select-none"
-              onPointerDown={(e) => {
-                minimapDragRef.current = true;
-                e.currentTarget.setPointerCapture(e.pointerId);
-                scrubMinimap(e);
-              }}
-              onPointerMove={(e) => {
-                if (minimapDragRef.current) scrubMinimap(e);
-              }}
-              onPointerUp={() => {
-                minimapDragRef.current = false;
-              }}
-              onPointerCancel={() => {
-                minimapDragRef.current = false;
-              }}
-            />
-          </div>
-
-          {/* Synchronized 3-Track Canvas Panels */}
-          <div ref={tracksWrapRef} className="relative flex flex-col gap-3">
-            {loading && (
-              <div className="absolute inset-0 z-10 flex items-center justify-center rounded-xl bg-white/70 text-xs font-medium text-[var(--fg-2)] backdrop-blur-[1px]">
-                Loading session waveforms...
-              </div>
-            )}
-
-            {/* Track 1: Airflow */}
-            <div className="overflow-hidden rounded-xl border border-[var(--border-soft)] bg-white">
-              <div className="flex items-center justify-between gap-2 border-b border-[var(--border-soft)] bg-[var(--surface-warm)] px-3 py-2 text-xs">
-                <span className="inline-flex items-center gap-2 font-semibold text-[var(--fg)]">
-                  <span className="h-2.5 w-2.5 rounded-[3px]" style={{ background: "var(--accent)" }} />
-                  Airflow
-                </span>
-                <span className="text-[11px] text-[var(--muted)] num">{flowModeLabel}</span>
-              </div>
-              <canvas
-                ref={flowCanvasRef}
-                style={{ width: "100%", height: "176px" }}
-                className="block cursor-grab touch-pan-y select-none active:cursor-grabbing"
-                onPointerDown={handleTrackPointerDown}
-                onPointerMove={handleTrackPointerMove}
-                onPointerUp={handleTrackPointerUp}
-                onPointerCancel={handleTrackPointerUp}
-                onPointerLeave={handleTrackPointerLeave}
-                onDoubleClick={handleTrackDoubleClick}
-              />
-            </div>
-
-            {/* Track 2: Mask Pressure */}
-            <div className="overflow-hidden rounded-xl border border-[var(--border-soft)] bg-white">
-              <div className="flex items-center justify-between gap-2 border-b border-[var(--border-soft)] bg-[var(--surface-warm)] px-3 py-2 text-xs">
-                <span className="inline-flex items-center gap-2 font-semibold text-[var(--fg)]">
-                  <span className="h-2.5 w-2.5 rounded-[3px]" style={{ background: "var(--fg)" }} />
-                  Mask Pressure
-                </span>
-                <span className="text-[11px] text-[var(--muted)] num">{pressModeLabel}</span>
-              </div>
-              <canvas
-                ref={pressCanvasRef}
-                style={{ width: "100%", height: "136px" }}
-                className="block cursor-grab touch-pan-y select-none active:cursor-grabbing"
-                onPointerDown={handleTrackPointerDown}
-                onPointerMove={handleTrackPointerMove}
-                onPointerUp={handleTrackPointerUp}
-                onPointerCancel={handleTrackPointerUp}
-                onPointerLeave={handleTrackPointerLeave}
-                onDoubleClick={handleTrackDoubleClick}
-              />
-            </div>
-
-            {/* Track 3: Unintentional Leak */}
-            <div className="overflow-hidden rounded-xl border border-[var(--border-soft)] bg-white">
-              <div className="flex items-center justify-between gap-2 border-b border-[var(--border-soft)] bg-[var(--surface-warm)] px-3 py-2 text-xs">
-                <span className="inline-flex items-center gap-2 font-semibold text-[var(--fg)]">
-                  <span className="h-2.5 w-2.5 rounded-[3px]" style={{ background: "var(--tone-ch)" }} />
-                  Unintentional Leak
-                </span>
-                <span className="text-[11px] text-[var(--muted)] num">{leakModeLabel}</span>
-              </div>
-              <canvas
-                ref={leakCanvasRef}
-                style={{ width: "100%", height: "122px" }}
-                className="block cursor-grab touch-pan-y select-none active:cursor-grabbing"
-                onPointerDown={handleTrackPointerDown}
-                onPointerMove={handleTrackPointerMove}
-                onPointerUp={handleTrackPointerUp}
-                onPointerCancel={handleTrackPointerUp}
-                onPointerLeave={handleTrackPointerLeave}
-                onDoubleClick={handleTrackDoubleClick}
-              />
-            </div>
-          </div>
-
-          {/* Ventilation & Interaction Footer */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-soft)] pt-3 text-[11px] text-[var(--muted)] num">
-            <span>Scroll to zoom · Drag to pan · Double-click to reset</span>
-            <span>
-              Resp Rate <strong className="text-[var(--fg)]">{formatNum(sess.resp_rate_median, 1)}</strong> bpm ·
-              Tidal Vol <strong className="text-[var(--fg)]">{formatNum(sess.tidal_volume_median, 0)}</strong> mL ·
-              Min Vent <strong className="text-[var(--fg)]">{formatNum(sess.minute_vent_median, 2)}</strong> L/min
-            </span>
-          </div>
-        </div>
-
-        {/* Right Scored Events Sidebar */}
-        <aside
-          aria-label="Scored respiratory events"
-          className="panel-card flex max-h-[820px] flex-col gap-3 p-5"
-        >
-          <div className="flex items-start justify-between gap-2">
-            <div>
-              <h2 className="text-[16px] font-semibold leading-tight text-[var(--fg)]">Scored Events</h2>
-              <p className="mt-0.5 text-xs text-[var(--muted)]">Click any marker to jump &amp; center</p>
-            </div>
-            <span className="pill pill-neutral num">{eventCounts.ALL}</span>
-          </div>
-
-          {/* Filter Pills */}
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter scored events by type">
-            {(
-              [
-                ["ALL", `All (${eventCounts.ALL})`],
-                ["OA", `OA (${eventCounts.OA})`],
-                ["CA", `CA (${eventCounts.CA})`],
-                ["OH", `OH (${eventCounts.OH})`],
-                ["CH", `CH (${eventCounts.CH})`],
-                ...(eventCounts.OTHER > 0 ? ([["OTHER", `Other (${eventCounts.OTHER})`]] as const) : []),
-              ] as readonly [EventFilter, string][]
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                className="filter-chip num"
-                aria-pressed={eventFilter === key}
-                onClick={() => setEventFilter(key)}
-              >
+    <div className="wf-grid">
+      <div className="wf-panel wf-main" ref={viewer}>
+        <div className="wf-controls">
+          <div className="wf-zoom" role="group" aria-label="Waveform zoom presets">
+            <button type="button" aria-pressed={fullView} onClick={() => setWindow(mid, full)}>Full session</button>
+            {ZOOM_PRESETS.filter(([, ms]) => ms >= minimum && ms < full).map(([label, ms]) => (
+              <button type="button" key={label} aria-pressed={span === ms} onClick={() => setWindow(mid, ms)}>
                 {label}
               </button>
             ))}
           </div>
-
-          {/* Expanded Selected-Event Detail Card */}
-          {selectedEvent && selMeta && (
-            <div className="flex flex-col gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-warm)] p-3 num">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-2">
-                  <span className={`ev-tag ${selMeta.tagClass}`}>{selectedEvent.event_type}</span>
-                  <strong className="text-[13px] font-semibold text-[var(--fg)]">{selMeta.name}</strong>
-                </span>
-                {selInView && (
-                  <span className="pill pill-accent px-2 py-0.5 text-[11px]">In View</span>
-                )}
-              </div>
-              <div className="flex items-center justify-between text-xs text-[var(--fg-2)]">
-                <span className="mono">{fmtClock(selectedEvent.start_ms, true)}</span>
-                <span>{fmtOffset(selectedEvent.start_ms - sess.start_time_ms)}</span>
-              </div>
-              <div className="text-xs text-[var(--muted)]">
-                Duration:{" "}
-                <strong className="text-[var(--fg)]">
-                  {selectedEvent.duration_sec > 0
-                    ? `${selectedEvent.duration_sec.toFixed(1)} s`
-                    : "Point marker (0.0 s)"}
-                </strong>
-              </div>
-            </div>
-          )}
-
-          {/* Clickable Event List */}
-          <div className="flex min-h-[180px] flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
-            {filteredEvents.length === 0 ? (
-              <div className="rounded-xl border border-[var(--border-soft)] bg-[var(--surface-warm)] px-4 py-8 text-center text-xs text-[var(--muted)]">
-                No scored events match this filter for {sess.sleep_date}.
-              </div>
-            ) : (
-              filteredEvents.map((ev) => {
-                const meta = EVENT_META[ev.event_type] ?? EVENT_META.OA;
-                const isSelected = ev.id === selectedEventId;
-                return (
-                  <button
-                    key={ev.id}
-                    type="button"
-                    aria-current={isSelected ? "true" : undefined}
-                    onClick={() => jumpToEvent(ev)}
-                    className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition num ${
-                      isSelected
-                        ? "border-[var(--accent)] bg-[#0071e3]/[0.07]"
-                        : "border-[var(--border-soft)] bg-white hover:border-[var(--border)] hover:bg-[var(--surface-warm)]"
-                    }`}
-                  >
-                    <span className="inline-flex items-center gap-2.5">
-                      <span className={`ev-tag ${meta.tagClass}`}>{ev.event_type}</span>
-                      <span className="flex flex-col">
-                        <span className="mono text-xs font-semibold text-[var(--fg)]">
-                          {fmtClock(ev.start_ms, true)}
-                        </span>
-                        <span className="text-[11px] text-[var(--muted)]">
-                          {fmtOffset(ev.start_ms - sess.start_time_ms)}
-                        </span>
-                      </span>
-                    </span>
-                    <span className="mono text-[11px] text-[var(--muted)]">
-                      {ev.duration_sec > 0 ? `${ev.duration_sec.toFixed(1)}s` : "Marker"}
-                    </span>
-                  </button>
-                );
-              })
-            )}
+          <div className="wf-pan">
+            <button type="button" title="Pan earlier" aria-label="Pan earlier" disabled={view.start === bounds.start}
+              onClick={() => setWindow(mid - span / 2, span)}><ChevronLeft /></button>
+            <button type="button" title="Pan later" aria-label="Pan later" disabled={view.end === bounds.end}
+              onClick={() => setWindow(mid + span / 2, span)}><ChevronRight /></button>
+            <button type="button" title="Reset zoom" aria-label="Reset zoom" disabled={fullView}
+              onClick={() => setWindow(mid, full)}><RotateCcw /></button>
           </div>
-        </aside>
+        </div>
+
+        <div className="wf-range">
+          <strong>{sourceLabel(session.source_type)} · {timeRange}</strong>
+          {ble ? <span>One reading per minute. Airflow requires an SD card.</span> :
+            <span>Drag to pan <span className="wf-desktop-hint">· Ctrl + scroll to zoom · Double-click to reset</span></span>}
+        </div>
+        <canvas
+          ref={timeline} className="wf-timeline" role="slider" tabIndex={0}
+          aria-label="Session timeline" aria-valuetext={timeRange}
+          aria-valuemin={0} aria-valuemax={Math.ceil(full / 1000)} aria-valuenow={Math.round((mid - bounds.start) / 1000)}
+          aria-describedby="wf-timeline-keys" onKeyDown={moveTimeline}
+          onPointerDown={(e) => {
+            e.currentTarget.setPointerCapture(e.pointerId);
+            scrub(e);
+          }}
+          onPointerMove={(e) => { if (e.currentTarget.hasPointerCapture(e.pointerId)) scrub(e); }}
+        />
+        <span className="wf-sr" id="wf-timeline-keys">Use arrows to pan, plus and minus to zoom, Home or End to jump and Escape to reset.</span>
+        <div className="wf-range wf-overview-range">
+          <span>{clock(bounds.start)}</span>
+          <span>{gaps.length > 0 && "Gray marks gaps · "}Select a time to zoom or move</span>
+          <span>{clock(bounds.end)}</span>
+        </div>
+
+        <div className="wf-readout">
+          <strong>{ble ? `Minute ${1 + Math.floor((readAt - bounds.start) / MINUTE)}` : cursor != null ? "Cursor" : selectedVisible ? "Event" : "Center"} · {clock(ble ? minuteStart(readAt, bounds.start) : readAt, !ble)}</strong>
+          {samples.busy && <span role="status">Loading readings…</span>}
+          {selectedMarker && (
+            <button type="button" onClick={() => jump(selectedMarker)}>
+              {selectedVisible && cursor == null ? eventInfo(selectedMarker.type).name : `Return to ${selectedMarker.type}`}
+            </button>
+          )}
+        </div>
+        {samples.error && (
+          <div role="alert" className="wf-message">Unable to load these readings.
+            <button type="button" onClick={samples.retry}>Retry</button>
+          </div>
+        )}
+        <div ref={tracks} className="wf-tracks" aria-busy={samples.busy}>
+          {plots.length === 0 && <p>No signal channels are available for this recording.</p>}
+          {plots.map((plot) => (
+            <div key={plot.kind}>
+              <div className="wf-track-head">
+                <div>
+                  <strong>{plot.title}</strong>
+                  <span>{data && resolution(plot.series[0].track)}</span>
+                  {plot.kind === "leak" && canSwitchLeak && (
+                    <button type="button" onClick={() => setTotalLeak(!totalLeak)}>
+                      {totalLeak ? "Show unintentional" : "Show total"}
+                    </button>
+                  )}
+                </div>
+                <div className="wf-values">
+                  {plot.series.map((s) => (
+                    <span key={s.name} className="wf-series" style={{ color: s.color }}>
+                      {plot.kind === "pressure" && !ble && `${s.name} `}
+                      {s.track?.mode === "envelope" && "Avg "}
+                      {formatNum(sampleAt(s.track, readAt))}
+                    </span>
+                  ))}
+                  <span>{plot.unit}</span>
+                </div>
+              </div>
+              <canvas
+                className={plot.kind === "flow" ? "wf-flow" : ""} role="img"
+                aria-label={`${plot.title} in ${plot.unit}, ${timeRange}. ${resolution(plot.series[0].track)}`}
+                onPointerDown={(e) => {
+                  drag.current = { startX: e.clientX, view };
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  onTrackMove(e);
+                }}
+                onPointerMove={onTrackMove}
+                onPointerLeave={(e) => { if (e.pointerType === "mouse") setCursor(null); }}
+                onPointerCancel={() => { drag.current = null; setCursor(null); }}
+                onLostPointerCapture={() => { drag.current = null; }}
+                onDoubleClick={() => setWindow(mid, full)}
+              />
+            </div>
+          ))}
+        </div>
+
+        {!ble && (session.resp_rate_median != null || session.tidal_volume_median != null || session.minute_vent_median != null) && (
+          <div className="wf-ventilation">
+            <strong>Session medians</strong>
+            <span>Respiratory rate {formatNum(session.resp_rate_median)} breaths/min</span>
+            <span>Tidal volume {formatNum(session.tidal_volume_median, 0)} mL</span>
+            <span>Minute ventilation {formatNum(session.minute_vent_median)} L/min</span>
+          </div>
+        )}
       </div>
+      <EventList markers={markers} selected={selected} start={bounds.start} hasAhi={session.has_ahi !== false} ble={ble} onJump={jump} />
+    </div>
+  );
+}
+
+function SessionContent({ id, demo }: { id: number; demo: boolean }) {
+  const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    let current = true;
+    setFailed(false);
+    fetchSessionDetail(id, demo).then((response) => {
+      if (!current) return;
+      if (response.session.id !== id || response.session.end_time_ms <= response.session.start_time_ms) {
+        setFailed(true);
+        return;
+      }
+      setDetail(response);
+    }).catch(() => { if (current) setFailed(true); });
+    return () => { current = false; };
+  }, [id, demo, retry]);
+
+  if (failed) {
+    return <div role="alert" className="wf-panel wf-message">
+      Unable to open this session.
+      <button type="button" onClick={() => setRetry((n) => n + 1)}>Retry</button>
+    </div>;
+  }
+  if (!detail) return <div role="status" className="wf-panel wf-message">Loading session…</div>;
+  return <SessionPlots detail={detail} demo={demo} />;
+}
+
+export function WaveformViewer({ sessions, selectedSessionId, onSelectSession, demo = false }: WaveformViewerProps) {
+  const available = useMemo(() => sessions.filter((s) => s.has_waveforms === 1), [sessions]);
+  const index = Math.max(0, available.findIndex((s) => s.id === selectedSessionId));
+  const session = available[index];
+
+  if (!session) {
+    return <div className="wf-panel wf-empty">
+      <Activity aria-hidden="true" />
+      <h2>No waveforms in this period</h2>
+      <p>Choose another period, sync Bluetooth for minute readings or import an SD card for airflow.</p>
+    </div>;
+  }
+
+  return (
+    <div className="wf">
+      <div className="wf-panel wf-picker">
+        <div className="wf-navigation">
+          <button type="button" disabled={index >= available.length - 1} aria-label="Older session"
+            onClick={() => onSelectSession(available[index + 1].id)}><ChevronLeft /></button>
+          <select aria-label="Select therapy session by night and start time" value={session.id} onChange={(e) => onSelectSession(Number(e.target.value))}>
+            {available.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.sleep_date} · {clock(s.start_time_ms)}
+              </option>
+            ))}
+          </select>
+          <button type="button" disabled={index === 0} aria-label="Newer session"
+            onClick={() => onSelectSession(available[index - 1].id)}><ChevronRight /></button>
+        </div>
+        <dl>
+          <div><dt>Usage</dt><dd>{formatHours(session.usage_seconds / 3600)}</dd></div>
+          <div><dt>Total AHI</dt><dd>{session.has_ahi === false ? "—" : `${formatNum(session.ahi, 2)} /h`}</dd></div>
+          <div><dt>Pressure P95</dt><dd>{formatNum(session.pressure_p95)} cmH₂O</dd></div>
+          <div><dt>Unintentional leak P95</dt><dd>{formatNum(session.leak_unintentional_p95)} L/min</dd></div>
+        </dl>
+      </div>
+      <SessionContent key={`${demo}-${session.id}`} id={session.id} demo={demo} />
     </div>
   );
 }

@@ -43,3 +43,9 @@ jobs:
           npm run typecheck
           npm run lint
           npm run build
+      - uses: astral-sh/setup-uv@v5
+      - name: Test the compiled dashboard against a disposable local database
+        run: |
+          uv venv ../ingest/.venv --python 3.12
+          uv pip install --python ../ingest/.venv/bin/python -e ../ingest
+          CHROMIUM_PATH="$(command -v google-chrome)" npm test

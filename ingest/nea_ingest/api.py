@@ -3,21 +3,21 @@
 from __future__ import annotations
 
 import os
-import shutil
 import sqlite3
 import tempfile
-import zipfile
+import threading
 import zlib
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 try:
     import orjson as _orjson
@@ -31,12 +31,19 @@ except ImportError:  # pragma: no cover
     _orjson = None  # type: ignore[assignment]
     _FastJSONResponse = JSONResponse  # type: ignore[assignment,misc]
 
-from .access_lite_importer import import_access_lite_report
 from .ezshare_sync import DEFAULT_EZSHARE_URL, sync_ezshare
 from .fixture_generator import generate_synthetic_nea_card
-from .schema import DEFAULT_DB_PATH, DEFAULT_RAW_DIR, get_read_connection, init_db
-from .sefam_ble import NEA_SERVICE_UUID, BleSyncError, import_ble_dump, sync_nea_ble
+from .schema import (
+    DEFAULT_DB_PATH,
+    DEFAULT_RAW_DIR,
+    get_connection,
+    get_read_connection,
+    init_db,
+    reporting_session,
+)
+from .sefam_ble import NEA_SERVICE_UUID, BleSyncError, sync_nea_ble
 from .sefam_parser import INT16_INVALID, import_sefam_directory
+from .uploads import MAX_FILES, import_upload
 
 WEB_DIST_DIR = Path(__file__).resolve().parents[2] / "web" / "dist"
 
@@ -45,12 +52,60 @@ def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
-def _weighted_stat(rows: list[sqlite3.Row], col: str) -> float | None:
-    vals = [(float(r[col]), max(float(r["usage_hours"] or 0.0), 0.1)) for r in rows if r[col] is not None]
+def _weighted_stat(rows: list[dict], col: str) -> float | None:
+    """Usage-weighted mean over nights with a measurement, including measured zeroes."""
+    vals = [(r[col], r["usage_hours"]) for r in rows if r[col] is not None and r["usage_hours"] > 0]
     if not vals:
         return None
-    wsum = sum(w for _, w in vals)
-    return round(sum(v * w for v, w in vals) / wsum, 2)
+    return round(sum(v * w for v, w in vals) / sum(w for _, w in vals), 2)
+
+
+def _validate_dates(start: str | None, end: str | None) -> None:
+    for key, raw in (("start", start), ("end", end)):
+        if raw is not None:
+            try:
+                if datetime.strptime(raw, "%Y-%m-%d").date().isoformat() != raw:
+                    raise ValueError
+            except ValueError as exc:
+                raise HTTPException(422, f"{key} must be a valid YYYY-MM-DD date.") from exc
+    if start and end and start > end:
+        raise HTTPException(422, "Start date must be on or before end date.")
+
+
+def _event_summary(daily: list[sqlite3.Row]) -> dict[str, Any]:
+    """Use exact counts for detailed nights and reported totals for summary nights."""
+    detail = [r for r in daily if r["has_ahi"] and r["has_waveforms"]]
+    summaries = [r for r in daily if r["has_ahi"] and not r["has_waveforms"]]
+    detail_hours = sum(r["usage_hours"] for r in detail)
+    ahi_hours = detail_hours + sum(r["usage_hours"] for r in summaries)
+    counts = {
+        event: sum(r[event + "_count"] for r in detail)
+        for event in ("oa", "ca", "oh", "ch", "hypopnea", "rera", "snore", "fl")
+    }
+    # Summary exports often omit subtype counts or supply independently rounded rates.
+    # Do not let them dilute or inflate the measured event breakdown.
+    events = counts["oa"] + counts["ca"] + counts["hypopnea"]
+    weighted = events + sum(r["ahi"] * r["usage_hours"] for r in summaries)
+
+    def rate(n: int) -> float:
+        return round(n / detail_hours, 2) if detail_hours else 0.0
+
+    return {
+        "total_ahi": round(weighted / ahi_hours, 2) if ahi_hours else 0.0,
+        "detailed_usage_hours": round(detail_hours, 2),
+        "ahi_no_ch": rate(events - counts["ch"]),
+        "oahi": rate(counts["oa"] + counts["oh"]),
+        "cahi": rate(counts["ca"] + counts["ch"]),
+        "oa_index": rate(counts["oa"]),
+        "ca_index": rate(counts["ca"]),
+        "oh_index": rate(counts["oh"]),
+        "ch_index": rate(counts["ch"]),
+        "h_index": rate(counts["hypopnea"]),
+        "rera_index": rate(counts["rera"]),
+        "snore_index": rate(counts["snore"]),
+        "fl_index": rate(counts["fl"]),
+        "counts": counts,
+    }
 
 
 @lru_cache(maxsize=512)
@@ -260,13 +315,37 @@ def _decode_waveform_range(
     }
 
 
-def create_app(
-    db_path: Path | str | None = None,
-    raw_dir: Path | str | None = None,
-) -> FastAPI:
-    resolved_db = Path(db_path or os.environ.get("NEA_DB_PATH") or DEFAULT_DB_PATH).resolve()
-    resolved_raw = Path(raw_dir or os.environ.get("NEA_RAW_DIR") or DEFAULT_RAW_DIR)
-    init_db(resolved_db)
+def _read_events(
+    conn: sqlite3.Connection, session_id: int, session: sqlite3.Row,
+    start: int | None = None, end: int | None = None,
+) -> list[dict[str, Any]]:
+    """Also normalize legacy BLE imports that assigned guessed 15-second durations."""
+    ble = session["source_type"] == "ble"
+    params = [session_id]
+    window = ""
+    if not ble and start is not None and end is not None:
+        window = "AND end_ms >= ? AND start_ms <= ?"
+        params.extend([start, end])
+    events = []
+    for row in conn.execute(
+        f"""SELECT id, event_code, event_type, start_ms, end_ms, duration_sec, counts_for_ahi
+            FROM respiratory_events WHERE session_id = ? {window} ORDER BY end_ms, id""",
+        params,
+    ):
+        event = dict(row)
+        if ble:
+            base = session["start_time_ms"]
+            minute = base + (row["start_ms"] - base) // 60_000 * 60_000
+            if (start is not None and minute + 60_000 <= start) or (end is not None and minute >= end):
+                continue
+            event.update(start_ms=minute, end_ms=minute + 60_000, duration_sec=0.0, precision="minute")
+        events.append(event)
+    return events
+
+
+def _report_routes(resolved_db: Path) -> APIRouter:
+    """The same read-only report API serves personal data and a separate demo database."""
+    app = APIRouter(default_response_class=_FastJSONResponse)
     db_key = str(resolved_db)
 
     def _db_ino() -> int:
@@ -275,238 +354,187 @@ def create_app(
         except FileNotFoundError:
             return -1
 
-    app = FastAPI(
-        title="SEFAM Néa Auto Local Reporter API",
-        version="0.2.0",
-        default_response_class=_FastJSONResponse,
-    )
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-
-    @app.get("/api/health")
-    def health() -> dict[str, Any]:
-        conn = get_read_connection(resolved_db)
-        dev = _row_to_dict(conn.execute("SELECT * FROM devices ORDER BY id ASC LIMIT 1").fetchone())
-        counts = conn.execute(
-            """
-            SELECT
-                COUNT(*) AS session_count,
-                SUM(CASE WHEN has_waveforms = 1 THEN 1 ELSE 0 END) AS waveform_session_count,
-                MIN(sleep_date) AS first_date,
-                MAX(sleep_date) AS last_date
-            FROM sessions
-            """
-        ).fetchone()
-        last_run = _row_to_dict(
-            conn.execute("SELECT * FROM import_runs ORDER BY id DESC LIMIT 1").fetchone()
-        )
-        return {
-            "status": "ok",
-            "db_path": str(resolved_db),
-            "device": dev
-            or {
-                "brand": "Sefam",
-                "model": "Néa Auto",
-                "model_code": "1265R",
-                "ref_code": "M-117012",
-                "humidifier_ref": "M-217030-01",
-                "serial": "Not yet imported",
-            },
-            "session_count": int(counts["session_count"] or 0),
-            "waveform_session_count": int(counts["waveform_session_count"] or 0),
-            "first_date": counts["first_date"],
-            "last_date": counts["last_date"],
-            "last_import": last_run,
-        }
-
-    @app.get("/api/report")
+    @app.get("/report")
     def get_report(
         days: int | None = Query(default=None, ge=1, le=3650),
         start: str | None = Query(default=None),
         end: str | None = Query(default=None),
     ) -> Response:
+        _validate_dates(start, end)
         conn = get_read_connection(resolved_db)
-        dev = _row_to_dict(conn.execute("SELECT * FROM devices ORDER BY id ASC LIMIT 1").fetchone())
         bounds = conn.execute(
             "SELECT MIN(sleep_date) AS min_d, MAX(sleep_date) AS max_d FROM daily_summaries"
         ).fetchone()
-        max_date_str = bounds["max_d"]
-
-        if not max_date_str:
-            return _FastJSONResponse(
-                {
-                    "device": dev,
-                    "empty": True,
-                    "range": {"start_date": start, "end_date": end, "calendar_days": 0, "nights_with_data": 0},
-                    "daily": [],
-                }
-            )
-
-        end_date = end or max_date_str
-        if start:
-            start_date = start
-        elif days:
-            end_dt = datetime.strptime(end_date, "%Y-%m-%d")
-            start_date = (end_dt - timedelta(days=days - 1)).strftime("%Y-%m-%d")
-        else:
-            start_date = bounds["min_d"]
-
+        periods = conn.execute(
+            """
+            SELECT start_date, end_date, usage_hours, ahi, pressure_median, pressure_p95,
+                   leak_unintentional_median, leak_unintentional_p95
+            FROM period_summaries ORDER BY end_date DESC, start_date DESC, rowid DESC
+            """
+        ).fetchall()
+        # Presets are relative to the most recent imported night. A one-sided filter
+        # outside the data bounds is still a valid (empty) interval.
+        end_date = end or bounds["max_d"]
+        if start and not end and end_date:
+            end_date = max(start, end_date)
+        start_date = start or bounds["min_d"]
+        if days and end_date and not start:
+            try:
+                first = datetime.fromisoformat(end_date) - timedelta(days=days - 1)
+            except OverflowError as exc:
+                raise HTTPException(422, "Date range starts before year 1.") from exc
+            start_date = first.date().isoformat()
+        elif not start and end and start_date:
+            start_date = min(start_date, end)
+        cal_days = (
+            (datetime.fromisoformat(end_date) - datetime.fromisoformat(start_date)).days + 1
+            if end_date and start_date else 0
+        )
         daily_rows = conn.execute(
             """
-            SELECT * FROM daily_summaries
-            WHERE sleep_date >= ? AND sleep_date <= ?
-            ORDER BY sleep_date ASC
+            SELECT d.*, MIN(l.has_ahi) AS has_ahi, MIN(l.has_large_leak) AS has_large_leak
+            FROM daily_summaries d JOIN daily_session_links l USING (sleep_date)
+            WHERE d.sleep_date BETWEEN ? AND ?
+            GROUP BY d.sleep_date ORDER BY d.sleep_date
             """,
             (start_date, end_date),
         ).fetchall()
-
-        cal_days = max(
-            1,
-            (datetime.strptime(end_date, "%Y-%m-%d") - datetime.strptime(start_date, "%Y-%m-%d")).days + 1,
-        )
         nights_used = len(daily_rows)
-        usage_list = [float(r["usage_hours"] or 0.0) for r in daily_rows]
+        common = {
+            "empty": not daily_rows,
+            "range": {
+                "start_date": start_date, "end_date": end_date,
+                "calendar_days": cal_days, "nights_with_data": nights_used,
+                "data_min_date": bounds["min_d"], "data_max_date": bounds["max_d"],
+                "ahi_nights": sum(bool(r["has_ahi"]) for r in daily_rows),
+                "detailed_nights": sum(bool(r["has_ahi"] and r["has_waveforms"]) for r in daily_rows),
+            },
+            "period_summaries": [dict(p) for p in periods],
+            "daily": [
+                {
+                    **dict(r), "usage_hours": round(r["usage_hours"], 4),
+                    "has_ahi": bool(r["has_ahi"]), "has_large_leak": bool(r["has_large_leak"]),
+                }
+                for r in daily_rows
+            ],
+        }
+        if not daily_rows:
+            return _FastJSONResponse({**common, "device": None})
+
+        usage_list = [r["usage_hours"] for r in daily_rows]
         total_usage_h = sum(usage_list)
-        nights_ge_4h = sum(1 for h in usage_list if h >= 4.0)
+        nights_ge_4h = sum(r["is_compliant"] for r in daily_rows)
+        p_mins = [r["pressure_min"] for r in daily_rows if r["pressure_min"] is not None]
+        p_maxs = [r["pressure_max"] for r in daily_rows if r["pressure_max"] is not None]
 
-        oa_total = sum(int(r["oa_count"] or 0) for r in daily_rows)
-        ca_total = sum(int(r["ca_count"] or 0) for r in daily_rows)
-        oh_total = sum(int(r["oh_count"] or 0) for r in daily_rows)
-        ch_total = sum(int(r["ch_count"] or 0) for r in daily_rows)
-        hyp_total = sum(int(r["hypopnea_count"] or 0) for r in daily_rows)
-        rera_total = sum(int(r["rera_count"] or 0) for r in daily_rows)
-        snore_total = sum(int(r["snore_count"] or 0) for r in daily_rows)
-        fl_total = sum(int(r["fl_count"] or 0) for r in daily_rows)
-
-        if total_usage_h > 0:
-            has_detailed_day = any(int(r["has_waveforms"] or 0) for r in daily_rows)
-            if (oa_total + ca_total + hyp_total) > 0 or has_detailed_day:
-                total_ahi = (oa_total + ca_total + max(hyp_total, oh_total + ch_total)) / total_usage_h
-                ahi_no_ch = (oa_total + ca_total + (oh_total if (oh_total + ch_total) > 0 else hyp_total)) / total_usage_h
-                oahi = (oa_total + oh_total) / total_usage_h
-                cahi = (ca_total + ch_total) / total_usage_h
-                oa_idx = oa_total / total_usage_h
-                ca_idx = ca_total / total_usage_h
-                oh_idx = oh_total / total_usage_h
-                ch_idx = ch_total / total_usage_h
-                h_idx = max(hyp_total, oh_total + ch_total) / total_usage_h
-                rera_idx = rera_total / total_usage_h
-                snore_idx = snore_total / total_usage_h
-                fl_idx = fl_total / total_usage_h
-            else:
-                total_ahi = _weighted_stat(daily_rows, "ahi") or 0.0
-                ahi_no_ch = _weighted_stat(daily_rows, "ahi_no_ch") or total_ahi
-                oahi = _weighted_stat(daily_rows, "oahi") or 0.0
-                cahi = _weighted_stat(daily_rows, "cahi") or 0.0
-                oa_idx = _weighted_stat(daily_rows, "oa_index") or 0.0
-                ca_idx = _weighted_stat(daily_rows, "ca_index") or 0.0
-                oh_idx = 0.0
-                ch_idx = 0.0
-                h_idx = _weighted_stat(daily_rows, "h_index") or 0.0
-                rera_idx = _weighted_stat(daily_rows, "rera_index") or 0.0
-                snore_idx = 0.0
-                fl_idx = 0.0
-        else:
-            total_ahi = ahi_no_ch = oahi = cahi = oa_idx = ca_idx = oh_idx = ch_idx = h_idx = rera_idx = snore_idx = fl_idx = 0.0
-
-        p_mins = [float(r["pressure_min"]) for r in daily_rows if r["pressure_min"] is not None]
-        p_maxs = [float(r["pressure_max"]) for r in daily_rows if r["pressure_max"] is not None]
-
+        # A split night can have a reading in only one of its sessions. Weight that
+        # measurement by the hours it covers, not by the duration of the entire night.
+        measurements = [reporting_session(row) for row in conn.execute(
+            """
+            SELECT s.*, s.usage_seconds / 3600.0 AS usage_hours
+            FROM daily_session_links l JOIN sessions s ON s.id = l.session_id
+            WHERE l.sleep_date BETWEEN ? AND ?
+            """,
+            (start_date, end_date),
+        )]
+        for m in measurements:
+            if not m["has_large_leak"]:
+                m["large_leak_pct"] = None
         latest_sess = _row_to_dict(
             conn.execute(
                 """
-                SELECT therapy_mode, prescribed_pressure, min_pressure, max_pressure,
-                       ramp_minutes, ramp_pressure, ramp_mode,
-                       comfort_level, humidifier_level, mask_leak_setting, patient_circuit_mm,
-                       resp_rate_median, tidal_volume_median, minute_vent_median,
-                       epap_p95, ipap_p95
-                FROM sessions
-                WHERE sleep_date <= ?
-                ORDER BY start_time_ms DESC
+                SELECT s.device_id, s.therapy_mode, s.prescribed_pressure, s.min_pressure, s.max_pressure,
+                       s.ramp_minutes, s.ramp_pressure, s.ramp_mode,
+                       s.comfort_level, s.humidifier_level, s.mask_leak_setting, s.patient_circuit_mm,
+                       s.resp_rate_median, s.tidal_volume_median, s.minute_vent_median,
+                       s.epap_p95, s.ipap_p95
+                FROM daily_session_links l JOIN sessions s ON s.id = l.session_id
+                WHERE l.sleep_date BETWEEN ? AND ?
+                ORDER BY s.source_type = 'access_lite', l.sleep_date DESC, s.start_time_ms DESC, s.id DESC
                 LIMIT 1
                 """,
-                (end_date,),
+                (start_date, end_date),
             ).fetchone()
         )
+        dev = None
+        if latest_sess:
+            dev = _row_to_dict(conn.execute(
+                "SELECT * FROM devices WHERE id = ?", (latest_sess.pop("device_id"),)
+            ).fetchone())
+            if not any(v is not None for v in latest_sess.values()):
+                latest_sess = None
 
+        warnings = []
+        if any(m["needs_ble_refresh"] for m in measurements):
+            warnings.append(
+                "Older Bluetooth leak statistics are hidden. Import the original Bluetooth JSON "
+                "or use Re-read older sessions in Sync options to recalculate them."
+            )
+        if any(m["needs_log_check"] for m in measurements):
+            warnings.append(
+                "Some older SD recordings have unverified event logs. Reimport the card to check "
+                "the missing AHI readings."
+            )
+        devices = conn.execute(
+            """SELECT COUNT(DISTINCT device_id) FROM nightly_sessions
+               WHERE sleep_date BETWEEN ? AND ? AND source_type != 'access_lite'""",
+            (start_date, end_date),
+        ).fetchone()[0]
+        if devices > 1:
+            dev = None
+            warnings.append(
+                "Multiple devices in this period. Each night uses one device, preferring SD data "
+                "and then the latest import. Keep separate databases for different people."
+            )
+        if conn.execute(
+            "SELECT 1 FROM import_runs WHERE source_path LIKE '%/fixtures/synthetic_nea_card/%' LIMIT 1"
+        ).fetchone():
+            warnings.append("Sample recordings were imported into this database. Verify the dates before using this report.")
         return _FastJSONResponse(
             {
-                "empty": False,
+                **common,
+                "warnings": warnings,
                 "device": dev,
-                "range": {
-                    "start_date": start_date,
-                    "end_date": end_date,
-                    "calendar_days": cal_days,
-                    "nights_with_data": nights_used,
-                    "data_min_date": bounds["min_d"],
-                    "data_max_date": bounds["max_d"],
-                },
                 "compliance": {
                     "total_usage_hours": round(total_usage_h, 2),
-                    "avg_usage_hours": round(total_usage_h / nights_used, 2) if nights_used else 0.0,
+                    "avg_usage_hours": round(total_usage_h / nights_used, 2),
                     "avg_usage_all_days": round(total_usage_h / cal_days, 2),
-                    "median_usage_hours": round(float(np.median(usage_list)), 2) if usage_list else 0.0,
+                    "median_usage_hours": round(float(np.median(usage_list)), 2),
                     "nights_ge_4h": nights_ge_4h,
-                    "compliance_pct_used_nights": round(nights_ge_4h / nights_used * 100.0, 1) if nights_used else 0.0,
+                    "compliance_pct_used_nights": round(nights_ge_4h / nights_used * 100.0, 1),
                     "compliance_pct_period": round(nights_ge_4h / cal_days * 100.0, 1),
                 },
-                "ahi_breakdown": {
-                    "total_ahi": round(total_ahi, 2),
-                    "ahi_no_ch": round(ahi_no_ch, 2),
-                    "oahi": round(oahi, 2),
-                    "cahi": round(cahi, 2),
-                    "oa_index": round(oa_idx, 2),
-                    "ca_index": round(ca_idx, 2),
-                    "oh_index": round(oh_idx, 2),
-                    "ch_index": round(ch_idx, 2),
-                    "h_index": round(h_idx, 2),
-                    "rera_index": round(rera_idx, 2),
-                    "snore_index": round(snore_idx, 2),
-                    "fl_index": round(fl_idx, 2),
-                    "counts": {
-                        "oa": oa_total,
-                        "ca": ca_total,
-                        "oh": oh_total,
-                        "ch": ch_total,
-                        "hypopnea": max(hyp_total, oh_total + ch_total),
-                        "rera": rera_total,
-                        "snore": snore_total,
-                        "fl": fl_total,
-                    },
-                },
+                "ahi_breakdown": _event_summary(daily_rows),
                 "pressure": {
                     "min": round(min(p_mins), 2) if p_mins else None,
-                    "median": _weighted_stat(daily_rows, "pressure_median"),
-                    "p95": _weighted_stat(daily_rows, "pressure_p95"),
+                    "median": _weighted_stat(measurements, "pressure_median"),
+                    "p95": _weighted_stat(measurements, "pressure_p95"),
                     "max": round(max(p_maxs), 2) if p_maxs else None,
-                    "epap_median": _weighted_stat(daily_rows, "epap_median"),
-                    "ipap_median": _weighted_stat(daily_rows, "ipap_median"),
-                    "epap_p95": latest_sess["epap_p95"] if latest_sess else None,
-                    "ipap_p95": latest_sess["ipap_p95"] if latest_sess else None,
+                    "epap_median": _weighted_stat(measurements, "epap_median"),
+                    "ipap_median": _weighted_stat(measurements, "ipap_median"),
+                    "epap_p95": _weighted_stat(measurements, "epap_p95"),
+                    "ipap_p95": _weighted_stat(measurements, "ipap_p95"),
                 },
                 "leak": {
-                    "total_median": _weighted_stat(daily_rows, "leak_total_median"),
-                    "total_p95": _weighted_stat(daily_rows, "leak_total_p95"),
-                    "unintentional_median": _weighted_stat(daily_rows, "leak_unintentional_median"),
-                    "unintentional_p95": _weighted_stat(daily_rows, "leak_unintentional_p95"),
-                    "large_leak_pct": _weighted_stat(daily_rows, "large_leak_pct") or 0.0,
+                    "total_median": _weighted_stat(measurements, "leak_total_median"),
+                    "total_p95": _weighted_stat(measurements, "leak_total_p95"),
+                    "unintentional_median": _weighted_stat(measurements, "leak_unintentional_median"),
+                    "unintentional_p95": _weighted_stat(measurements, "leak_unintentional_p95"),
+                    "large_leak_pct": _weighted_stat(measurements, "large_leak_pct"),
                 },
                 "latest_settings": latest_sess,
-                "daily": [dict(r) for r in daily_rows],
             }
         )
 
-    @app.get("/api/sessions")
+    @app.get("/sessions")
     def list_sessions(
         start: str | None = None,
         end: str | None = None,
         limit: int = Query(default=120, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0, le=2**63 - 1),
+        primary_only: bool = False,
     ) -> dict[str, Any]:
+        _validate_dates(start, end)
         conn = get_read_connection(resolved_db)
         clauses: list[str] = []
         params: list[Any] = []
@@ -516,22 +544,26 @@ def create_app(
         if end:
             clauses.append("s.sleep_date <= ?")
             params.append(end)
+        if primary_only:
+            clauses.append("s.id IN (SELECT session_id FROM daily_session_links)")
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        params.append(limit)
+        total = conn.execute(f"SELECT COUNT(*) FROM nightly_sessions s {where}", params).fetchone()[0]
         rows = conn.execute(
             f"""
             SELECT s.*, d.serial AS device_serial, d.model AS device_model
-            FROM sessions s
-            JOIN devices d ON d.id = s.device_id
+            FROM nightly_sessions s JOIN devices d ON d.id = s.device_id
             {where}
-            ORDER BY s.start_time_ms DESC
-            LIMIT ?
+            ORDER BY s.sleep_date DESC, s.start_time_ms DESC, s.id DESC
+            LIMIT ? OFFSET ?
             """,
-            params,
+            (*params, limit, offset),
         ).fetchall()
-        return {"sessions": [dict(r) for r in rows]}
+        return {
+            "total": total,
+            "sessions": [reporting_session(r) for r in rows],
+        }
 
-    @app.get("/api/sessions/{session_id}")
+    @app.get("/sessions/{session_id}")
     def get_session(session_id: int) -> dict[str, Any]:
         conn = get_read_connection(resolved_db)
         row = conn.execute(
@@ -553,18 +585,7 @@ def create_app(
                 (session_id,),
             ).fetchall()
         ]
-        events = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT id, event_code, event_type, start_ms, end_ms, duration_sec, counts_for_ahi
-                FROM respiratory_events
-                WHERE session_id = ?
-                ORDER BY end_ms ASC
-                """,
-                (session_id,),
-            ).fetchall()
-        ]
+        events = _read_events(conn, session_id, row)
         chans = [
             r["channel"]
             for r in conn.execute(
@@ -573,13 +594,13 @@ def create_app(
             ).fetchall()
         ]
         return {
-            "session": dict(row),
+            "session": reporting_session(row),
             "slices": slices,
             "events": events,
             "available_channels": chans,
         }
 
-    @app.get("/api/sessions/{session_id}/waveforms")
+    @app.get("/sessions/{session_id}/waveforms")
     def get_waveforms(
         session_id: int,
         channels: str = Query(default="flow,mask_pressure,therapy_pressure,leak_total,leak_unintentional"),
@@ -589,7 +610,7 @@ def create_app(
     ) -> Response:
         conn = get_read_connection(resolved_db)
         sess = conn.execute(
-            "SELECT start_time_ms, end_time_ms FROM sessions WHERE id = ?", (session_id,)
+            "SELECT start_time_ms, end_time_ms, source_type FROM sessions WHERE id = ?", (session_id,)
         ).fetchone()
         if sess is None:
             raise HTTPException(status_code=404, detail="Session not found")
@@ -605,18 +626,7 @@ def create_app(
             ch: _decode_waveform_range(conn, db_key, ino, session_id, ch, s_ms, e_ms, max_points)
             for ch in chan_list
         }
-        events = [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT id, event_code, event_type, start_ms, end_ms, duration_sec, counts_for_ahi
-                FROM respiratory_events
-                WHERE session_id = ? AND end_ms >= ? AND start_ms <= ?
-                ORDER BY end_ms ASC
-                """,
-                (session_id, s_ms, e_ms),
-            ).fetchall()
-        ]
+        events = _read_events(conn, session_id, sess, s_ms, e_ms)
         return _FastJSONResponse(
             {
                 "session_id": session_id,
@@ -629,170 +639,152 @@ def create_app(
             }
         )
 
-    @app.post("/api/import/upload")
-    async def upload_import(
-        files: list[UploadFile] = File(...),
-        relative_paths: list[str] | None = Form(default=None),
-    ) -> dict[str, Any]:
-        """Accept dragged-and-dropped SD card folders, raw SEFAM files, ZIP archives, or Access Lite PDF/CSV/TXT."""
-        if not files:
-            raise HTTPException(status_code=400, detail="No files uploaded")
+    return app
 
-        with tempfile.TemporaryDirectory(prefix="nea_upload_") as tmp:
-            tmp_root = Path(tmp)
-            saved_paths: list[Path] = []
-            for idx, up in enumerate(files):
-                rel_raw = (
-                    relative_paths[idx]
-                    if (relative_paths and idx < len(relative_paths) and relative_paths[idx])
-                    else (up.filename or f"file_{idx}")
-                )
-                # Prevent path traversal
-                clean_parts = [p for p in rel_raw.replace("\\", "/").split("/") if p not in ("", ".", "..")]
-                if not clean_parts:
-                    clean_parts = [f"file_{idx}"]
-                dst = tmp_root.joinpath(*clean_parts)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                content = await up.read()
-                dst.write_bytes(content)
-                saved_paths.append(dst)
 
-            # Extract any uploaded ZIP archive
-            for sp in list(saved_paths):
-                if sp.suffix.lower() == ".zip":
-                    extract_dir = tmp_root / f"_unzip_{sp.stem}"
-                    extract_dir.mkdir(parents=True, exist_ok=True)
-                    with zipfile.ZipFile(sp, "r") as zf:
-                        for member in zf.infolist():
-                            if member.is_dir():
-                                continue
-                            m_parts = [p for p in member.filename.replace("\\", "/").split("/") if p not in ("", ".", "..")]
-                            if not m_parts:
-                                continue
-                            m_dst = extract_dir.joinpath(*m_parts)
-                            m_dst.parent.mkdir(parents=True, exist_ok=True)
-                            with zf.open(member) as src_f, m_dst.open("wb") as out_f:
-                                shutil.copyfileobj(src_f, out_f)
+def _demo_routes() -> APIRouter:
+    scratch = tempfile.TemporaryDirectory(prefix="nea_demo_")
+    db = Path(scratch.name) / "sample.sqlite"
+    lock = threading.Lock()
+    ready = False
 
-            # Check if upload contains raw SEFAM DATA_*.INI files (even if flattened without DATA_nnn folder)
-            ini_files = list(tmp_root.rglob("DATA_*.INI")) + list(tmp_root.rglob("data_*.ini"))
-            if ini_files:
-                # If user dropped loose DATA_000.* files flat into root, group them under 1265R/00000000/DATA_000/
-                needs_grouping = any(not p.parent.name.upper().startswith("DATA_") for p in ini_files)
-                if needs_grouping:
-                    grouped = tmp_root / "_grouped" / "1265R" / "00000000"
-                    for f in tmp_root.rglob("DATA_*.*"):
-                        if f.is_file() and "_grouped" not in f.parts:
-                            stem = f.stem.upper()
-                            target_dir = grouped / stem
-                            target_dir.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(f, target_dir / f.name.upper())
-                    import_root = tmp_root / "_grouped"
-                else:
-                    import_root = tmp_root
+    def prepare() -> None:
+        # Keep the temporary directory alive for as long as this instance is serving.
+        nonlocal ready
+        with lock:
+            if not ready:
+                with tempfile.TemporaryDirectory(dir=scratch.name) as folder:
+                    generate_synthetic_nea_card(folder, nights=30, serial_digits="00000000")
+                    import_sefam_directory(folder, db_path=db, archive_raw=False)
+                ready = True
 
-                try:
-                    imp = import_sefam_directory(
-                        import_root, db_path=resolved_db, raw_dir=resolved_raw, source_type="sd_card"
-                    )
-                    return {
-                        "kind": "sd_card",
-                        "device_serial": imp.device_serial,
-                        "model": imp.model,
-                        "sessions_added": imp.sessions_added,
-                        "sessions_updated": imp.sessions_updated,
-                        "sessions_skipped": imp.sessions_skipped,
-                        "sleep_dates": imp.sleep_dates,
-                        "warnings": imp.warnings[:10],
-                    }
-                except Exception as exc:  # noqa: BLE001
-                    raise HTTPException(status_code=422, detail=f"SEFAM SD parse error: {exc}") from exc
+    router = APIRouter(dependencies=[Depends(prepare)])
+    router.include_router(_report_routes(db))
+    return router
 
-            # Check for archived BLE JSON sync dump(s)
-            json_files = [p for p in saved_paths if p.suffix.lower() == ".json"]
-            if json_files:
-                total_added = 0
-                total_updated = 0
-                total_skipped = 0
-                all_dates: set[str] = set()
-                all_warnings: list[str] = []
-                last_serial = ""
-                for jf in json_files:
-                    try:
-                        res = import_ble_dump(jf, db_path=resolved_db, raw_dir=resolved_raw)
-                        total_added += res.sessions_added
-                        total_updated += res.sessions_updated
-                        total_skipped += res.sessions_skipped
-                        all_dates.update(res.sleep_dates)
-                        all_warnings.extend(res.warnings)
-                        if res.device.serial:
-                            last_serial = res.device.serial
-                    except Exception as exc:  # noqa: BLE001
-                        raise HTTPException(
-                            status_code=422, detail=f"BLE dump parse error ({jf.name}): {exc}"
-                        ) from exc
-                return {
-                    "kind": "ble_dump",
-                    "device_serial": last_serial,
-                    "model": "Néa Auto",
-                    "sessions_added": total_added,
-                    "sessions_updated": total_updated,
-                    "sessions_skipped": total_skipped,
-                    "sleep_dates": sorted(all_dates),
-                    "warnings": all_warnings[:10],
-                }
 
-            # Otherwise treat as Sefam Access Lite / Analyze report(s) (PDF / CSV / TXT)
-            report_files = [
-                p for p in saved_paths if p.suffix.lower() in (".pdf", ".csv", ".txt")
-            ]
-            if not report_files:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Unrecognized upload. Drop a SEFAM SD card folder (containing DATA_nnn.INI/.FLW/.PRE/.LK/.LOG), a .zip archive, or a Sefam Access Lite .pdf/.csv/.txt report.",
-                )
+def create_app(
+    db_path: Path | str | None = None,
+    raw_dir: Path | str | None = None,
+) -> FastAPI:
+    resolved_db = Path(db_path or os.environ.get("NEA_DB_PATH") or DEFAULT_DB_PATH).resolve()
+    resolved_raw = Path(raw_dir or os.environ.get("NEA_RAW_DIR") or DEFAULT_RAW_DIR)
+    init_db(resolved_db)
+    app = FastAPI(
+        title="SEFAM Néa Auto Local Reporter API",
+        version="0.3.0",
+        docs_url=None,
+        redoc_url=None,
+        default_response_class=_FastJSONResponse,
+    )
+    dev_origins = ("http://127.0.0.1:5173", "http://localhost:5173", "http://[::1]:5173")
+    app.add_middleware(
+        CORSMiddleware, allow_origins=dev_origins, allow_methods=["GET", "POST", "PUT"]
+    )
 
-            total_added = 0
-            total_updated = 0
-            all_dates: set[str] = set()
-            all_warnings: list[str] = []
-            for rf in report_files:
-                res = import_access_lite_report(rf, db_path=resolved_db, raw_dir=resolved_raw)
-                total_added += res.rows_imported
-                total_updated += res.rows_updated
-                all_dates.update(res.sleep_dates)
-                all_warnings.extend(res.warnings)
+    @app.middleware("http")
+    async def local_browser(request: Request, call_next):
+        # CORS alone doesn't stop a cross-site form POST from starting an import.
+        origin = request.headers.get("origin")
+        local = request.url.hostname in ("localhost", "127.0.0.1", "::1")
+        if not local:
+            return JSONResponse({"detail": "Open Néa Reporter on localhost."}, 403)
+        if origin and origin not in dev_origins and origin != f"{request.url.scheme}://{request.url.netloc}":
+            return JSONResponse({"detail": "Only the local dashboard may access this API."}, 403)
+        if not origin and request.headers.get("sec-fetch-site") == "cross-site" and request.url.path.startswith("/api/"):
+            return JSONResponse({"detail": "Cross-site access is disabled."}, 403)
+        response = await call_next(request)
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
-            return {
-                "kind": "access_lite",
-                "files_processed": len(report_files),
-                "sessions_added": total_added,
-                "sessions_updated": total_updated,
-                "sessions_skipped": 0,
-                "sleep_dates": sorted(all_dates),
-                "warnings": all_warnings[:10],
-            }
+    app.include_router(_report_routes(resolved_db), prefix="/api")
+    app.include_router(_demo_routes(), prefix="/api/demo", include_in_schema=False)
 
-    @app.post("/api/import/fixtures")
-    def load_synthetic_fixtures(nights: int = Query(default=14, ge=1, le=90)) -> dict[str, Any]:
-        """Generate and import synthetic SEFAM Nea Auto SD card sessions for immediate testing."""
-        fixture_dir = resolved_db.parent / "fixtures" / "synthetic_nea_card"
-        generate_synthetic_nea_card(fixture_dir, nights=nights)
-        imp = import_sefam_directory(
-            fixture_dir, db_path=resolved_db, raw_dir=resolved_raw, source_type="sd_card"
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        conn = get_read_connection(resolved_db)
+        dev = _row_to_dict(conn.execute(
+            "SELECT d.* FROM devices d JOIN nightly_sessions s ON d.id = s.device_id "
+            "ORDER BY s.start_time_ms DESC LIMIT 1"
+        ).fetchone())
+        counts = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS session_count,
+                SUM(CASE WHEN has_waveforms = 1 THEN 1 ELSE 0 END) AS waveform_session_count,
+                MIN(sleep_date) AS first_date,
+                MAX(sleep_date) AS last_date
+            FROM nightly_sessions
+            """
+        ).fetchone()
+        last_run = _row_to_dict(
+            conn.execute("SELECT * FROM import_runs ORDER BY id DESC LIMIT 1").fetchone()
         )
         return {
-            "kind": "synthetic_fixture",
-            "fixture_dir": str(fixture_dir),
-            "device_serial": imp.device_serial,
-            "model": imp.model,
-            "sessions_added": imp.sessions_added,
-            "sessions_updated": imp.sessions_updated,
-            "sessions_skipped": imp.sessions_skipped,
-            "sleep_dates": imp.sleep_dates,
+            "status": "ok",
+            "app": "nea-reporter",
+            "db_path": str(resolved_db),
+            "device": dev
+            or {
+                "brand": "Sefam",
+                "model": "Néa Auto",
+                "model_code": "1265R",
+                "ref_code": "M-117012",
+                "humidifier_ref": "M-217030-01",
+                "serial": "Not yet imported",
+            },
+            "session_count": int(counts["session_count"] or 0),
+            "waveform_session_count": int(counts["waveform_session_count"] or 0),
+            "first_date": counts["first_date"],
+            "last_date": counts["last_date"],
+            "last_import": last_run,
         }
 
-    @app.post("/api/import/ezshare")
+    @app.get("/api/notes")
+    def list_notes(start: date, end: date) -> dict[str, str]:
+        conn = get_read_connection(resolved_db)
+        return dict(conn.execute(
+            "SELECT sleep_date, note FROM night_notes WHERE sleep_date BETWEEN ? AND ? AND note != ''",
+            (start.isoformat(), end.isoformat()),
+        ).fetchall())
+
+    @app.put("/api/notes/{sleep_date}")
+    def write_note(sleep_date: date, note: str = Body(embed=True, max_length=2000)) -> dict[str, str]:
+        conn = get_connection(resolved_db)
+        key = sleep_date.isoformat()
+        try:
+            if not conn.execute("SELECT 1 FROM daily_summaries WHERE sleep_date=?", (key,)).fetchone():
+                raise HTTPException(404, "Night not found")
+            conn.execute(
+                """INSERT INTO night_notes (sleep_date, note) VALUES (?, ?)
+                   ON CONFLICT(sleep_date) DO UPDATE SET note=excluded.note, updated_at=CURRENT_TIMESTAMP""",
+                (key, note.strip()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return {"note": note.strip()}
+
+    import_lock = threading.Lock()
+
+    def single_import():
+        if not import_lock.acquire(blocking=False):
+            raise HTTPException(409, "An import is already running. Wait for it to finish.")
+        try:
+            yield
+        finally:
+            import_lock.release()
+
+    @app.post("/api/import/upload", dependencies=[Depends(single_import)])
+    async def upload_import(request: Request) -> dict[str, Any]:
+        """Accept SD folders, raw files, ZIPs, archived BLE dumps and Access Lite reports."""
+        async with request.form(max_files=MAX_FILES, max_fields=MAX_FILES) as form:
+            return await run_in_threadpool(import_upload, form, resolved_db, resolved_raw)
+
+    @app.post("/api/import/ezshare", dependencies=[Depends(single_import)])
     def trigger_ezshare_sync(url: str = Query(default=DEFAULT_EZSHARE_URL)) -> dict[str, Any]:
         res = sync_ezshare(base_url=url, db_path=resolved_db, raw_dir=resolved_raw)
         if not res.reachable:
@@ -803,6 +795,8 @@ def create_app(
             "kind": "ezshare",
             "files_downloaded": res.files_downloaded,
             "files_skipped": res.files_skipped,
+            "sleep_dates": res.import_summary.sleep_dates if res.import_summary else [],
+            "warnings": res.import_summary.warnings[:10] if res.import_summary else [],
             "sessions_added": res.import_summary.sessions_added if res.import_summary else 0,
             "sessions_updated": res.import_summary.sessions_updated if res.import_summary else 0,
             "sessions_skipped": res.import_summary.sessions_skipped if res.import_summary else 0,
@@ -826,7 +820,7 @@ def create_app(
             "last_ble_sync": last_ble,
         }
 
-    @app.post("/api/import/ble")
+    @app.post("/api/import/ble", dependencies=[Depends(single_import)])
     async def trigger_ble_sync(
         address: str | None = Query(default=None),
         max_sessions: int = Query(default=100, ge=1, le=500),
@@ -881,11 +875,8 @@ def create_app(
 
         @app.get("/{full_path:path}")
         def spa_fallback(full_path: str) -> FileResponse:
-            if full_path.startswith("api/"):
+            if full_path.startswith("api/") or full_path in {"docs", "redoc"}:
                 raise HTTPException(status_code=404, detail="API route not found")
-            candidate = WEB_DIST_DIR / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(candidate)
             return FileResponse(WEB_DIST_DIR / "index.html")
 
     return app

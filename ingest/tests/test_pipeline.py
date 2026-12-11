@@ -171,7 +171,7 @@ def test_full_sd_pipeline_dedup_and_api(tmp_path: Path) -> None:
 
     # Test FastAPI endpoints
     app = create_app(db_path=db_path, raw_dir=raw_dir)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
 
     health = client.get("/api/health").json()
     assert health["status"] == "ok"
@@ -295,7 +295,7 @@ def test_upload_endpoint_drag_and_drop(tmp_path: Path) -> None:
     generate_synthetic_nea_card(card_dir, nights=2, duration_scale=0.03)
 
     app = create_app(db_path=db_path, raw_dir=raw_dir)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
 
     # Simulate browser folder drag-and-drop with relative_paths
     files_payload = []
@@ -501,7 +501,7 @@ def test_sefam_ble_session_parse_import_waveforms_and_api(tmp_path: Path) -> Non
 
     # Verify REST API serves BLE 1-min waveforms, events, report, and /api/ble/status
     app = create_app(db_path=db_path, raw_dir=raw_dir)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
 
     ble_st = client.get("/api/ble/status").json()
     assert ble_st["available"] is True

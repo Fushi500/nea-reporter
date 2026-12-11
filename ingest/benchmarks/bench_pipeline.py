@@ -128,7 +128,7 @@ def run_benchmarks() -> dict[str, Any]:
 
         # --- 3. API waveform envelope + raw zoom + clinical report on 8h-scale SD DB ---
         app = create_app(db_path=sd_db, raw_dir=sd_raw)
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://127.0.0.1")
         sess_list = client.get("/api/sessions").json()["sessions"]
         sid = sess_list[0]["id"]
         s_ms = sess_list[0]["start_time_ms"]

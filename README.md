@@ -1,137 +1,98 @@
-# SEFAM Néa Auto Local Reporter (`nea-reporter`)
+# Néa Reporter
 
-Open-source, 100% local Bluetooth (BLE) + SD card data ingestion pipeline, clinical API, and web dashboard for **SEFAM Néa Auto (`REF M-117012` / `1265R`)** CPAP devices.
+Review SEFAM Néa Auto (1265R, REF M-117012) CPAP recordings on your own computer. Import a card or report, follow nightly changes, inspect a session and print a summary for an appointment.
 
-All therapy data stays **100% local** in `./data/nea.sqlite` and `./data/raw/`. No cloud accounts, no telemetry, no third-party servers.
+![Néa Reporter dashboard showing 30 synthetic nights](docs/overview.png)
 
-> **Medical Device Safety:** The BLE engine enforces a strict **read-only opcode allowlist** (`ALLOWED_READ_OPCODES` in `ingest/nea_ingest/sefam_ble.py`). Write, prescription, clock, Wi-Fi, remote button, and erase commands are rejected in code and never transmitted.
+## Start on Linux or macOS
 
----
-
-## Features
-
-- **Direct Bluetooth (BLE) Sync — No SD Card Required:**
-  - Reverse-engineered `0xABF0` / `0xABF1` / `0xABF2` protocol ([`docs/sefam-ble-protocol.md`](docs/sefam-ble-protocol.md)).
-  - Reads the entire **1.5 MB QSPI circular session ring buffer** at **1-minute resolution**: Pressure, Total & Unintentional Leak (exact SEFAM vent-leak formula), **OA / CA / OH / CH** events, Snore, Upper Airway Tendency, Cheyne-Stokes, Ramp/Mask-off slices, and machine settings.
-  - **Incremental daily sync:** caches device BLE address, exits scanning on first match, reuses 79-byte headers, and stops immediately upon reaching already-imported nights (**~43× fewer BLE transfers** on daily morning syncs).
-- **Full 10 Hz SD Card & ez Share Wi-Fi SD Parser:**
-  - Standalone XOR-`0xBF` binary parser ([`docs/sefam-format.md`](docs/sefam-format.md)) with vectorized NumPy signal processing and multi-core session ingestion.
-- **Sefam Access Lite PDF / CSV / TXT Importer & CSV Exporter:**
-  - Export clean `nea_nightly_summary.csv`, `nea_minute_by_minute.csv`, and `nea_events.csv` bundles with one command (`nea-ingest export-csv`).
-- **Fast Local REST API + Interactive Web Dashboard:**
-  - Pooled WAL/mmap SQLite reads, LRU-cached chunk decompression, vectorized int16 envelope bucketing, and `orjson` NumPy serialization.
-
----
-
-## Architecture
-
-```text
-nea-reporter/
-├── docs/
-│   ├── sefam-ble-protocol.md    # Reverse-engineered SEFAM Néa Auto (1265R) BLE & QSPI spec
-│   └── sefam-format.md          # SEFAM SD card binary waveform & .LOG specification
-├── ingest/                      # Python 3.11+ BLE sync, SD parser, CSV export & FastAPI server
-│   ├── ble_probe.py             # Generic BLE GATT scanner & JSONL capture tool
-│   ├── benchmarks/              # Reproducible performance benchmark suite
-│   ├── nea_ingest/
-│   │   ├── sefam_ble.py         # Strictly read-only BLE client, vectorized QSPI parser & CSV export
-│   │   ├── sefam_parser.py      # Multi-core vectorized SD card binary parser
-│   │   ├── access_lite_importer.py  # Sefam Access Lite / Analyze PDF/CSV/TXT importer
-│   │   ├── ezshare_sync.py      # ez Share Wi-Fi SD HTTP client
-│   │   ├── fixture_generator.py # Synthetic SEFAM Néa Auto card generator for tests
-│   │   ├── schema.py            # SQLite schema, pooled WAL/mmap readers & batched daily rollups
-│   │   ├── api.py               # FastAPI server + vectorized LOD waveform engine
-│   │   └── cli.py               # Unified `nea-ingest` CLI
-│   └── tests/                   # End-to-end pytest suite (anonymized synthetic fixtures)
-├── web/                         # React + TypeScript + Vite + Tailwind dashboard & Canvas viewer
-└── macos/                       # macOS launchd LaunchAgent (`StartOnMount` + ez Share polling)
-```
-
----
-
-## Quickstart (macOS & Linux)
+Use Node.js 22 with npm, plus either uv or Python 3.11+ with venv and pip. From the project root, run
 
 ```bash
-# 1. Python ingestion engine & local API (using uv, or python3 -m venv + pip)
+./start
+```
+
+Open [Néa Reporter](http://127.0.0.1:8765). The first launch installs dependencies and builds the dashboard. Subsequent launches reuse the local build. Press Ctrl+C in the terminal to stop it. Run `./start --build` for setup alone.
+
+On Linux with a systemd user session, `./start --install-desktop` adds **Néa Reporter** to your app launcher. Opening the shortcut starts the local server on demand. You can also use `./start --background` to start it without opening a window. Stop the background server with `systemctl --user stop nea-reporter`. The shortcut references this checkout, so rerun the installer if you move it.
+
+## Bring in recordings
+
+An empty database opens a read-only **Sample data** view. These 30 generated nights live in a separate temporary database. Select the × beside the label to see the empty library, or import your recordings directly from the sample view.
+
+| Source | How to use it | What you get |
+|---|---|---|
+| SD card | Drop the card folder or ZIP on the page, or use **Import → Choose folder**. Select one device at a time. | Available signals including airflow, pressure and leak, plus events from the recording log |
+| Bluetooth | Wake the Néa Auto, enable Bluetooth and choose **Sync Bluetooth**. Use **Import → Sync options** for a device address or to re-read older sessions. | Minute readings and event counts. Bluetooth provides no breath-level airflow or exact event durations. |
+| Bluetooth archive | Use **Choose files** with one or more `ble_sync_*.json` archives. | Offline replay of saved minute recordings |
+| ez Share Wi-Fi SD | Connect to the card's network and open **Import → ez Share Wi-Fi card**. | The SD recordings available on the card |
+| Access Lite or Analyze | Import a CSV, TXT or text-based PDF. Scanned images require a text export. | Nightly summaries where available. Period-only reports appear separately. |
+
+The Bluetooth client allows only read operations. It cannot change machine settings. Imports show added, updated and unchanged counts plus any warnings. Reimport a more complete recording to fill in missing data. Retain your original files.
+
+## Review and export
+
+- **Overview** opens on the 30 days ending with the most recent recording. Choose a preset or the calendar for a custom interval. Pick any metric to change the trend, then select a bar or a history row. Arrow keys move between bars.
+- **Night details** lists individual sessions. Save a private note to record changes such as a mask switch. Use the **With notes** filter to find these nights again.
+- **[Waveforms](docs/waveforms.png)** supports zoom, drag to pan, event filters and a clickable timeline. Select an event to center the signals on it. Change sessions with the date list or arrows.
+- **Report** uses the same dates. Optional names and report comments stay in the current tab until a reload or dataset change. Private night notes appear only if you check the inclusion box. Choose **Print / Save PDF** to open the print dialog.
+- **Export CSV** includes all nights in the date range, regardless of sorting, pagination or history filter. It omits free text and device identifiers. Sample exports are marked and rejected by the personal importer.
+
+## How to read the numbers
+
+Each date uses one source, preferring detailed SD data, then Bluetooth minute data, then a summary. Repeated imports of the same recording do not add hours twice. When more than one device appears, review the warning and check the dates. Use a separate database for each person.
+
+AHI uses events per hour of recorded use. Summary-only nights contribute their reported rates weighted by hours. The event breakdown and the option to exclude central hypopneas use detailed recordings only. Pressure and leak percentiles are duration-weighted averages of available session statistics. A dash indicates missing data. The report shows the four-hour count over both recorded and calendar nights.
+
+The software presents device estimates for review with a clinician. It does not diagnose a condition or prescribe settings.
+
+## Storage, privacy and upgrades
+
+The dashboard uses a local API and bundled fonts. It has no cloud sign-in or analytics. The launcher binds to `127.0.0.1`. Browser requests are restricted to the dashboard origin and loopback development servers on port 5173. Local programs can still access the service. Run it on a trusted computer and keep the data directory and exports private.
+
+The SQLite database and saved notes live in `data/nea.sqlite`. The default raw archive is `data/raw/`. Stop the app before copying the whole `data/` directory for a backup. Data and exported reports can contain identifying information. The app does not encrypt these files.
+
+The first run upgrades older databases and rebuilds the daily summaries. Unverified zero AHI readings from older SD imports are hidden until the log can be checked. Reimport the card to check them. Replay a saved Bluetooth JSON file or re-read older sessions to refresh legacy leak statistics.
+
+To run a second, separate library, use a different database, archive and port together.
+
+```bash
+NEA_DB_PATH="$HOME/nea-other/nea.sqlite" NEA_RAW_DIR="$HOME/nea-other/raw" NEA_PORT=8766 ./start
+```
+
+## CLI and development
+
+After `./start --build`, run individual commands from the repository root. Replace the example paths with your files.
+
+```bash
+ingest/.venv/bin/nea-ingest --help
+ingest/.venv/bin/nea-ingest import-sd /path/to/card
+ingest/.venv/bin/nea-ingest import-report /path/to/report.csv
+ingest/.venv/bin/nea-ingest sync-ble
+ingest/.venv/bin/nea-ingest import-ble-dump /path/to/ble_sync_recording.json
+ingest/.venv/bin/nea-ingest export-csv --out ./csv_export
+```
+
+The CLI export writes session summaries, individual events and Bluetooth minute readings when matching raw captures are available. For another library, put `--db` and `--raw-dir` before the subcommand. The default `generate-fixtures --import` target is `data/fixtures/sample.sqlite`.
+
+The [SD format](docs/sefam-format.md) and [Bluetooth protocol](docs/sefam-ble-protocol.md) describe the source data. The backend uses FastAPI, SQLite and NumPy. The frontend uses React, TypeScript, Vite and Canvas. For live frontend edits, keep the local API running and run `npm run dev` from `web/`.
+
+### Verification
+
+```bash
+./start --build
 cd ingest
-uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python -e ".[dev]"
-
-# 2. Build the local web dashboard
-cd ../web
-npm ci
-npm run build
-```
-
-### Sync Over Bluetooth (No SD Card Needed)
-
-Wake your SEFAM Néa Auto screen, make sure Bluetooth is ON in the machine menu, and run from a local GUI terminal (on macOS, CoreBluetooth requires running from Terminal rather than SSH):
-
-```bash
-cd ingest
-
-# Pull all new nights over Bluetooth (incremental by default; pass --full-resync to re-read all)
-.venv/bin/nea-ingest sync-ble
-
-# Export nightly summaries, minute-by-minute telemetry, and events to CSV
-.venv/bin/nea-ingest export-csv --out ./csv_export
-
-# Launch the local web dashboard at http://127.0.0.1:8765 (includes 1-click "Sync Bluetooth")
-.venv/bin/nea-ingest serve --host 127.0.0.1 --port 8765
-```
-
-### Other CLI Commands
-
-```bash
-cd ingest
-
-# Import a mounted SD card volume (10 Hz breath-by-breath flow, 5 Hz pressure, 1 Hz leak)
-.venv/bin/nea-ingest import-sd /Volumes/NO\ NAME
-
-# Import a Sefam Access Lite PDF / CSV / TXT report
-.venv/bin/nea-ingest import-report ~/Downloads/sefam_report.pdf
-
-# Replay an archived BLE JSON dump offline
-.venv/bin/nea-ingest import-ble-dump ../data/raw/ble/ble_sync_*.json
-
-# Generate synthetic 14-night test data for development
-.venv/bin/nea-ingest generate-fixtures --nights 14 --import
-```
-
----
-
-## Performance Benchmarks
-
-Measured via [`ingest/benchmarks/bench_pipeline.py`](ingest/benchmarks/bench_pipeline.py) (baseline vs. vectorized NumPy / `orjson` / WAL+mmap / incremental BLE):
-
-| Workload | Baseline | Optimized | Speedup |
-|---|---:|---:|---:|
-| Daily BLE sync (45 stored nights, 1 new night) | 1,350 `@U` reads | 31 `@U` reads | **43.5× fewer transfers** |
-| API 5-channel waveform envelope (`/waveforms`, 1800 pts) | 86.56 ms | 4.45 ms *(1.05 ms core)* | **19.4× faster** |
-| BLE QSPI binary parsing (45 nights / 18,000 mins) | 42.08 ms | 3.02 ms | **13.9× faster** |
-| 8-hour breath metrics (288,000 samples @ 10 Hz) | 31.38 ms | 2.32 ms | **13.5× faster** |
-| CSV export (45 nights / 18,000 minutes + events) | 150.97 ms | 38.36 ms | **3.9× faster** |
-| 1-second min/max/avg overview build (8h @ 10 Hz) | 12.19 ms | 4.21 ms | **2.9× faster** |
-| Multi-night SD card import (8 nights @ 10 Hz + archive) | 196.85 ms | 77.09 ms | **2.6× faster** |
-
----
-
-## Verification & Tests
-
-```bash
-# Python tests, linter, and benchmark
-cd ingest
-.venv/bin/pytest -v
 .venv/bin/ruff check .
+.venv/bin/pytest -q
 .venv/bin/python benchmarks/bench_pipeline.py
-
-# Web TypeScript check, ESLint, and build
 cd ../web
 npm run typecheck
 npm run lint
 npm run build
+npm test
 ```
 
-## License
+The browser tests start the compiled app on an ephemeral loopback port with a temporary database and synthetic files. They use system Chromium or Chrome on Linux. Set `CHROMIUM_PATH` to another executable or run `npx playwright install chromium` if needed.
 
-[MIT](LICENSE)
+[MIT license](LICENSE)

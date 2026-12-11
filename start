@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Build the local web app on first use and after source changes.
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+root="$PWD"
+bin="$root/ingest/.venv/bin/nea-ingest"
+python="$root/ingest/.venv/bin/python"
+port="${NEA_PORT:-8765}"
+url="http://127.0.0.1:$port"
+db="${NEA_DB_PATH:-$root/data/nea.sqlite}"
+raw="${NEA_RAW_DIR:-$root/data/raw}"
+mode="${1:-serve}"
+
+case "$mode" in
+  serve|--build|--background|--desktop|--install-desktop) ;;
+  *) echo "Usage: ./start [--build | --background | --install-desktop | --desktop]" >&2; exit 2 ;;
+esac
+if [[ ! -x "$bin" || ingest/pyproject.toml -nt "$bin" ]]; then
+  if command -v uv >/dev/null; then
+    if [[ ! -x "$python" ]]; then uv venv ingest/.venv --python 3.12; fi
+    uv pip install --python "$python" -e ./ingest
+  else
+    if [[ ! -x "$python" ]]; then python3 -m venv ingest/.venv; fi
+    "$python" -m pip install -e ./ingest
+  fi
+fi
+(
+  cd web
+  if [[ ! -x node_modules/.bin/vite || package-lock.json -nt node_modules/.package-lock.json ]]; then
+    npm ci --no-audit --no-fund
+  fi
+  if [[ ! -f dist/index.html || -n "$(find src index.html package-lock.json vite.config.ts tsconfig.json -newer dist/index.html -print -quit)" ]]; then
+    npm run build
+  fi
+)
+
+if [[ "$mode" == --build ]]; then exit 0; fi
+if [[ "$mode" == --install-desktop ]]; then
+  apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+  mkdir -p "$apps"
+  staging="$(mktemp -d "$apps/.nea-reporter.XXXXXX")"
+  entry="$staging/nea-reporter.desktop"
+  trap 'rm -f -- "$entry"; rmdir "$staging"' EXIT
+  cat > "$entry" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Néa Reporter
+GenericName=CPAP data viewer
+Comment=Review SEFAM therapy recordings locally
+Comment[ro]=Consultă local înregistrările terapiei SEFAM
+Exec="$root/start" --desktop
+Icon=$root/web/src/nea.svg
+Terminal=false
+Categories=Science;MedicalSoftware;
+Keywords=CPAP;SEFAM;Nea;Sleep;
+EOF
+  if command -v desktop-file-validate >/dev/null; then
+    desktop-file-validate "$entry"
+  fi
+  mv "$entry" "$apps/nea-reporter.desktop"
+  echo "Installed $apps/nea-reporter.desktop"
+  exit 0
+fi
+
+server=("$bin" --db "$db" --raw-dir "$raw" serve --host 127.0.0.1 --port "$port")
+if [[ "$mode" == serve ]]; then
+  exec "${server[@]}"
+fi
+
+# Start on demand under the user's session. No unit file or login hook is installed.
+if ! systemctl --user is-active --quiet nea-reporter.service; then
+  systemd-run --user --unit=nea-reporter --property=UMask=0077 --collect --quiet --working-directory="$root" "${server[@]}"
+fi
+if ! "$python" - "$url" "$db" <<'PY'
+import json
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+url, db = sys.argv[1:]
+local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+for _ in range(100):
+    try:
+        with local.open(url + "/api/health", timeout=1) as response:
+            status = json.load(response)
+        if status["app"] == "nea-reporter" and status["db_path"] == str(Path(db).resolve()):
+            break
+        sys.exit("Another application or database is using this port.")
+    except (OSError, ValueError, KeyError):
+        time.sleep(0.1)
+else:
+    sys.exit("Néa Reporter did not start. Check journalctl --user -u nea-reporter.")
+PY
+then
+  if command -v notify-send >/dev/null; then notify-send "Néa Reporter" "Could not open the local server. Check port $port."; fi
+  exit 1
+fi
+echo "$url"
+if [[ "$mode" == --desktop ]]; then
+  if command -v omarchy >/dev/null; then exec omarchy launch webapp "$url"; fi
+  exec xdg-open "$url"
+fi

@@ -183,9 +183,20 @@ class ParsedSession:
     channels: dict[str, ChannelSpec] = field(default_factory=dict)
     samples: dict[str, np.ndarray] = field(default_factory=dict)
     log_records: list[LogRecord] = field(default_factory=list)
+    has_ahi: bool = True
     settings: TherapySettings = field(default_factory=TherapySettings)
     content_checksum: str = ""
     warnings: list[str] = field(default_factory=list)
+
+    def channel_coverage(self) -> dict[str, dict[str, int]]:
+        return {
+            name: {
+                "samples": arr.size,
+                "seconds": arr.size // self.channels[name].freq,
+                "valid": int(np.count_nonzero(arr != INVALID_SAMPLE)),
+            }
+            for name, arr in self.samples.items()
+        }
 
 
 @dataclass
@@ -199,6 +210,7 @@ class ImportSummary:
     sessions_skipped: int = 0
     warnings: list[str] = field(default_factory=list)
     sleep_dates: list[str] = field(default_factory=list)
+    verified_dirs: set[str] = field(default_factory=set)
 
 
 def xor_header(data: bytes) -> bytes:
@@ -395,21 +407,31 @@ def read_log(path: Path) -> tuple[FileHeader | None, list[LogRecord]]:
     """Read a DATA_nnn.LOG file (38-byte XOR-0xBF header + plaintext 49-byte records)."""
     if not path.is_file():
         return None, []
-    raw = path.read_bytes()
-    head = xor_header(raw[:CHANNEL_HEADER_LEN])
-    hdr = parse_header(head)
-    if hdr is None:
-        return None, []
+    return _decode_log(path.read_bytes())
 
-    body_len = ((len(raw) - hdr.length) // LOG_RECORD_LEN) * LOG_RECORD_LEN
-    if body_len <= 0:
-        return hdr, []
-    mv = memoryview(raw)[hdr.length : hdr.length + body_len]
+
+def _decode_log(raw: bytes) -> tuple[FileHeader | None, list[LogRecord]]:
+    hdr = parse_header(xor_header(raw[:CHANNEL_HEADER_LEN]))
+    # A partial final record may be the only event in a recording still being written.
+    if hdr is None or len(raw) == hdr.length or (len(raw) - hdr.length) % LOG_RECORD_LEN:
+        return None, []
+    mv = memoryview(raw)[hdr.length:]
+    if mv[0] in (0, 0xFF) and raw.count(mv[0], hdr.length) == len(mv):
+        return None, []
     records = [
         LogRecord(utc_seconds=utc_sec, code=code, arg=(arg_hi << 8) | arg_lo, payload=payload)
         for utc_sec, code, arg_hi, arg_lo, payload in _LOG_UNPACK.iter_unpack(mv)
     ]
     return hdr, records
+
+
+def _same_recording(first: FileHeader, other: FileHeader) -> bool:
+    # Compare device wall clock fields directly. Short LOG headers have no UTC field.
+    return (
+        first.serial == other.serial
+        and first.local_start == other.local_start
+        and (not first.utc_epoch or not other.utc_epoch or first.utc_epoch == other.utc_epoch)
+    )
 
 
 def decode_comfort_and_circuit(raw_byte: int) -> tuple[int, int]:
@@ -858,24 +880,38 @@ def parse_session_dir(dir_path: Path) -> tuple[ParsedSession | None, str | None]
         hasher.update(str(chan_path.stat().st_size).encode("ascii"))
         hdr, arr, recs, chan_warnings = read_channel(chan_path, spec)
         warnings.extend(chan_warnings)
-        if hdr is not None and header is None:
-            header = hdr
-        if arr.size > 0:
+        if hdr is not None and arr.size > 0:
+            if header is not None and not _same_recording(header, hdr):
+                return None, f"{dir_name}: mismatched recording headers in {chan_path.name}. Skipped."
+            if header is None or not header.utc_epoch:
+                header = hdr
             samples[chan_name] = arr
             record_count = max(record_count, recs)
             hasher.update(arr[:256].tobytes())
             hasher.update(arr[-256:].tobytes())
 
     if header is None:
-        return None, f"{dir_name}: no readable channel header"
-    if not samples:
         return None, f"{dir_name}: no populated channels (stub directory)"
+    if ini_start is not None and ini_start != header.local_start:
+        return None, f"{dir_name}: .INI and channel start times differ. Skipped."
 
     log_records: list[LogRecord] = []
     log_path = files_by_upper.get(f"{dir_name.upper()}.LOG")
+    log_issue = "missing .LOG"
     if log_path is not None:
-        hasher.update(log_path.read_bytes())
-        _, log_records = read_log(log_path)
+        raw_log = log_path.read_bytes()
+        hasher.update(raw_log)
+        log_header, records = _decode_log(raw_log)
+        if log_header is None:
+            log_issue = "empty, truncated or invalid .LOG"
+        elif not _same_recording(header, log_header):
+            log_issue = ".LOG header belongs to another device or recording"
+        else:
+            log_records = records
+            log_issue = "missing session UTC timestamp"
+    has_ahi = bool(header.utc_epoch and log_records)
+    if not has_ahi:
+        warnings.append(f"{dir_name}: {log_issue}. AHI unavailable.")
 
     settings = TherapySettings()
     for rec in log_records:
@@ -897,6 +933,7 @@ def parse_session_dir(dir_path: Path) -> tuple[ParsedSession | None, str | None]
             channels=specs,
             samples=samples,
             log_records=log_records,
+            has_ahi=has_ahi,
             settings=settings,
             content_checksum=hasher.hexdigest(),
             warnings=warnings,
@@ -906,32 +943,60 @@ def parse_session_dir(dir_path: Path) -> tuple[ParsedSession | None, str | None]
 
 
 def archive_raw_tree(
-    serial_dir: Path, model_code: str, raw_root: Path, conn: sqlite3.Connection, serial: str
+    serial_dir: Path,
+    model_code: str,
+    raw_root: Path,
+    conn: sqlite3.Connection,
+    serial: str,
+    accepted_dirs: set[Path] | None = None,
 ) -> None:
-    """Copy raw SD card files into ./data/raw/<model_code>/<serial>/ in a single read pass."""
-    dst_serial = raw_root / (model_code or "1265R") / serial_dir.name
-    dst_serial.mkdir(parents=True, exist_ok=True)
+    """Archive accepted recordings, preserving each revision of a reused card slot."""
+    suffix = serial.removeprefix(model_code)
+    # Loose files selected in a browser arrive under a temporary directory.
+    folder = suffix if suffix.isdigit() else serial_dir.name
+    dst_serial = raw_root / (model_code or "1265R") / folder
     if serial_dir.resolve() == dst_serial.resolve():
         return
 
-    files_to_archive = [p for p in serial_dir.rglob("*") if p.is_file()]
-    if not files_to_archive:
-        return
+    groups: list[list[Path]] = []
+    for path in serial_dir.iterdir():
+        if path.is_file():
+            groups.append([path])  # Include device-level RAM and BKP files.
+        elif path.is_dir() and path.name.upper().startswith("DATA_"):
+            if accepted_dirs is None or path in accepted_dirs:
+                groups.append(sorted(p for p in path.rglob("*") if p.is_file()))
 
-    def _copy_and_hash(src_file: Path) -> tuple[str, str, str, int, str]:
-        rel = src_file.relative_to(serial_dir)
-        dst_file = dst_serial / rel
-        dst_file.parent.mkdir(parents=True, exist_ok=True)
-        data = src_file.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        if not dst_file.exists() or dst_file.stat().st_size != len(data):
-            dst_file.write_bytes(data)
-        return (serial, str(rel), digest, len(data), str(dst_file))
+    def _archive_group(paths: list[Path]) -> list[tuple[str, str, str, int, str]]:
+        # Keep each DATA_nnn snapshot independently replayable, including unchanged siblings.
+        files = []
+        changed = False
+        for path in paths:
+            rel = path.relative_to(serial_dir)
+            data = path.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            files.append((rel, data, digest))
+            original = dst_serial / rel
+            if not changed and original.exists() and original.read_bytes() != data:
+                changed = True
 
-    if len(files_to_archive) >= 4:
-        file_rows = list(_get_worker_pool().map(_copy_and_hash, files_to_archive))
-    else:
-        file_rows = [_copy_and_hash(p) for p in files_to_archive]
+        base = dst_serial
+        if changed:
+            manifest = json.dumps([(str(rel), digest) for rel, _, digest in files])
+            base = dst_serial / ".versions" / hashlib.sha256(manifest.encode()).hexdigest()
+
+        rows = []
+        for rel, data, digest in files:
+            dst = base / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.exists():
+                with dst.open("xb") as out:
+                    out.write(data)
+            elif changed and dst.read_bytes() != data:
+                raise ValueError(f"Archive conflict for {rel}. Existing files were kept.")
+            rows.append((serial, str(rel), digest, len(data), str(dst)))
+        return rows
+
+    file_rows = [row for group in _get_worker_pool().map(_archive_group, groups) for row in group]
 
     conn.executemany(
         """
@@ -1194,6 +1259,9 @@ def _compute_session_payload(
                 "created_by": sess.created_by,
                 "firmware": sess.firmware,
                 "record_count": sess.record_count,
+                "channel_coverage": sess.channel_coverage(),
+                "log_record_count": len(sess.log_records),
+                "has_ahi": sess.has_ahi,
                 "apnea_response_pressure": effective_settings.apnea_response_pressure,
                 "candidate_heated_tube": effective_settings.candidate_heated_tube,
             }
@@ -1206,6 +1274,52 @@ def _compute_session_payload(
         "events": events_to_insert,
         "wf_rows": wf_rows,
     }
+
+
+def _downgrade_reason(
+    conn: sqlite3.Connection, previous: sqlite3.Row, metadata: dict, session: ParsedSession
+) -> str | None:
+    """A later copy of a recording can still be partial, especially on a mounted card."""
+    span = session.record_count * RECORD_SECONDS
+    if span < previous["span_seconds"]:
+        return "shorter recording"
+    if not session.has_ahi and metadata.get("has_ahi", True):
+        return "missing or invalid event log"
+    if len(session.log_records) < metadata.get("log_record_count", 0):
+        return "shorter event log"
+    if previous["event_count"] > sum(
+        rec.code in EVENT_CODE_MAP and 0 <= rec.utc_seconds - session.header.utc_epoch <= span
+        for rec in session.log_records
+    ):
+        return "fewer recorded events"
+
+    prior = metadata.get("channel_coverage")
+    if prior is None:
+        # Older databases have no source inventory. Recover it from stored raw signal chunks.
+        prior = {}
+        channels = {"flow": "FLW", "mask_pressure": "PRE", "leak_total": "LK"}
+        for row in conn.execute(
+            """
+            SELECT channel, SUM(sample_count) AS samples,
+                   (MAX(end_ms) - MIN(start_ms)) / 1000 AS seconds
+            FROM waveform_chunks WHERE session_id = ? AND resolution = 'raw'
+            GROUP BY channel
+            """,
+            (previous["id"],),
+        ):
+            if row["channel"] in channels:
+                prior[channels[row["channel"]]] = row
+        if previous["epap_median"] is not None and "DET" not in session.samples:
+            return "missing DET channel"
+    current = session.channel_coverage()
+    for channel, old in prior.items():
+        if channel not in current:
+            return f"missing {channel} channel"
+        if any(current[channel][key] < old[key] for key in ("samples", "seconds")):
+            return f"shorter {channel} channel"
+        if "valid" in old.keys() and current[channel]["valid"] < old["valid"]:
+            return f"fewer valid {channel} samples"
+    return None
 
 
 def import_sefam_directory(
@@ -1260,7 +1374,7 @@ def import_sefam_directory(
         warnings.extend(sess.warnings)
 
     if not parsed_sessions:
-        raise ValueError(f"Found SEFAM directory {serial_dir}, but no readable sessions were present.")
+        raise ValueError("No readable SEFAM sessions were present. " + " ".join(warnings[:3]))
 
     first_sess = parsed_sessions[0]
     brand, model_name = detect_model(first_sess.created_by, model_code)
@@ -1295,24 +1409,28 @@ def import_sefam_directory(
             conn.execute("SELECT id FROM devices WHERE serial = ?", (device_serial,)).fetchone()["id"]
         )
 
-        if archive_raw:
-            archive_raw_tree(serial_dir, model_code, Path(raw_dir), conn, device_serial)
-
         # Prefetch existing session checksums in one query to avoid per-session lookups
         existing_map = {
-            row["session_key"]: (int(row["id"]), row["content_checksum"])
+            row["session_key"]: row
             for row in conn.execute(
-                "SELECT id, session_key, content_checksum FROM sessions WHERE device_id = ?",
+                """
+                SELECT id, session_key, content_checksum, raw_metadata_json, span_seconds,
+                       sleep_date, epap_median,
+                       oa_count + ca_count + hypopnea_count + snore_count + fl_count AS event_count
+                FROM sessions WHERE device_id = ?
+                """,
                 (device_id,),
             ).fetchall()
         }
 
         last_settings = TherapySettings()
+        accepted_dirs: set[Path] = set()
         to_process: list[tuple[ParsedSession, TherapySettings, str, int, int, float, str, bool, int | None]] = []
         for sess in parsed_sessions:
-            if sess.settings.valid:
-                last_settings = sess.settings
-            effective_settings = last_settings if last_settings.valid else sess.settings
+            if sess.header.serial and sess.header.serial != device_serial:
+                warnings.append(f"{sess.dir_name}: skipped a recording from another device.")
+                summary.sessions_skipped += 1
+                continue
 
             start_ms = int(sess.header.local_start.timestamp() * 1000)
             span_sec = float(sess.record_count * RECORD_SECONDS)
@@ -1322,17 +1440,37 @@ def import_sefam_directory(
 
             ex_entry = existing_map.get(session_key)
             if ex_entry is not None:
-                ex_id, ex_chk = ex_entry
-                if ex_chk == sess.content_checksum:
-                    summary.sessions_skipped += 1
-                    continue
-                to_process.append(
-                    (sess, effective_settings, session_key, start_ms, end_ms, span_sec, sleep_date, True, ex_id)
-                )
-            else:
-                to_process.append(
-                    (sess, effective_settings, session_key, start_ms, end_ms, span_sec, sleep_date, False, None)
-                )
+                prior = json.loads(ex_entry["raw_metadata_json"] or "{}")
+                if ex_entry["content_checksum"] == sess.content_checksum:
+                    if prior.get("has_ahi") != sess.has_ahi:
+                        # Same files, imported before event availability was recorded.
+                        prior["has_ahi"] = sess.has_ahi
+                        conn.execute(
+                            "UPDATE sessions SET raw_metadata_json = ? WHERE id = ?",
+                            (json.dumps(prior), ex_entry["id"]),
+                        )
+                        affected_dates.add(sleep_date)
+                else:
+                    problem = _downgrade_reason(conn, ex_entry, prior, sess)
+                    if problem:
+                        warnings.insert(0, f"{sess.dir_name}: {problem}. Kept the existing session.")
+                        summary.sessions_skipped += 1
+                        continue
+
+            accepted_dirs.add(sess.dir_path)
+            if not sess.warnings:
+                summary.verified_dirs.add(sess.dir_name)
+            if sess.settings.valid:
+                last_settings = sess.settings
+            if ex_entry is not None and ex_entry["content_checksum"] == sess.content_checksum:
+                summary.sessions_skipped += 1
+                continue
+            if ex_entry is not None:
+                affected_dates.add(ex_entry["sleep_date"])
+            to_process.append((
+                sess, last_settings, session_key, start_ms, end_ms, span_sec, sleep_date,
+                ex_entry is not None, ex_entry["id"] if ex_entry is not None else None,
+            ))
 
         # Compute all NumPy metrics & zlib waveform compression across CPU cores (GIL-free)
         def _worker(
@@ -1348,6 +1486,9 @@ def import_sefam_directory(
             computed = list(_get_worker_pool().map(_worker, to_process))
         else:
             computed = [_worker(item) for item in to_process]
+
+        if archive_raw and accepted_dirs:
+            archive_raw_tree(serial_dir, model_code, Path(raw_dir), conn, device_serial, accepted_dirs)
 
         # Single fast SQLite write pass with batched executemany
         all_slices: list[tuple[int, int, int, int]] = []

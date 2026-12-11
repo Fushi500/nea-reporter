@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from collections import defaultdict
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+BLE_STATS_VERSION = 2
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[2] / "data" / "nea.sqlite"
 DEFAULT_RAW_DIR = Path(__file__).resolve().parents[2] / "data" / "raw"
@@ -240,6 +242,44 @@ CREATE TABLE IF NOT EXISTS daily_summaries (
     updated_at                  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+-- A report can give averages for a period without any individual night records.
+CREATE TABLE IF NOT EXISTS period_summaries (
+    checksum                    TEXT PRIMARY KEY NOT NULL,
+    start_date                  TEXT,
+    end_date                    TEXT,
+    usage_hours                 REAL,
+    ahi                         REAL,
+    pressure_median             REAL,
+    pressure_p95                REAL,
+    leak_unintentional_median   REAL,
+    leak_unintentional_p95      REAL,
+    legacy_session_id           INTEGER UNIQUE
+);
+
+CREATE VIEW IF NOT EXISTS nightly_sessions AS
+SELECT s.* FROM sessions s
+WHERE s.source_type != 'access_lite' OR NOT EXISTS (
+    -- V1 could import one PDF once against a placeholder device and again
+    -- against the physical device. Both rows describe the same report.
+    SELECT 1 FROM period_summaries p
+    WHERE p.legacy_session_id = s.id OR p.checksum = s.content_checksum
+);
+
+-- Keep the source selection made during rollup available to every read path.
+CREATE TABLE IF NOT EXISTS daily_session_links (
+    session_id      INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    sleep_date      TEXT NOT NULL REFERENCES daily_summaries(sleep_date) ON DELETE CASCADE,
+    has_large_leak  INTEGER NOT NULL,
+    has_ahi         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_links_sleep_date ON daily_session_links(sleep_date);
+
+CREATE TABLE IF NOT EXISTS night_notes (
+    sleep_date  TEXT PRIMARY KEY,
+    note        TEXT NOT NULL,
+    updated_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS ble_probe_logs (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     captured_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -334,10 +374,27 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> Path:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(devices)").fetchall()}
             if "ble_address" not in cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN ble_address TEXT")
-            conn.execute(
+            inserted = conn.execute(
                 "INSERT OR IGNORE INTO schema_version (version) VALUES (?)",
                 (SCHEMA_VERSION,),
             )
+            if inserted.rowcount:
+                # V1 wrote period averages as a fictitious night. Preserve those source
+                # records and mark them separately. Only the derived rollups are rebuilt.
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO period_summaries (
+                        checksum, end_date, usage_hours, ahi, pressure_median, pressure_p95,
+                        leak_unintentional_median, leak_unintentional_p95, legacy_session_id
+                    )
+                    SELECT COALESCE(content_checksum, 'legacy:' || id), sleep_date,
+                           usage_seconds / 3600.0, ahi, pressure_median, pressure_p95,
+                           leak_unintentional_median, leak_unintentional_p95, id
+                    FROM sessions WHERE source_type = 'access_lite'
+                      AND instr(raw_metadata_json, '"notes": "Period summary imported from Sefam Access Lite report"') > 0
+                    """
+                )
+                rebuild_daily_summaries(conn)
             conn.commit()
         finally:
             conn.close()
@@ -346,17 +403,59 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> Path:
     return path
 
 
+def session_metadata(session: sqlite3.Row) -> dict:
+    try:
+        meta = json.loads(session["raw_metadata_json"] or "{}")
+    except ValueError:
+        meta = {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def reporting_session(row: sqlite3.Row) -> dict:
+    """Mask unreliable legacy measurements consistently in rollups, the API and CSVs."""
+    session = dict(row)
+    meta = session_metadata(row)
+    # V1 included disconnected minutes in BLE leak stats. Keep the original data
+    # intact, but omit these statistics until the archive or device is read again.
+    legacy_ble = (session["source_type"] == "ble" and bool(session["has_waveforms"])
+                  and meta.get("stats_version") != BLE_STATS_VERSION)
+    if legacy_ble:
+        for kind in ("total", "unintentional"):
+            for stat in ("median", "p95", "max"):
+                session[f"leak_{kind}_{stat}"] = None
+        session["large_leak_pct"] = session["large_leak_seconds"] = 0.0
+
+    # Without a log-presence marker, a v1 zero could mean an absent event log.
+    unverified_log = (session["source_type"] in ("sd_card", "ezshare")
+                      and "has_ahi" not in meta and not session["ahi"]
+                      and not (session["oa_count"] or session["ca_count"] or session["hypopnea_count"]))
+    has_ahi = session["usage_seconds"] > 0 and bool(meta.get("has_ahi", True))
+    if session["source_type"] == "ble" and not session["has_waveforms"] and meta:
+        has_ahi = has_ahi and meta.get("ahi") is not None
+    return {
+        **session,
+        "needs_ble_refresh": legacy_ble,
+        "needs_log_check": unverified_log,
+        "has_ahi": has_ahi and not unverified_log,
+        "has_large_leak": not legacy_ble and 0 <= session["large_leak_pct"] <= 100 and bool(
+            session["large_leak_pct"] > 0
+            or meta.get("has_large_leak")
+            or (session["has_waveforms"] and session["leak_unintentional_p95"] is not None)
+        ),
+    }
+
+
 def rebuild_daily_summaries(conn: sqlite3.Connection, sleep_dates: list[str] | None = None) -> None:
     """Recompute daily_summaries rows from sessions table in a single batched pass.
 
     Precedence per sleep_date:
-      1. High-resolution SD card / ez Share sessions (`sd_card`, `ezshare`)
-      2. BLE 1-minute QSPI sessions (`ble` with `has_waveforms = 1`)
-      3. Summary-only imports (`access_lite` / summary-only BLE)
+      1. High-resolution SD card / ez Share sessions with signals
+      2. BLE 1-minute QSPI sessions with signals
+      3. One summary-only import (the most recent version of the night)
     """
     if sleep_dates is None:
         all_rows = conn.execute(
-            "SELECT * FROM sessions ORDER BY sleep_date ASC, start_time_ms ASC"
+            "SELECT * FROM nightly_sessions ORDER BY sleep_date, start_time_ms, id"
         ).fetchall()
         conn.execute("DELETE FROM daily_summaries")
     else:
@@ -366,17 +465,20 @@ def rebuild_daily_summaries(conn: sqlite3.Connection, sleep_dates: list[str] | N
         placeholders = ",".join("?" for _ in dates)
         conn.execute(f"DELETE FROM daily_summaries WHERE sleep_date IN ({placeholders})", dates)
         all_rows = conn.execute(
-            f"SELECT * FROM sessions WHERE sleep_date IN ({placeholders}) ORDER BY sleep_date ASC, start_time_ms ASC",
+            f"SELECT * FROM nightly_sessions WHERE sleep_date IN ({placeholders}) ORDER BY sleep_date, start_time_ms, id",
             dates,
         ).fetchall()
 
-    by_date: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    by_date: dict[str, list[dict]] = defaultdict(list)
     for row in all_rows:
-        by_date[row["sleep_date"]].append(row)
+        by_date[row["sleep_date"]].append(reporting_session(row))
 
     batch_params: list[tuple] = []
+    links: list[tuple] = []
     for d, sessions in by_date.items():
-        sd_sessions = [s for s in sessions if s["source_type"] in ("sd_card", "ezshare")]
+        sd_sessions = [
+            s for s in sessions if s["source_type"] in ("sd_card", "ezshare") and s["has_waveforms"]
+        ]
         ble_wf_sessions = [
             s for s in sessions if s["source_type"] == "ble" and int(s["has_waveforms"] or 0) == 1
         ]
@@ -385,7 +487,13 @@ def rebuild_daily_summaries(conn: sqlite3.Connection, sleep_dates: list[str] | N
         elif ble_wf_sessions:
             active = ble_wf_sessions
         else:
-            active = sessions
+            active = [max(sessions, key=lambda s: (s["updated_at"], s["id"]))]
+
+        # A second card may contain a copy of the same night under another serial.
+        # Keep every session from one device, never add two devices' usage together.
+        if len({s["device_id"] for s in active}) > 1:
+            newest = max(active, key=lambda s: (s["updated_at"], s["id"]))
+            active = [s for s in active if s["device_id"] == newest["device_id"]]
 
         usage_sec = sum(float(s["usage_seconds"] or 0.0) for s in active)
         span_sec = sum(float(s["span_seconds"] or 0.0) for s in active)
@@ -405,7 +513,7 @@ def rebuild_daily_summaries(conn: sqlite3.Connection, sleep_dates: list[str] | N
         no_ch_events = oa + ca + (oh if (oh + ch) > 0 else hyp)
         is_summary_only_day = not any(int(s["has_waveforms"] or 0) for s in active)
 
-        if usage_hours > 0 and (total_ahi_events > 0 or not is_summary_only_day):
+        if usage_hours > 0 and not is_summary_only_day:
             ahi = total_ahi_events / usage_hours
             ahi_no_ch = no_ch_events / usage_hours
             oahi = (oa + oh) / usage_hours
@@ -415,8 +523,10 @@ def rebuild_daily_summaries(conn: sqlite3.Connection, sleep_dates: list[str] | N
             h_idx = max(hyp, oh + ch) / usage_hours
             rera_idx = rera / usage_hours
         else:
-            ahi = float(active[-1]["ahi"] or 0.0)
-            ahi_no_ch = float(active[-1]["ahi_no_ch"] or ahi)
+            # Imported rates are authoritative. Rounded or partial subtype counts
+            # cannot reconstruct the total AHI of a summary-only night.
+            ahi = float(active[-1]["ahi"])
+            ahi_no_ch = float(active[-1]["ahi_no_ch"])
             oahi = float(active[-1]["oahi"] or 0.0)
             cahi = float(active[-1]["cahi"] or 0.0)
             oa_idx = float(active[-1]["oa_index"] or 0.0)
@@ -424,30 +534,34 @@ def rebuild_daily_summaries(conn: sqlite3.Connection, sleep_dates: list[str] | N
             h_idx = float(active[-1]["h_index"] or 0.0)
             rera_idx = float(active[-1]["rera_index"] or 0.0)
 
-        def _weighted_avg(col: str, _active: list[sqlite3.Row] = active) -> float | None:
+        def _weighted_avg(col: str, _active: list[dict] = active) -> float | None:
             num = 0.0
             den = 0.0
             for s in _active:
                 v = s[col]
-                if v is not None:
-                    w = max(float(s["usage_seconds"] or 0.0), 1.0)
+                if v is not None and s["usage_seconds"] > 0:
+                    w = float(s["usage_seconds"])
                     num += float(v) * w
                     den += w
             return (num / den) if den > 0.0 else None
 
-        def _min_col(col: str, _active: list[sqlite3.Row] = active) -> float | None:
+        def _min_col(col: str, _active: list[dict] = active) -> float | None:
             vals = [float(s[col]) for s in _active if s[col] is not None]
             return min(vals) if vals else None
 
-        def _max_col(col: str, _active: list[sqlite3.Row] = active) -> float | None:
+        def _max_col(col: str, _active: list[dict] = active) -> float | None:
             vals = [float(s[col]) for s in _active if s[col] is not None]
             return max(vals) if vals else None
 
-        large_leak_sec = sum(float(s["large_leak_seconds"] or 0.0) for s in active)
+        measured = []
+        for s in active:
+            links.append((s["id"], d, s["has_large_leak"], s["has_ahi"]))
+            if s["has_large_leak"]:
+                measured.append(s)
+        measured_sec = sum(s["usage_seconds"] for s in measured)
         large_leak_pct = (
-            (large_leak_sec / usage_sec * 100.0)
-            if usage_sec > 0
-            else float(active[-1]["large_leak_pct"] or 0.0)
+            sum(s["large_leak_pct"] * s["usage_seconds"] for s in measured) / measured_sec
+            if measured_sec else 0.0
         )
         longest = max(active, key=lambda s: float(s["usage_seconds"] or 0.0))
 
@@ -456,8 +570,9 @@ def rebuild_daily_summaries(conn: sqlite3.Connection, sleep_dates: list[str] | N
                 d,
                 len(active),
                 1 if any(s["has_waveforms"] for s in active) else 0,
-                active[0]["source_type"],
-                round(usage_hours, 4),
+                active[-1]["source_type"],
+                # Preserve the exact duration for later rate calculations.
+                usage_hours,
                 round(span_hours, 4),
                 1 if usage_hours >= 4.0 else 0,
                 oa,
@@ -525,4 +640,8 @@ def rebuild_daily_summaries(conn: sqlite3.Connection, sleep_dates: list[str] | N
             )
             """,
             batch_params,
+        )
+        conn.executemany(
+            "INSERT INTO daily_session_links (session_id, sleep_date, has_large_leak, has_ahi) VALUES (?, ?, ?, ?)",
+            links,
         )

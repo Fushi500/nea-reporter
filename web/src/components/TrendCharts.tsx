@@ -1,373 +1,187 @@
-import { useState } from "react";
+import { useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { Activity, ChevronDown, Clock3, Gauge, Wind } from "lucide-react";
 import { formatHours, formatNum } from "../api";
-import type { DailySummary } from "../types";
+import { dateLabel, metrics, metricValue, valueOf, type Metric } from "../therapy";
+import type { DailySummary, ReportPayload } from "../types";
 
-interface TrendChartsProps {
+const metricKeys = Object.keys(metrics) as Metric[];
+const icons = { usage: Clock3, ahi: Activity, pressure: Gauge, leak: Wind };
+const labels = { usage: "Avg. usage", ahi: "AHI", pressure: "Pressure", leak: "Mask leak" };
+const seriesLabels = { usage: "Hours of use", ahi: "Apnea–hypopnea index", pressure: "Pressure · P95", leak: "Unintentional leak · P95" };
+
+function Sparkline({ values }: { values: (number | null)[] }) {
+  const id = useId();
+  const valid = values.filter((x) => x !== null);
+  if (valid.length < 2) return null;
+  const min = Math.min(...valid);
+  const max = Math.max(...valid);
+  const x = (i: number) => 2 + i * 96 / (values.length - 1);
+  const y = (v: number) => max === min ? 20 : 32 - 27 * (v - min) / (max - min);
+  const segments: { x: number; y: number }[][] = [];
+  values.forEach((v, i) => {
+    if (v == null) return;
+    if (values[i - 1] == null) segments.push([]);
+    segments[segments.length - 1].push({ x: x(i), y: y(v) });
+  });
+  return (
+    <svg className="spark" viewBox="0 0 100 42" aria-hidden="true" preserveAspectRatio="none">
+      <defs><linearGradient id={id} x2="0" y2="1">
+        <stop stopColor="currentColor" stopOpacity=".22" /><stop offset="1" stopColor="currentColor" stopOpacity="0" />
+      </linearGradient></defs>
+      {segments.map((points, index) => {
+        const last = points[points.length - 1];
+        const d = points.map((p, i) => {
+          if (!i) return `M${p.x} ${p.y}`;
+          const prev = points[i - 1];
+          const dx = (p.x - prev.x) / 3;
+          return `C${prev.x + dx} ${prev.y} ${p.x - dx} ${p.y} ${p.x} ${p.y}`;
+        }).join("");
+        return <g key={index}>
+          <path d={`${d}V42H${points[0].x}Z`} fill={`url(#${id})`} />
+          <path d={d} fill="none" stroke="currentColor" strokeWidth="1.8" vectorEffect="non-scaling-stroke" />
+          <circle cx={last.x} cy={last.y} r="2" fill="currentColor" />
+        </g>;
+      })}
+    </svg>
+  );
+}
+
+export function SummaryCards({ report, onSelect }: { report: ReportPayload; onSelect: (metric: Metric) => void }) {
+  const { compliance: usage, ahi_breakdown: ahi, pressure, leak, range } = report;
+  if (!usage || !ahi || !pressure || !leak) return null;
+  const duration = formatHours(usage.avg_usage_hours).match(/\d+/g)!;
+  const counts = ahi.counts;
+  const details = {
+    usage: `${usage.nights_ge_4h} of ${range.nights_with_data} nights ≥ 4h`,
+    ahi: range.detailed_nights === range.nights_with_data
+      ? `${(counts.oa + counts.ca + counts.hypopnea).toLocaleString()} events`
+      : `${range.ahi_nights} of ${range.nights_with_data} nights with AHI`,
+    pressure: pressure.p95 == null ? "P95 unavailable" : "Avg. nightly P95",
+    leak: leak.unintentional_p95 == null ? "P95 unavailable" : "Unintentional · P95",
+  };
+  const mainValues = {
+    usage: <>{duration[0]}<small>h</small> {duration[1]}<small>m</small></>,
+    ahi: range.ahi_nights ? formatNum(ahi.total_ahi, 2) : "—",
+    pressure: formatNum(pressure.p95),
+    leak: formatNum(leak.unintentional_p95),
+  };
+  return (
+    <div className="summary-grid">
+      {metricKeys.map(key => {
+        const Icon = icons[key];
+        return (
+          <button key={key} className="panel metric" style={{ "--tone": metrics[key].color } as CSSProperties}
+            onClick={() => onSelect(key)} title={`Show ${seriesLabels[key].toLowerCase()} trend`}>
+            <span className="metric-name"><span><Icon size={17} /></span>{labels[key]}</span>
+            <strong>{mainValues[key]}{key !== "usage" && <small> {metrics[key].unit}</small>}</strong>
+            <span className="metric-detail">{details[key]}</span>
+            <Sparkline values={report.daily.map(day => valueOf(day, key))} />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function chartScale(max: number, metric: Metric) {
+  const peak = Math.max(max, metric === "usage" ? 8 : 1);
+  const step = [0.25, 0.5, 1, 2, 2.5, 3, 4, 5, 10, 20, 25, 40, 50, 100].find(s => s * 4 >= peak) ?? Math.ceil(peak / 4);
+  return step * 4;
+}
+
+interface ChartProps {
   daily: DailySummary[];
-  onSelectDate?: (sleepDate: string) => void;
+  metric: Metric;
+  onSelect: (key: Metric) => void;
+  onNight: (day: DailySummary) => void;
 }
 
-const CHART_W = 520;
-const CHART_H = 190;
-const PAD = { top: 14, right: 14, bottom: 28, left: 38 };
-const PLOT_W = CHART_W - PAD.left - PAD.right;
-const PLOT_H = CHART_H - PAD.top - PAD.bottom;
-
-function shortDate(d: string): string {
-  return d.slice(5); // MM-DD
-}
-
-export function TrendCharts({ daily, onSelectDate }: TrendChartsProps) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  if (daily.length === 0) return null;
-
-  const n = daily.length;
-  const barSlot = PLOT_W / Math.max(n, 1);
-  const barW = Math.max(3, Math.min(22, barSlot * 0.68));
-  const xCenter = (i: number) => PAD.left + (i + 0.5) * barSlot;
-  const xLabelStep = Math.max(1, Math.ceil(n / 7));
-
-  const maxAhi = Math.max(5, ...daily.map((d) => d.ahi + d.rera_index)) * 1.12;
-  const maxHours = Math.max(8, ...daily.map((d) => d.usage_hours)) * 1.1;
-  const maxPress = Math.max(16, ...daily.map((d) => d.pressure_max ?? d.pressure_p95 ?? 12)) * 1.08;
-  const minPressAxis = 4;
-  const maxLeak = Math.max(28, ...daily.map((d) => d.leak_unintentional_p95 ?? d.leak_total_p95 ?? 20)) * 1.12;
-
-  const hovered = hoverIdx != null ? daily[hoverIdx] : null;
+export function TrendCharts({ daily, metric, onSelect, onNight }: ChartProps) {
+  const [excludeCH, setExcludeCH] = useState(false);
+  const [hover, setHover] = useState<number | null>(null);
+  const [focus, setFocus] = useState(daily.length - 1);
+  const scroll = useRef<HTMLDivElement>(null);
+  const values = daily.map(day => valueOf(day, metric, excludeCH));
+  const present = values.filter(v => v != null);
+  const top = chartScale(Math.max(...present), metric);
+  const usage = metric === "usage";
+  const tickCount = Math.min(daily.length, daily.length > 10 ? 7 : 4);
+  const intervals = usage && top === 10 ? 5 : 4;
+  const ticks = Array.from({ length: intervals + 1 }, (_, i) => i / intervals);
+  const focused = Math.min(focus, daily.length - 1);
+  const maxBars = 90;
+  // Long periods retain every night and scroll horizontally. Keep the latest ones in view.
+  useLayoutEffect(() => {
+    const plot = scroll.current;
+    if (plot) plot.scrollLeft = plot.scrollWidth;
+  }, [daily, metric]);
 
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      {/* 1. AHI Breakdown Stacked Bar Chart */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs print-avoid-break">
-        <div className="mb-2 flex items-center justify-between">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">AHI Breakdown (events / hr)</h3>
-            <p className="text-xs text-slate-500">OA, CA, Hypopnea &amp; RERA · dashed line = 5.0 clinical threshold</p>
-          </div>
-          {hovered ? (
-            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
-              {hovered.sleep_date}: AHI {formatNum(hovered.ahi, 2)}
-            </span>
-          ) : (
-            <div className="flex items-center gap-2 text-[11px] text-slate-600">
-              <span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-xs bg-rose-500" />OA</span>
-              <span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-xs bg-indigo-500" />CA</span>
-              <span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-xs bg-amber-400" />Hyp</span>
-              <span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-xs bg-teal-500" />RERA</span>
+    <section className="panel trends" aria-label="Nightly trends" style={{ "--tone": metrics[metric].color } as CSSProperties}>
+      <div className="section-heading">
+        <div><h2>Nightly trends</h2>
+          <p className="helper">{seriesLabels[metric]}{!usage && ` (${metrics[metric].unit})`}</p>
+        </div>
+        <div className="select-wrap">
+          <select aria-label="Trend metric" value={metric} onChange={(e) => onSelect(e.target.value as Metric)}>
+            {metricKeys.map((key) => <option key={key} value={key}>{metrics[key].label}</option>)}
+          </select><ChevronDown />
+        </div>
+      </div>
+      {metric === "ahi" && daily.some(d => d.has_waveforms && d.has_ahi) && (
+        <label className="check"><input type="checkbox" checked={excludeCH} onChange={e => setExcludeCH(e.target.checked)} />
+          Exclude central hypopneas (detailed nights only)
+        </label>
+      )}
+      {!present.length ? <div className="chart-empty">No {seriesLabels[metric].toLowerCase()} readings in this period.</div> :
+        <div className="chart-area">
+          <div className="y-axis">{ticks.map(tick => (
+            <span key={tick} style={{ bottom: `${tick * 100}%` }}>{Number((top * tick).toFixed(2))}{usage ? "h" : ""}</span>
+          ))}</div>
+          <div className="plot-scroll" ref={scroll}>
+            <div className="plot" style={{ minWidth: daily.length > maxBars ? daily.length * 10 : undefined }}>
+              {ticks.map(tick => <div key={tick} className="gridline" style={{ bottom: `${tick * 100}%` }} />)}
+              {usage && <div className="reference" style={{ bottom: `${400 / top}%` }} />}
+              {daily.map((day, i) => {
+                const v = values[i];
+                const current = i === hover;
+                const text = metricValue(v, metric);
+                const isShort = usage && day.is_compliant === 0;
+                return (
+                  <button
+                    key={day.sleep_date} className={`bar ${isShort ? "short" : ""}`}
+                    tabIndex={i === focused ? 0 : -1}
+                    aria-label={`${day.sleep_date}, ${text}. Night details`}
+                    onPointerEnter={() => setHover(i)} onPointerLeave={() => setHover(null)}
+                    onFocus={() => { setFocus(i); setHover(i); }} onBlur={() => setHover(null)}
+                    onClick={() => { setHover(null); onNight(day); }}
+                    onKeyDown={e => {
+                      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                      e.preventDefault();
+                      const adjacent = e.key === "ArrowLeft" ? e.currentTarget.previousElementSibling : e.currentTarget.nextElementSibling;
+                      if (adjacent instanceof HTMLButtonElement) adjacent.focus();
+                    }}
+                  >
+                    <span className={v == null ? "missing" : ""} style={{ height: `${(v ?? 0) * 100 / top}%` }} />
+                    {current && <span className={`bar-tip ${i < daily.length * .23 ? "left-tip" : i > daily.length * .74 ? "right-tip" : ""}`}>
+                      {dateLabel(day.sleep_date, { weekday: "short", day: "numeric", month: "short" })}<strong>{text}</strong>
+                    </span>}
+                  </button>
+                );
+              })}
+              <div className="x-axis">{Array.from({ length: tickCount }, (_, pos) => {
+                const i = tickCount === 1 ? 0 : Math.round(pos * (daily.length - 1) / (tickCount - 1));
+                return <span key={i} style={{ left: `${100 * (i + .5) / daily.length}%` }}>{dateLabel(daily[i].sleep_date)}</span>;
+              })}</div>
             </div>
-          )}
-        </div>
-        <svg viewBox={`0 0 ${CHART_W} ${CHART_H}`} className="w-full select-none">
-          {[0, 0.25, 0.5, 0.75, 1].map((t) => {
-            const y = PAD.top + PLOT_H * (1 - t);
-            return (
-              <g key={t}>
-                <line x1={PAD.left} y1={y} x2={CHART_W - PAD.right} y2={y} stroke="#e2e8f0" strokeWidth={1} />
-                <text x={PAD.left - 6} y={y + 3} textAnchor="end" className="fill-slate-400 text-[10px]">
-                  {(maxAhi * t).toFixed(1)}
-                </text>
-              </g>
-            );
-          })}
-          {/* 5.0 AHI reference line */}
-          {5 <= maxAhi && (
-            <line
-              x1={PAD.left}
-              y1={PAD.top + PLOT_H * (1 - 5 / maxAhi)}
-              x2={CHART_W - PAD.right}
-              y2={PAD.top + PLOT_H * (1 - 5 / maxAhi)}
-              stroke="#ef4444"
-              strokeDasharray="4 3"
-              strokeWidth={1}
-              opacity={0.65}
-            />
-          )}
-          {daily.map((d, i) => {
-            const cx = xCenter(i);
-            const x = cx - barW / 2;
-            const scale = (v: number) => (v / maxAhi) * PLOT_H;
-            const sumComponents = d.oa_index + d.ca_index + d.h_index + d.rera_index;
-            const fallbackOther = sumComponents < d.ahi ? d.ahi - sumComponents : 0;
-
-            let yCursor = PAD.top + PLOT_H;
-            const segs: { val: number; color: string }[] = [
-              { val: d.oa_index, color: "#f43f5e" },
-              { val: d.ca_index, color: "#6366f1" },
-              { val: d.h_index + fallbackOther, color: "#fbbf24" },
-              { val: d.rera_index, color: "#14b8a6" },
-            ];
-            return (
-              <g
-                key={d.sleep_date}
-                className="cursor-pointer"
-                onMouseEnter={() => setHoverIdx(i)}
-                onMouseLeave={() => setHoverIdx(null)}
-                onClick={() => onSelectDate?.(d.sleep_date)}
-              >
-                <rect
-                  x={PAD.left + i * barSlot}
-                  y={PAD.top}
-                  width={barSlot}
-                  height={PLOT_H}
-                  fill={hoverIdx === i ? "rgba(15,23,42,0.04)" : "transparent"}
-                />
-                {segs.map((s, si) => {
-                  const h = scale(s.val);
-                  if (h <= 0.2) return null;
-                  yCursor -= h;
-                  return <rect key={si} x={x} y={yCursor} width={barW} height={h} rx={1} fill={s.color} />;
-                })}
-                {i % xLabelStep === 0 && (
-                  <text x={cx} y={CHART_H - 8} textAnchor="middle" className="fill-slate-500 text-[10px]">
-                    {shortDate(d.sleep_date)}
-                  </text>
-                )}
-              </g>
-            );
-          })}
-        </svg>
-      </div>
-
-      {/* 2. Usage & Compliance Hours */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs print-avoid-break">
-        <div className="mb-2 flex items-center justify-between">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">Nightly Usage &amp; Compliance (hours)</h3>
-            <p className="text-xs text-slate-500">Green ≥ 4.0h compliant · Amber &lt; 4.0h · blower-off time excluded</p>
           </div>
-          {hovered && (
-            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
-              {hovered.sleep_date}: {formatHours(hovered.usage_hours)}
-            </span>
-          )}
-        </div>
-        <svg viewBox={`0 0 ${CHART_W} ${CHART_H}`} className="w-full select-none">
-          {[0, 2, 4, 6, 8, 10]
-            .filter((v) => v <= maxHours)
-            .map((v) => {
-              const y = PAD.top + PLOT_H * (1 - v / maxHours);
-              return (
-                <g key={v}>
-                  <line
-                    x1={PAD.left}
-                    y1={y}
-                    x2={CHART_W - PAD.right}
-                    y2={y}
-                    stroke={v === 4 ? "#10b981" : "#e2e8f0"}
-                    strokeDasharray={v === 4 ? "4 3" : undefined}
-                    strokeWidth={v === 4 ? 1.2 : 1}
-                  />
-                  <text x={PAD.left - 6} y={y + 3} textAnchor="end" className="fill-slate-400 text-[10px]">
-                    {v}h
-                  </text>
-                </g>
-              );
-            })}
-          {daily.map((d, i) => {
-            const cx = xCenter(i);
-            const h = (d.usage_hours / maxHours) * PLOT_H;
-            const y = PAD.top + PLOT_H - h;
-            return (
-              <g
-                key={d.sleep_date}
-                className="cursor-pointer"
-                onMouseEnter={() => setHoverIdx(i)}
-                onMouseLeave={() => setHoverIdx(null)}
-                onClick={() => onSelectDate?.(d.sleep_date)}
-              >
-                <rect
-                  x={PAD.left + i * barSlot}
-                  y={PAD.top}
-                  width={barSlot}
-                  height={PLOT_H}
-                  fill={hoverIdx === i ? "rgba(15,23,42,0.04)" : "transparent"}
-                />
-                <rect
-                  x={cx - barW / 2}
-                  y={y}
-                  width={barW}
-                  height={Math.max(1, h)}
-                  rx={2}
-                  fill={d.usage_hours >= 4.0 ? "#0ea5e9" : "#f59e0b"}
-                />
-                {i % xLabelStep === 0 && (
-                  <text x={cx} y={CHART_H - 8} textAnchor="middle" className="fill-slate-500 text-[10px]">
-                    {shortDate(d.sleep_date)}
-                  </text>
-                )}
-              </g>
-            );
-          })}
-        </svg>
+        </div>}
+      <div className="chart-legend">
+        <span><i />{usage ? "4h or more" : "Recorded nights"}</span>
+        {usage && <span><i className="short" />Under 4h</span>}
+        {present.length !== daily.length && <span>– Unavailable</span>}
+        <span className="chart-hint">Select a night for details</span>
       </div>
-
-      {/* 3. Pressure Titration Range (Min / Median / 95th / Max) */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs print-avoid-break">
-        <div className="mb-2 flex items-center justify-between">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">Pressure Titration (cmH₂O)</h3>
-            <p className="text-xs text-slate-500">Whisker = Min–Max · Solid line = 95th percentile · Dots = Median</p>
-          </div>
-          {hovered && (
-            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
-              Med {formatNum(hovered.pressure_median)} · P95 {formatNum(hovered.pressure_p95)}
-            </span>
-          )}
-        </div>
-        <svg viewBox={`0 0 ${CHART_W} ${CHART_H}`} className="w-full select-none">
-          {[4, 8, 12, 16, 20]
-            .filter((v) => v <= maxPress)
-            .map((v) => {
-              const y = PAD.top + PLOT_H * (1 - (v - minPressAxis) / Math.max(1, maxPress - minPressAxis));
-              return (
-                <g key={v}>
-                  <line x1={PAD.left} y1={y} x2={CHART_W - PAD.right} y2={y} stroke="#e2e8f0" strokeWidth={1} />
-                  <text x={PAD.left - 6} y={y + 3} textAnchor="end" className="fill-slate-400 text-[10px]">
-                    {v}
-                  </text>
-                </g>
-              );
-            })}
-          {/* P95 trend polyline */}
-          {(() => {
-            const pts = daily
-              .map((d, i) => {
-                const v = d.pressure_p95 ?? d.pressure_median;
-                if (v == null) return null;
-                const y = PAD.top + PLOT_H * (1 - (v - minPressAxis) / Math.max(1, maxPress - minPressAxis));
-                return `${xCenter(i).toFixed(1)},${y.toFixed(1)}`;
-              })
-              .filter(Boolean)
-              .join(" ");
-            return pts ? (
-              <polyline fill="none" stroke="#2563eb" strokeWidth={2} points={pts} />
-            ) : null;
-          })()}
-          {daily.map((d, i) => {
-            const cx = xCenter(i);
-            const yOf = (v: number) =>
-              PAD.top + PLOT_H * (1 - (Math.max(minPressAxis, v) - minPressAxis) / Math.max(1, maxPress - minPressAxis));
-            const pMin = d.pressure_min;
-            const pMax = d.pressure_max;
-            const pMed = d.pressure_median;
-            const p95 = d.pressure_p95;
-            return (
-              <g
-                key={d.sleep_date}
-                className="cursor-pointer"
-                onMouseEnter={() => setHoverIdx(i)}
-                onMouseLeave={() => setHoverIdx(null)}
-                onClick={() => onSelectDate?.(d.sleep_date)}
-              >
-                <rect
-                  x={PAD.left + i * barSlot}
-                  y={PAD.top}
-                  width={barSlot}
-                  height={PLOT_H}
-                  fill={hoverIdx === i ? "rgba(15,23,42,0.04)" : "transparent"}
-                />
-                {pMin != null && pMax != null && (
-                  <line x1={cx} y1={yOf(pMin)} x2={cx} y2={yOf(pMax)} stroke="#93c5fd" strokeWidth={3} strokeLinecap="round" />
-                )}
-                {pMed != null && <circle cx={cx} cy={yOf(pMed)} r={3} fill="#0f172a" />}
-                {p95 != null && <circle cx={cx} cy={yOf(p95)} r={3} fill="#2563eb" />}
-                {i % xLabelStep === 0 && (
-                  <text x={cx} y={CHART_H - 8} textAnchor="middle" className="fill-slate-500 text-[10px]">
-                    {shortDate(d.sleep_date)}
-                  </text>
-                )}
-              </g>
-            );
-          })}
-        </svg>
-      </div>
-
-      {/* 4. Leak Rate Distribution */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs print-avoid-break">
-        <div className="mb-2 flex items-center justify-between">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900">Unintentional Leak Rate (L/min)</h3>
-            <p className="text-xs text-slate-500">Bars = Median leak · Line = 95th percentile · dashed = 24 L/min large leak</p>
-          </div>
-          {hovered && (
-            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700">
-              Med {formatNum(hovered.leak_unintentional_median)} · P95 {formatNum(hovered.leak_unintentional_p95)}
-            </span>
-          )}
-        </div>
-        <svg viewBox={`0 0 ${CHART_W} ${CHART_H}`} className="w-full select-none">
-          {[0, 0.25, 0.5, 0.75, 1].map((t) => {
-            const y = PAD.top + PLOT_H * (1 - t);
-            return (
-              <g key={t}>
-                <line x1={PAD.left} y1={y} x2={CHART_W - PAD.right} y2={y} stroke="#e2e8f0" strokeWidth={1} />
-                <text x={PAD.left - 6} y={y + 3} textAnchor="end" className="fill-slate-400 text-[10px]">
-                  {(maxLeak * t).toFixed(0)}
-                </text>
-              </g>
-            );
-          })}
-          {24 <= maxLeak && (
-            <line
-              x1={PAD.left}
-              y1={PAD.top + PLOT_H * (1 - 24 / maxLeak)}
-              x2={CHART_W - PAD.right}
-              y2={PAD.top + PLOT_H * (1 - 24 / maxLeak)}
-              stroke="#f97316"
-              strokeDasharray="4 3"
-              strokeWidth={1.1}
-            />
-          )}
-          {daily.map((d, i) => {
-            const cx = xCenter(i);
-            const med = d.leak_unintentional_median ?? 0;
-            const h = (med / maxLeak) * PLOT_H;
-            return (
-              <g
-                key={d.sleep_date}
-                className="cursor-pointer"
-                onMouseEnter={() => setHoverIdx(i)}
-                onMouseLeave={() => setHoverIdx(null)}
-                onClick={() => onSelectDate?.(d.sleep_date)}
-              >
-                <rect
-                  x={PAD.left + i * barSlot}
-                  y={PAD.top}
-                  width={barSlot}
-                  height={PLOT_H}
-                  fill={hoverIdx === i ? "rgba(15,23,42,0.04)" : "transparent"}
-                />
-                <rect
-                  x={cx - barW / 2}
-                  y={PAD.top + PLOT_H - h}
-                  width={barW}
-                  height={Math.max(1, h)}
-                  rx={1.5}
-                  fill="#a78bfa"
-                />
-                {i % xLabelStep === 0 && (
-                  <text x={cx} y={CHART_H - 8} textAnchor="middle" className="fill-slate-500 text-[10px]">
-                    {shortDate(d.sleep_date)}
-                  </text>
-                )}
-              </g>
-            );
-          })}
-          {(() => {
-            const pts = daily
-              .map((d, i) => {
-                const v = d.leak_unintentional_p95;
-                if (v == null) return null;
-                const y = PAD.top + PLOT_H * (1 - v / maxLeak);
-                return `${xCenter(i).toFixed(1)},${y.toFixed(1)}`;
-              })
-              .filter(Boolean)
-              .join(" ");
-            return pts ? <polyline fill="none" stroke="#7c3aed" strokeWidth={2} points={pts} /> : null;
-          })()}
-        </svg>
-      </div>
-    </div>
+    </section>
   );
 }

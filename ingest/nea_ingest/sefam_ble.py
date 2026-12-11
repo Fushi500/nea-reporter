@@ -35,11 +35,14 @@ except ImportError:  # pragma: no cover
     _orjson = None  # type: ignore[assignment]
 
 from .schema import (
+    BLE_STATS_VERSION,
     DEFAULT_DB_PATH,
     DEFAULT_RAW_DIR,
     get_connection,
     init_db,
     rebuild_daily_summaries,
+    reporting_session,
+    session_metadata,
 )
 from .sefam_parser import (
     INT16_INVALID,
@@ -879,8 +882,9 @@ def import_ble_sessions_to_db(
     if archive_raw:
         ble_dir = Path(raw_dir) / "ble"
         ble_dir.mkdir(parents=True, exist_ok=True)
-        ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
-        arch_file = ble_dir / f"ble_sync_{serial}_{ts_tag}.json"
+        ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        filename_serial = re.sub(r"[^a-zA-Z0-9_-]", "_", serial)[:64]
+        arch_file = ble_dir / f"ble_sync_{filename_serial}_{ts_tag}.json"
         arch_payload = {
             "captured_at": datetime.now(timezone.utc).isoformat(),
             "device": device.to_dict(),
@@ -956,9 +960,12 @@ def import_ble_sessions_to_db(
         )
 
         existing_map = {
-            row["session_key"]: (int(row["id"]), row["content_checksum"])
+            row["session_key"]: row
             for row in conn.execute(
-                "SELECT id, session_key, content_checksum FROM sessions WHERE device_id = ?",
+                """SELECT s.id, s.session_key, s.sleep_date, s.content_checksum, s.span_seconds, s.raw_metadata_json,
+                          (SELECT MAX(sample_count) FROM waveform_chunks w
+                           WHERE w.session_id = s.id AND resolution = 'raw') AS minutes
+                   FROM sessions s WHERE s.device_id = ? AND s.source_type = 'ble'""",
                 (device_id,),
             ).fetchall()
         }
@@ -970,11 +977,17 @@ def import_ble_sessions_to_db(
         for sess in sessions:
             ex_entry = existing_map.get(sess.session_key)
             if ex_entry is not None:
-                ex_id, ex_chk = ex_entry
-                if ex_chk == sess.content_checksum:
+                if (ex_entry["content_checksum"] == sess.content_checksum
+                        and session_metadata(ex_entry).get("stats_version") == BLE_STATS_VERSION):
                     summary.sessions_skipped += 1
                     continue
-                conn.execute("DELETE FROM sessions WHERE id = ?", (ex_id,))
+                if (sess.minute_count < (ex_entry["minutes"] or 0)
+                        or max(sess.total_duration_sec, sess.minute_count * 60) < ex_entry["span_seconds"]):
+                    summary.warnings.append(f"Kept longer Bluetooth recording for {sess.sleep_date}.")
+                    summary.sessions_skipped += 1
+                    continue
+                affected_dates.add(ex_entry["sleep_date"])
+                conn.execute("DELETE FROM sessions WHERE id = ?", (ex_entry["id"],))
                 is_update = True
             else:
                 is_update = False
@@ -1022,14 +1035,14 @@ def import_ble_sessions_to_db(
             else:
                 p_min = p_med = p_avg = p_p95 = p_max = None
 
-            valid_lt = sess.leak_total_arr[np.isfinite(sess.leak_total_arr)]
+            valid_lt = sess.leak_total_arr[sess.useful_arr & np.isfinite(sess.leak_total_arr)]
             if valid_lt.size:
                 _, _ltmd, _, _ltp95, _ltmx = fast_quantiles(valid_lt)
                 lt_med, lt_p95, lt_max = round(_ltmd, 2), round(_ltp95, 2), round(_ltmx, 2)
             else:
                 lt_med = lt_p95 = lt_max = None
 
-            valid_lu = sess.leak_unint_arr[np.isfinite(sess.leak_unint_arr)]
+            valid_lu = sess.leak_unint_arr[sess.useful_arr & np.isfinite(sess.leak_unint_arr)]
             if valid_lu.size:
                 _, _lumd, _, _lup95, _lumx = fast_quantiles(valid_lu)
                 lu_med, lu_p95, lu_max = round(_lumd, 2), round(_lup95, 2), round(_lumx, 2)
@@ -1038,10 +1051,11 @@ def import_ble_sessions_to_db(
                 lu_med = lu_p95 = lu_max = None
                 large_leak_mins = 0
 
-            large_leak_sec = float(large_leak_mins * 60)
-            large_leak_pct = (
-                round(large_leak_sec / usage_sec * 100.0, 2) if usage_sec > 0 else 0.0
-            )
+            # Minute buckets and header-reported seconds have different precision.
+            # Count only measured, useful minutes on both sides of the fraction.
+            leak_fraction = large_leak_mins / valid_lu.size if valid_lu.size else 0.0
+            large_leak_sec = usage_sec * leak_fraction
+            large_leak_pct = round(leak_fraction * 100.0, 2)
 
             st = sess.settings
             has_waveforms = 1 if n_min > 0 else 0
@@ -1054,6 +1068,7 @@ def import_ble_sessions_to_db(
 
             raw_meta = {
                 "source": "ble_qspi",
+                "stats_version": BLE_STATS_VERSION,
                 "start_ptr": f"0x{sess.start_ptr:08x}",
                 "end_ptr": f"0x{sess.end_ptr:08x}",
                 "prev_ptr": f"0x{sess.prev_ptr:08x}",
@@ -1171,15 +1186,13 @@ def import_ble_sessions_to_db(
                         + [(LOG_OBSTRUCTIVE_HYPOP, "OH")] * int(sess.oh_arr[idx])
                         + [(LOG_CENTRAL_HYPOPNEA, "CH")] * int(sess.ch_arr[idx])
                     )
-                    step = 60_000 // (len(minute_ahi) + 1)
-                    for k, (code, etype) in enumerate(minute_ahi):
-                        ev_end = base_ms + (k + 1) * step
-                        ev_start = max(base_ms, ev_end - 15_000)
-                        all_events.append((session_id, code, etype, ev_start, ev_end, 15.0, 1))
+                    # Only the containing minute is known. Zero means unknown duration.
+                    for code, etype in minute_ahi:
+                        all_events.append((session_id, code, etype, base_ms, base_ms + 60_000, 0.0, 1))
 
                 for idx_np in np.flatnonzero(sess.snore_arr > 0):
                     base_ms = sess.start_time_ms + int(idx_np) * 60_000
-                    all_events.append((session_id, LOG_SNORE, "SNORE", base_ms, base_ms + 60_000, 60.0, 0))
+                    all_events.append((session_id, LOG_SNORE, "SNORE", base_ms, base_ms + 60_000, 0.0, 0))
 
                 all_wf_rows.append(
                     _encode_1min_waveform_row(session_id, "therapy_pressure", sess.pressure_arr, sess.start_time_ms)
@@ -1259,54 +1272,57 @@ def import_ble_dump(
     raw_dir: Path | str = DEFAULT_RAW_DIR,
 ) -> BleSyncSummary:
     """Replay and import an archived `ble_sync_*.json` file into nea.sqlite offline."""
-    payload = _json_loads(Path(dump_path).read_bytes())
-    dev_raw = payload.get("device", {})
+    path = Path(dump_path)
+    payload = _json_loads(path.read_bytes())
+    if not isinstance(payload, dict) or not isinstance(payload.get("device"), dict):
+        raise ValueError("This file is not a Néa Bluetooth archive.")
+    dev_raw = payload["device"]
+    serial = dev_raw.get("serial") or str(dev_raw.get("ble_name", "")).removesuffix("BLE")
+    if not isinstance(serial, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", serial):
+        raise ValueError("Missing or invalid device serial in Bluetooth archive.")
+    items = payload.get("sessions")
+    if not isinstance(items, list) or not items:
+        raise ValueError("This Bluetooth archive contains no sessions.")
     device = BleDeviceInfo(
-        ble_name=dev_raw.get("ble_name", ""),
-        ble_address=dev_raw.get("ble_address", ""),
-        serial=dev_raw.get("serial", ""),
-        model=dev_raw.get("model", "Néa Auto"),
-        model_code=dev_raw.get("model_code", "1265R"),
-        device_type_byte=dev_raw.get("device_type_byte"),
-        firmware=dev_raw.get("firmware", ""),
-        hour_meter_seconds=int(dev_raw.get("hour_meter_seconds", 0) or 0),
-        settings=dev_raw.get("settings") or {},
+        ble_name=str(dev_raw.get("ble_name", "")),
+        # Never use an uploaded address to select a device for a future live sync.
+        ble_address="",
+        serial=serial,
+        model=str(dev_raw.get("model") or "Néa Auto"),
+        model_code=str(dev_raw.get("model_code") or "1265R"),
+        firmware=str(dev_raw.get("firmware") or ""),
+        settings=dev_raw.get("settings") if isinstance(dev_raw.get("settings"), dict) else {},
     )
-    sessions: list[ParsedBleSession] = []
+    sessions: dict[str, ParsedBleSession] = {}
     warnings: list[str] = []
-    for item in payload.get("sessions", []):
-        raw = bytes.fromhex(item["raw_hex"])
-        s_ptr = (
-            int(item.get("start_ptr", "0"), 16)
-            if isinstance(item.get("start_ptr"), str)
-            else int(item.get("start_ptr", 0))
-        )
-        e_ptr = (
-            int(item.get("end_ptr", "0"), 16)
-            if isinstance(item.get("end_ptr"), str)
-            else int(item.get("end_ptr", 0))
-        )
+    for index, item in enumerate(items, start=1):
         try:
-            sessions.append(
-                parse_nea_ble_session(
-                    raw,
-                    start_ptr=s_ptr,
-                    end_ptr=e_ptr,
-                    verify_checksum=bool(item.get("checksum_valid", True)),
-                    device_settings=device.settings,
-                )
+            if not isinstance(item, dict) or not isinstance(item.get("raw_hex"), str):
+                raise ValueError("missing session bytes")
+            if len(item["raw_hex"]) > MAX_SESSION_BYTES * 2:
+                raise ValueError("session is too large")
+            raw = bytes.fromhex(item["raw_hex"])
+            if len(raw) <= SESSION_HEADER_SIZE or (len(raw) - SESSION_HEADER_SIZE) % MINUTE_BLOCK_SIZE:
+                raise ValueError("incomplete minute data")
+            # Validate the bytes, independently of any flags in the JSON file.
+            parsed = parse_nea_ble_session(
+                raw,
+                start_ptr=int(str(item.get("start_ptr", 0)), 0),
+                end_ptr=int(str(item.get("end_ptr", 0)), 0),
+                device_settings=device.settings,
             )
-        except Exception as exc:  # noqa: BLE001
-            warnings.append(f"Skipped dump session {item.get('session_key')}: {exc}")
+            previous = sessions.get(parsed.session_key)
+            if previous is None or parsed.minute_count > previous.minute_count:
+                sessions[parsed.session_key] = parsed
+        except (ValueError, TypeError, OverflowError) as exc:
+            warnings.append(f"Skipped Bluetooth session {index}. {exc}")
 
+    if not sessions:
+        raise ValueError(warnings[0] if warnings else "No valid Bluetooth sessions.")
+    archived = path.parent.resolve() == (Path(raw_dir) / "ble").resolve() and path.match("ble_sync_*.json")
     return import_ble_sessions_to_db(
-        device,
-        sessions,
-        db_path=db_path,
-        raw_dir=raw_dir,
-        archive_raw=False,
-        qspi_probe=payload.get("qspi_probe"),
-        warnings=warnings,
+        device, list(sessions.values()), db_path=db_path, raw_dir=raw_dir,
+        archive_raw=not archived, warnings=warnings,
     )
 
 
@@ -1771,8 +1787,8 @@ def _load_ble_sync_state(db_path: Path | str) -> tuple[str | None, set[str]]:
         keys = {
             str(r["session_key"])
             for r in conn.execute(
-                "SELECT session_key FROM sessions WHERE source_type = 'ble'"
-            ).fetchall()
+                "SELECT session_key, raw_metadata_json FROM sessions WHERE source_type = 'ble'"
+            ).fetchall() if session_metadata(r).get("stats_version") == BLE_STATS_VERSION
         }
         return cached_addr, keys
     except sqlite3.OperationalError:
@@ -1896,48 +1912,62 @@ def export_csv_bundle(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    ble_sessions: dict[str, ParsedBleSession] = {}
-    ble_raw_dir = Path(raw_dir) / "ble"
-    if ble_raw_dir.is_dir():
-        for jf in sorted(ble_raw_dir.glob("ble_sync_*.json")):
-            try:
-                payload = _json_loads(jf.read_bytes())
-                for item in payload.get("sessions", []):
-                    raw = bytes.fromhex(item["raw_hex"])
-                    s_ptr = (
-                        int(item.get("start_ptr", "0"), 16)
-                        if isinstance(item.get("start_ptr"), str)
-                        else int(item.get("start_ptr", 0))
-                    )
-                    e_ptr = (
-                        int(item.get("end_ptr", "0"), 16)
-                        if isinstance(item.get("end_ptr"), str)
-                        else int(item.get("end_ptr", 0))
-                    )
-                    sess = parse_nea_ble_session(
-                        raw, start_ptr=s_ptr, end_ptr=e_ptr, verify_checksum=False
-                    )
-                    ble_sessions[sess.session_key] = sess
-            except Exception:  # noqa: BLE001
-                continue
-
+    # Select the same primary recordings used by the report. An archive folder may
+    # contain superseded versions or entirely unrelated devices and databases.
+    init_db(db_path)
     conn = get_connection(db_path)
     try:
-        rows = conn.execute("SELECT * FROM sessions ORDER BY start_time_ms ASC").fetchall()
-        ev_rows = (
-            []
-            if ble_sessions
-            else conn.execute(
-                """
-                SELECT s.sleep_date, e.event_type, e.start_ms, e.end_ms, e.duration_sec, e.counts_for_ahi
-                FROM respiratory_events e
-                JOIN sessions s ON s.id = e.session_id
-                ORDER BY e.end_ms ASC
-                """
-            ).fetchall()
-        )
+        conn.execute("BEGIN")
+        rows = conn.execute(
+            """
+            SELECT s.*, d.serial AS device_serial
+            FROM daily_session_links l JOIN sessions s ON s.id = l.session_id
+            JOIN devices d ON d.id = s.device_id
+            ORDER BY s.start_time_ms, s.id
+            """
+        ).fetchall()
+        rows = [reporting_session(row) for row in rows]
+        ev_rows = conn.execute(
+            """
+            SELECT s.id AS session_id, s.sleep_date, s.source_type, s.start_time_ms, e.event_type,
+                   e.start_ms, e.end_ms, e.duration_sec, e.counts_for_ahi
+            FROM respiratory_events e JOIN daily_session_links l ON l.session_id = e.session_id
+            JOIN sessions s ON s.id = e.session_id
+            WHERE s.source_type != 'ble' OR e.counts_for_ahi = 1
+            ORDER BY e.end_ms, e.id
+            """
+        ).fetchall()
     finally:
         conn.close()
+
+    wanted = {
+        (r["device_serial"], r["session_key"], r["content_checksum"]): r["id"]
+        for r in rows if r["source_type"] == "ble" and r["has_waveforms"]
+    }
+    devices = {key[0] for key in wanted}
+    ble_sessions: dict[int, ParsedBleSession] = {}
+    for jf in sorted((Path(raw_dir) / "ble").glob("ble_sync_*.json"), reverse=True):
+        if not wanted:
+            break
+        try:
+            payload = _json_loads(jf.read_bytes())
+            device = payload["device"]
+            serial = device.get("serial") or device.get("ble_name", "").replace("BLE", "") or "1265R_BLE"
+            if serial not in devices or not isinstance(payload.get("sessions"), list):
+                continue
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+        for item in payload["sessions"]:
+            try:
+                raw = bytes.fromhex(item["raw_hex"])
+                sess = parse_nea_ble_session(
+                    raw, verify_checksum=True, device_settings=device.get("settings"),
+                )
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            session_id = wanted.pop((serial, sess.session_key, sess.content_checksum), None)
+            if session_id is not None:
+                ble_sessions[session_id] = sess
 
     summary_path = out / "nea_nightly_summary.csv"
     summary_cols = [
@@ -1986,10 +2016,12 @@ def export_csv_bundle(
         w = csv.writer(fh)
         w.writerow(summary_cols)
         for r in rows:
-            bs = ble_sessions.get(r["session_key"])
-            if bs is not None:
+            bs = ble_sessions.get(r["id"])
+            if not r["has_waveforms"]:
+                start_s = end_s = ""
+            elif bs is not None:
                 start_s = bs.local_start.strftime("%Y-%m-%d %H:%M:%S")
-                end_s = (bs.local_start + timedelta(seconds=bs.total_duration_sec)).strftime(
+                end_s = (bs.local_start + timedelta(seconds=r["span_seconds"])).strftime(
                     "%Y-%m-%d %H:%M:%S"
                 )
             else:
@@ -2007,19 +2039,14 @@ def export_csv_bundle(
                     end_s,
                     round(float(r["usage_seconds"] or 0.0) / 3600.0, 3),
                     round(float(r["span_seconds"] or 0.0) / 3600.0, 3),
-                    r["ahi"],
-                    r["oahi"],
-                    r["cahi"],
-                    r["oa_count"],
-                    r["ca_count"],
-                    r["oh_count"],
-                    r["ch_count"],
-                    r["hypopnea_count"],
-                    r["oa_index"],
-                    r["ca_index"],
-                    r["h_index"],
-                    r["snore_count"],
-                    r["snore_index"],
+                    r["ahi"] if r["has_ahi"] else None,
+                    *[
+                        r[key] if r["has_waveforms"] and r["has_ahi"] else None
+                        for key in (
+                            "oahi", "cahi", "oa_count", "ca_count", "oh_count", "ch_count",
+                            "hypopnea_count", "oa_index", "ca_index", "h_index", "snore_count", "snore_index",
+                        )
+                    ],
                     r["pressure_min"],
                     r["pressure_median"],
                     r["pressure_avg"],
@@ -2031,8 +2058,8 @@ def export_csv_bundle(
                     r["leak_unintentional_median"],
                     r["leak_unintentional_p95"],
                     r["leak_unintentional_max"],
-                    int(float(r["large_leak_seconds"] or 0.0) // 60),
-                    r["large_leak_pct"],
+                    round(r["large_leak_seconds"] / 60, 2) if r["has_large_leak"] else None,
+                    r["large_leak_pct"] if r["has_large_leak"] else None,
                     r["therapy_mode"],
                     r["min_pressure"],
                     r["max_pressure"],
@@ -2103,65 +2130,53 @@ def export_csv_bundle(
             fh.writelines(lines)
             minute_count += n
 
+    # BLE records counts per minute. Do not export the artificial sub-minute marker
+    # positions used for display as measured event times or durations.
+    ble_counts: dict[tuple[int, int, str], int] = {}
+    for er in ev_rows:
+        if er["source_type"] == "ble":
+            idx = (er["start_ms"] - er["start_time_ms"]) // 60_000
+            key = (er["session_id"], idx, er["event_type"])
+            ble_counts[key] = ble_counts.get(key, 0) + 1
+
     events_path = out / "nea_events.csv"
-    event_count = 0
     with events_path.open("w", newline="", encoding="utf-8") as fh:
-        if ordered_ble:
-            fh.write("sleep_date,minute_local,event_type,count_in_minute,pressure_cmh2o,leak_unintentional_lpm\n")
-            ev_lines: list[str] = []
-            for s in ordered_ble:
-                if s.minute_count == 0:
+        w = csv.writer(fh)
+        w.writerow([
+            "sleep_date", "minute_local", "event_type", "count_in_minute", "pressure_cmh2o",
+            "leak_unintentional_lpm", "start_local", "end_local", "duration_sec", "counts_for_ahi",
+            "source_type",
+        ])
+        for er in ev_rows:
+            if er["source_type"] == "ble":
+                idx = (er["start_ms"] - er["start_time_ms"]) // 60_000
+                count = ble_counts.pop((er["session_id"], idx, er["event_type"]), 0)
+                if not count:
                     continue
-                ahi_idx = np.flatnonzero((s.oa_arr | s.ca_arr | s.oh_arr | s.ch_arr) != 0)
-                if ahi_idx.size == 0:
-                    continue
-                sdate = s.sleep_date
-                start_day_ord = s.local_start.toordinal()
-                start_min_of_day = s.local_start.hour * 60 + s.local_start.minute
-                day_cache = {}
-                for idx_np in ahi_idx:
-                    idx = int(idx_np)
-                    tot_min = start_min_of_day + idx
-                    day_off, mod_min = divmod(tot_min, 1440)
-                    day_str = day_cache.get(day_off)
-                    if day_str is None:
-                        day_str = datetime.fromordinal(start_day_ord + day_off).strftime("%Y-%m-%d")
-                        day_cache[day_off] = day_str
-                    hh, mm = divmod(mod_min, 60)
-                    ts_s = f"{day_str} {hh:02d}:{mm:02d}"
-                    p_val = round(int(s.pressure_tenths[idx]) * 0.1, 1)
-                    lu_v = s.leak_unint_arr[idx]
-                    lu_s = "" if not np.isfinite(lu_v) else f"{round(float(lu_v), 2)}"
-                    for etype, cnt in (
-                        ("OA", int(s.oa_arr[idx])),
-                        ("CA", int(s.ca_arr[idx])),
-                        ("OH", int(s.oh_arr[idx])),
-                        ("CH", int(s.ch_arr[idx])),
-                    ):
-                        if cnt:
-                            ev_lines.append(f"{sdate},{ts_s},{etype},{cnt},{p_val},{lu_s}\n")
-                            event_count += cnt
-            fh.writelines(ev_lines)
-        else:
-            w = csv.writer(fh)
-            w.writerow(["sleep_date", "event_type", "start_local", "end_local", "duration_sec", "counts_for_ahi"])
-            for er in ev_rows:
-                w.writerow(
-                    [
-                        er["sleep_date"],
-                        er["event_type"],
-                        datetime.fromtimestamp(er["start_ms"] / 1000.0).strftime("%Y-%m-%d %H:%M:%S"),
-                        datetime.fromtimestamp(er["end_ms"] / 1000.0).strftime("%Y-%m-%d %H:%M:%S"),
-                        er["duration_sec"],
-                        er["counts_for_ahi"],
-                    ]
-                )
-                event_count += 1
+                bs = ble_sessions.get(er["session_id"])
+                start = bs.local_start if bs else datetime.fromtimestamp(er["start_time_ms"] / 1000)
+                minute = (start + timedelta(minutes=idx)).strftime("%Y-%m-%d %H:%M")
+                pressure = leak = None
+                if bs and 0 <= idx < bs.minute_count:
+                    pressure = round(int(bs.pressure_tenths[idx]) * 0.1, 1)
+                    if np.isfinite(bs.leak_unint_arr[idx]):
+                        leak = round(float(bs.leak_unint_arr[idx]), 2)
+                w.writerow([
+                    er["sleep_date"], minute, er["event_type"], count, pressure, leak,
+                    None, None, None, er["counts_for_ahi"], er["source_type"],
+                ])
+            else:
+                w.writerow([
+                    er["sleep_date"], None, er["event_type"], None, None, None,
+                    datetime.fromtimestamp(er["start_ms"] / 1000).strftime("%Y-%m-%d %H:%M:%S"),
+                    datetime.fromtimestamp(er["end_ms"] / 1000).strftime("%Y-%m-%d %H:%M:%S"),
+                    er["duration_sec"], er["counts_for_ahi"], er["source_type"],
+                ])
 
     return {
         "out_dir": str(out),
         "sessions_exported": len(rows),
         "minutes_exported": minute_count,
-        "events_exported": event_count,
+        "events_exported": len(ev_rows),
         "files": [str(summary_path), str(minutes_path), str(events_path)],
     }

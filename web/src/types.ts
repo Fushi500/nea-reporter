@@ -14,6 +14,8 @@ export interface DailySummary {
   sleep_date: string;
   session_count: number;
   has_waveforms: number;
+  has_ahi: boolean;
+  has_large_leak: boolean;
   primary_source: string;
   usage_hours: number;
   span_hours: number;
@@ -71,7 +73,20 @@ export interface LatestSettings {
   ipap_p95: number | null;
 }
 
+export interface PeriodSummary {
+  start_date: string | null;
+  end_date: string | null;
+  usage_hours: number | null;
+  ahi: number | null;
+  pressure_median: number | null;
+  pressure_p95: number | null;
+  leak_unintentional_median: number | null;
+  leak_unintentional_p95: number | null;
+}
+
 export interface ReportPayload {
+  period_summaries: PeriodSummary[];
+  warnings?: string[];
   empty: boolean;
   device: DeviceInfo | null;
   range: {
@@ -79,6 +94,8 @@ export interface ReportPayload {
     end_date: string | null;
     calendar_days: number;
     nights_with_data: number;
+    detailed_nights: number;
+    ahi_nights: number;
     data_min_date?: string | null;
     data_max_date?: string | null;
   };
@@ -93,6 +110,7 @@ export interface ReportPayload {
   };
   ahi_breakdown?: {
     total_ahi: number;
+    detailed_usage_hours: number;
     ahi_no_ch: number;
     oahi: number;
     cahi: number;
@@ -130,7 +148,7 @@ export interface ReportPayload {
     total_p95: number | null;
     unintentional_median: number | null;
     unintentional_p95: number | null;
-    large_leak_pct: number;
+    large_leak_pct: number | null;
   };
   latest_settings?: LatestSettings | null;
   daily: DailySummary[];
@@ -150,6 +168,8 @@ export interface SessionRecord {
   span_seconds: number;
   usage_seconds: number;
   has_waveforms: number;
+  has_ahi: boolean;
+  has_large_leak: boolean;
   oa_count: number;
   ca_count: number;
   oh_count: number;

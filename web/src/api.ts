@@ -12,7 +12,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = `HTTP ${res.status}`;
     try {
       const body = (await res.json()) as { detail?: string };
-      if (body.detail) msg = body.detail;
+      if (typeof body.detail === "string") msg = body.detail;
     } catch {
       // ignore non-json error body
     }
@@ -21,26 +21,49 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-export function fetchReport(params: { days?: number; start?: string; end?: string }): Promise<ReportPayload> {
-  const qs = new URLSearchParams();
-  if (params.start) qs.set("start", params.start);
-  if (params.end) qs.set("end", params.end);
-  if (params.days && !params.start && !params.end) qs.set("days", String(params.days));
-  return fetchJson<ReportPayload>(`/api/report?${qs.toString()}`);
+export interface DateRange {
+  start?: string;
+  end?: string;
+  days?: number;
 }
 
-export function fetchSessions(params?: { start?: string; end?: string; limit?: number }): Promise<{
-  sessions: SessionRecord[];
-}> {
-  const qs = new URLSearchParams();
-  if (params?.start) qs.set("start", params.start);
-  if (params?.end) qs.set("end", params.end);
-  if (params?.limit) qs.set("limit", String(params.limit));
-  return fetchJson<{ sessions: SessionRecord[] }>(`/api/sessions?${qs.toString()}`);
+function readApi(demo: boolean) {
+  return demo ? "/api/demo" : "/api";
 }
 
-export function fetchSessionDetail(sessionId: number): Promise<SessionDetailResponse> {
-  return fetchJson<SessionDetailResponse>(`/api/sessions/${sessionId}`);
+export function fetchReport(range: DateRange, demo: boolean, signal: AbortSignal) {
+  const params = new URLSearchParams();
+  if (range.start) params.set("start", range.start);
+  if (range.end) params.set("end", range.end);
+  if (range.days) params.set("days", String(range.days));
+  return fetchJson<ReportPayload>(`${readApi(demo)}/report?${params}`, { signal });
+}
+
+export async function fetchSessions(start: string, end: string, demo: boolean, signal: AbortSignal) {
+  const params = new URLSearchParams({ start, end, limit: "500", primary_only: "true" });
+  const result: SessionRecord[] = [];
+  for (;;) {
+    params.set("offset", String(result.length));
+    const page = await fetchJson<{ sessions: SessionRecord[]; total: number }>(
+      `${readApi(demo)}/sessions?${params}`, { signal },
+    );
+    result.push(...page.sessions);
+    if (!page.sessions.length || result.length >= page.total) return result;
+  }
+}
+
+export function fetchNotes(start: string, end: string, signal: AbortSignal) {
+  return fetchJson<Record<string, string>>(`/api/notes?${new URLSearchParams({ start, end })}`, { signal });
+}
+
+export function saveNote(date: string, note: string) {
+  return fetchJson<{ note: string }>(`/api/notes/${date}`, {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note }),
+  });
+}
+
+export function fetchSessionDetail(sessionId: number, demo = false): Promise<SessionDetailResponse> {
+  return fetchJson<SessionDetailResponse>(`${readApi(demo)}/sessions/${sessionId}`);
 }
 
 export function fetchWaveforms(
@@ -49,6 +72,7 @@ export function fetchWaveforms(
   endMs: number,
   maxPoints = 1800,
   signal?: AbortSignal,
+  demo = false,
 ): Promise<WaveformResponse> {
   const qs = new URLSearchParams({
     channels: "flow,mask_pressure,therapy_pressure,leak_total,leak_unintentional",
@@ -56,7 +80,7 @@ export function fetchWaveforms(
     end_ms: String(Math.ceil(endMs)),
     max_points: String(maxPoints),
   });
-  return fetchJson<WaveformResponse>(`/api/sessions/${sessionId}/waveforms?${qs.toString()}`, {
+  return fetchJson<WaveformResponse>(`${readApi(demo)}/sessions/${sessionId}/waveforms?${qs.toString()}`, {
     signal,
   });
 }
@@ -78,12 +102,6 @@ export function uploadDroppedFiles(items: DroppedFileItem[]): Promise<UploadResp
   });
 }
 
-export function triggerFixtures(nights = 14): Promise<UploadResponse> {
-  return fetchJson<UploadResponse>(`/api/import/fixtures?nights=${nights}`, {
-    method: "POST",
-  });
-}
-
 export function triggerEzShareSync(url?: string): Promise<UploadResponse> {
   const qs = url ? `?url=${encodeURIComponent(url)}` : "";
   return fetchJson<UploadResponse>(`/api/import/ezshare${qs}`, {
@@ -94,12 +112,12 @@ export function triggerEzShareSync(url?: string): Promise<UploadResponse> {
 export function triggerBleSync(options?: {
   address?: string;
   maxSessions?: number;
-  probeQspi?: boolean;
+  fullResync?: boolean;
 }): Promise<UploadResponse> {
   const qs = new URLSearchParams();
   if (options?.address) qs.set("address", options.address);
   if (options?.maxSessions) qs.set("max_sessions", String(options.maxSessions));
-  if (options?.probeQspi) qs.set("probe_qspi", "true");
+  if (options?.fullResync) qs.set("full_resync", "true");
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   return fetchJson<UploadResponse>(`/api/import/ble${suffix}`, {
     method: "POST",
@@ -178,5 +196,5 @@ export function formatHours(hours: number | null | undefined): string {
 
 export function formatNum(val: number | null | undefined, digits = 1): string {
   if (val == null || Number.isNaN(val)) return "—";
-  return val.toFixed(digits);
+  return val.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }

@@ -5,13 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
 import uvicorn
 
 from .access_lite_importer import import_access_lite_report
-from .api import create_app
 from .ezshare_sync import DEFAULT_EZSHARE_URL, sync_ezshare
 from .fixture_generator import generate_synthetic_nea_card
 from .schema import DEFAULT_DB_PATH, DEFAULT_RAW_DIR, init_db
@@ -78,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output folder for synthetic SD card tree",
     )
     p_fix.add_argument("--nights", type=int, default=14, help="Number of nights to generate (default: 14)")
-    p_fix.add_argument("--import", dest="do_import", action="store_true", help="Also import into nea.sqlite")
+    p_fix.add_argument("--import", dest="do_import", action="store_true", help="Import into fixtures/sample.sqlite, or an explicit non-default --db")
 
     p_srv = sub.add_parser("serve", help="Run the local FastAPI backend & web reporting dashboard")
     p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
         res = import_access_lite_report(args.file, db_path=args.db, raw_dir=args.raw_dir)
         print(
             f"[Access Lite] {res.source_file} ({res.format_detected.upper()}): "
-            f"+{res.rows_imported} added, ~{res.rows_updated} updated ({len(res.sleep_dates)} sleep date(s))"
+            f"+{res.rows_imported} added, ~{res.rows_updated} updated, ={res.rows_skipped} skipped"
         )
         for w in res.warnings:
             print(f"  [WARN] {w}")
@@ -231,7 +231,9 @@ def main(argv: list[str] | None = None) -> int:
         out = generate_synthetic_nea_card(args.out, nights=args.nights)
         print(f"[Fixture] Generated {args.nights}-night synthetic SEFAM Néa Auto card at: {out}")
         if args.do_import:
-            imp = import_sefam_directory(out, db_path=args.db, raw_dir=args.raw_dir)
+            if args.db.resolve() == DEFAULT_DB_PATH.resolve():
+                args.db = DEFAULT_DB_PATH.parent / "fixtures" / "sample.sqlite"
+            imp = import_sefam_directory(out, db_path=args.db, archive_raw=False)
             print(
                 f"[Fixture] Imported into {args.db}: +{imp.sessions_added} added, "
                 f"~{imp.sessions_updated} updated, ={imp.sessions_skipped} skipped"
@@ -239,9 +241,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "serve":
-        app = create_app(db_path=args.db, raw_dir=args.raw_dir)
-        print(f"Starting SEFAM Néa Reporter on http://{args.host}:{args.port}")
-        uvicorn.run(app, host=args.host, port=args.port, reload=args.reload)
+        os.environ["NEA_DB_PATH"] = str(args.db.resolve())
+        os.environ["NEA_RAW_DIR"] = str(args.raw_dir.resolve())
+        uvicorn.run("nea_ingest.api:create_app", factory=True, host=args.host, port=args.port, reload=args.reload)
         return 0
 
     return 1

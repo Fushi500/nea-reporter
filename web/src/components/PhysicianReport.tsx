@@ -1,317 +1,165 @@
-import { Printer } from "lucide-react";
+import { Download, Printer } from "lucide-react";
 import { formatHours, formatNum } from "../api";
+import { downloadNights, rangeLabel, sourceLabel, valueOf } from "../therapy";
 import type { ReportPayload } from "../types";
-import { TrendCharts } from "./TrendCharts";
 
-interface PhysicianReportProps {
-  report: ReportPayload;
+export function PeriodReports({ report }: { report: ReportPayload }) {
+  if (!report.period_summaries.length) return null;
+  return (
+    <section className="panel period-reports">
+      <h2>Imported period summaries</h2>
+      <p className="helper">These Access Lite reports cover whole periods. The first pressure and leak values are reported averages or medians. Periods stay separate from nightly totals and date filters.</p>
+      {report.period_summaries.map((p, index) => (
+        <div className="period-row" key={index}>
+          <h3>{rangeLabel(p.start_date, p.end_date)}</h3>
+          <dl className="facts">
+            <div><dt>Avg. usage</dt><dd>{formatHours(p.usage_hours)}</dd></div>
+            <div><dt>AHI</dt><dd>{formatNum(p.ahi, 2)} /h</dd></div>
+            <div><dt>Pressure · reported / P95</dt><dd>{formatNum(p.pressure_median)} / {formatNum(p.pressure_p95)} cmH₂O</dd></div>
+            <div><dt>Leak · reported / P95</dt><dd>{formatNum(p.leak_unintentional_median)} / {formatNum(p.leak_unintentional_p95)} L/min</dd></div>
+          </dl>
+        </div>
+      ))}
+    </section>
+  );
 }
 
-export function PhysicianReport({ report }: PhysicianReportProps) {
-  if (report.empty || !report.compliance || !report.ahi_breakdown || !report.pressure || !report.leak) {
-    return (
-      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500">
-        No sessions in selected range to generate a clinical physician report.
-      </div>
-    );
-  }
-
-  const dev = report.device;
-  const comp = report.compliance;
-  const ahi = report.ahi_breakdown;
-  const press = report.pressure;
-  const leak = report.leak;
-  const cfg = report.latest_settings;
-  const cmsCompliant = comp.compliance_pct_period >= 70.0;
-
+export function ReportDetails({ report }: { report: ReportPayload }) {
+  const { latest_settings: cfg, ahi_breakdown: ahi, pressure: p, leak, range } = report;
+  if (!ahi || !p || !leak) return null;
+  const { counts } = ahi;
   return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-3 no-print">
-        <div>
-          <h2 className="text-sm font-semibold text-slate-900">Sleep Physician Clinical Summary</h2>
-          <p className="text-xs text-slate-500">
-            Print-optimized A4 / US Letter report formatted for direct clinical review or PDF export
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => window.print()}
-          className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
-        >
-          <Printer className="h-4 w-4" />
-          Print / Save PDF
-        </button>
-      </div>
+    <div className="report-details">
+      {range.detailed_nights > 0 && (
+        <section>
+          <h3>Event breakdown</h3>
+          <p className="helper">{range.detailed_nights} detailed {range.detailed_nights === 1 ? "night" : "nights"} · {formatHours(ahi.detailed_usage_hours)} of use</p>
+          <dl className="facts">
+            <div><dt>Obstructive apneas</dt><dd>{counts.oa} · {formatNum(ahi.oa_index, 2)} /h</dd></div>
+            <div><dt>Central apneas</dt><dd>{counts.ca} · {formatNum(ahi.ca_index, 2)} /h</dd></div>
+            <div><dt>Obstructive hypopneas</dt><dd>{counts.oh} · {formatNum(ahi.oh_index, 2)} /h</dd></div>
+            <div><dt>Central hypopneas</dt><dd>{counts.ch} · {formatNum(ahi.ch_index, 2)} /h</dd></div>
+            <div><dt>Obstructive AHI</dt><dd>{formatNum(ahi.oahi, 2)} /h</dd></div>
+            <div><dt>Central AHI</dt><dd>{formatNum(ahi.cahi, 2)} /h</dd></div>
+            <div><dt>AHI excluding central hypopneas</dt><dd>{formatNum(ahi.ahi_no_ch, 2)} /h</dd></div>
+            <div><dt>Snore index</dt><dd>{formatNum(ahi.snore_index, 2)} /h</dd></div>
+          </dl>
+        </section>
+      )}
+      <section>
+        <h3>Pressure and leak</h3>
+        <dl className="facts">
+          <div><dt>Pressure · median / P95</dt><dd>{formatNum(p.median)} / {formatNum(p.p95)} cmH₂O</dd></div>
+          <div><dt>Pressure · min / max</dt><dd>{formatNum(p.min)} / {formatNum(p.max)} cmH₂O</dd></div>
+          <div><dt>EPAP / IPAP · median</dt><dd>{formatNum(p.epap_median)} / {formatNum(p.ipap_median)} cmH₂O</dd></div>
+          <div><dt>Unintentional leak · median / P95</dt><dd>{formatNum(leak.unintentional_median)} / {formatNum(leak.unintentional_p95)} L/min</dd></div>
+          <div><dt>Total leak · median / P95</dt><dd>{formatNum(leak.total_median)} / {formatNum(leak.total_p95)} L/min</dd></div>
+          <div><dt>Time in large leak</dt><dd>{leak.large_leak_pct == null ? "—" : `${formatNum(leak.large_leak_pct, 2)}%`}</dd></div>
+        </dl>
+      </section>
+      {cfg && <section>
+        <h3>Latest device settings</h3>
+        <dl className="facts">
+          <div><dt>Mode</dt><dd>{cfg.therapy_mode ?? "—"}</dd></div>
+          <div><dt>Pressure setting</dt><dd>{cfg.therapy_mode === "CPAP" ? formatNum(cfg.prescribed_pressure) :
+            `${formatNum(cfg.min_pressure)}–${formatNum(cfg.max_pressure)}`} cmH₂O</dd></div>
+          <div><dt>Ramp</dt><dd>{cfg.ramp_mode} {cfg.ramp_minutes != null ? `${cfg.ramp_minutes} min` : "—"}</dd></div>
+          <div><dt>Comfort / humidity</dt><dd>{cfg.comfort_level ?? "—"} / {cfg.humidifier_level ?? "—"}</dd></div>
+          <div><dt>Mask vent</dt><dd>{cfg.mask_leak_setting ?? "—"} L/min</dd></div>
+          <div><dt>Circuit</dt><dd>{cfg.patient_circuit_mm ?? "—"} mm</dd></div>
+        </dl>
+        {cfg.resp_rate_median != null && <p className="helper">
+          Latest session medians · {formatNum(cfg.resp_rate_median)} breaths/min · Tidal volume {formatNum(cfg.tidal_volume_median, 0)} mL · Minute ventilation {formatNum(cfg.minute_vent_median)} L/min
+        </p>}
+      </section>}
+      <p className="helper methodology">AHI counts apneas and hypopneas per hour of use. Pressure and leak medians and 95th percentiles (P95) are usage-weighted averages of available session statistics. {range.detailed_nights < range.nights_with_data && "Summary files may supply an average in place of a median. "}A dash means no reading. Device estimates are for review with a clinician.</p>
+    </div>
+  );
+}
 
-      {/* Printable Report Sheet */}
-      <div className="mx-auto max-w-4xl rounded-xl border border-slate-200 bg-white p-8 shadow-xs print:border-0 print:p-0 print:shadow-none">
-        {/* Header */}
-        <div className="flex flex-wrap items-start justify-between border-b-2 border-slate-900 pb-4">
+export const blankDraft = { patient: "", clinician: "", clinic: "", comments: "", includeNotes: false };
+
+export function PhysicianReport({ report, demo, notes, draft, onChange }: {
+  report: ReportPayload;
+  demo: boolean;
+  notes: Record<string, string>;
+  draft: typeof blankDraft;
+  onChange: (draft: typeof blankDraft) => void;
+}) {
+  const { range, compliance: comp, ahi_breakdown: ahi, daily, device } = report;
+  const fields = [["patient", "Patient"], ["clinician", "Clinician"], ["clinic", "Clinic"]] as const;
+  const sources = [...new Set(daily.map(d => sourceLabel(d.primary_source)))];
+  return (
+    <div className="report-view">
+      <div className="report-actions no-print">
+        <p className="helper">Report fields stay in this tab until you reload.</p>
+        <div className="button-row">
+          {!report.empty && <button className="btn" onClick={() => downloadNights(report, demo)}><Download />Export CSV</button>}
+          <button className="btn primary" onClick={() => window.print()}><Printer />Print / Save PDF</button>
+        </div>
+      </div>
+      <article className="panel report-sheet">
+        <div className="report-lead">
           <div>
-            <p className="text-[11px] font-bold uppercase tracking-widest text-sky-700">
-              PAP Therapy Compliance &amp; Efficacy Report
-            </p>
-            <h1 className="mt-0.5 text-2xl font-bold text-slate-900">
-              {dev?.brand || "Sefam"} {dev?.model || "Néa Auto"}
-            </h1>
-            <p className="text-xs text-slate-600">
-              REF M-117012 · Humidifier: Néa H2O (REF M-217030-01) · Serial: <strong>{dev?.serial || "—"}</strong>{" "}
-              {dev?.firmware ? `· FW ${dev.firmware}` : ""}
-            </p>
+            {demo && <strong className="sample-warning">Sample data · Synthetic recordings</strong>}
+            <h2>CPAP therapy summary</h2>
+            {!report.empty && <p>{rangeLabel(range.start_date, range.end_date)} · {range.nights_with_data} of {range.calendar_days} nights recorded</p>}
           </div>
-          <div className="text-right text-xs text-slate-600">
-            <div className="font-semibold text-slate-900">
-              Reporting Period: {report.range.start_date} → {report.range.end_date}
-            </div>
-            <div>
-              {report.range.nights_with_data} nights recorded / {report.range.calendar_days} calendar days
-            </div>
-            <div className="mt-1 text-[11px] text-slate-400">
-              Generated locally on {new Date().toLocaleDateString()}
-            </div>
+          <div><strong>SEFAM Néa Auto</strong><p>{sources.join(" · ") || "Access Lite"}</p>
+            {device && !demo && !device.serial.includes("ACCESS-LITE") && <p>SN {device.serial}</p>}
           </div>
         </div>
-
-        {/* Section 1: Compliance & Respiratory Efficacy Grid */}
-        <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2 print-avoid-break">
-          <div className="rounded-lg border border-slate-200 p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">1. Adherence &amp; Compliance</h3>
-              <span
-                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                  cmsCompliant ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
-                }`}
-              >
-                {cmsCompliant ? "MEETS ≥70% / 4h BENCHMARK" : "BELOW 70% / 4h BENCHMARK"}
-              </span>
-            </div>
-            <table className="w-full text-xs">
-              <tbody className="divide-y divide-slate-100">
-                <tr>
-                  <td className="py-1.5 text-slate-600">Nights with usage ≥ 4 hours</td>
-                  <td className="py-1.5 text-right font-semibold text-slate-900">
-                    {comp.nights_ge_4h} / {report.range.calendar_days} ({comp.compliance_pct_period.toFixed(1)}%)
-                  </td>
-                </tr>
-                <tr>
-                  <td className="py-1.5 text-slate-600">Compliance (% of days used)</td>
-                  <td className="py-1.5 text-right font-semibold text-slate-900">
-                    {comp.compliance_pct_used_nights.toFixed(1)}%
-                  </td>
-                </tr>
-                <tr>
-                  <td className="py-1.5 text-slate-600">Average usage (days used)</td>
-                  <td className="py-1.5 text-right font-semibold text-slate-900">{formatHours(comp.avg_usage_hours)}</td>
-                </tr>
-                <tr>
-                  <td className="py-1.5 text-slate-600">Average usage (all calendar days)</td>
-                  <td className="py-1.5 text-right font-semibold text-slate-900">
-                    {formatHours(comp.avg_usage_all_days)}
-                  </td>
-                </tr>
-                <tr>
-                  <td className="py-1.5 text-slate-600">Median nightly usage</td>
-                  <td className="py-1.5 text-right font-semibold text-slate-900">
-                    {formatHours(comp.median_usage_hours)}
-                  </td>
-                </tr>
-                <tr>
-                  <td className="py-1.5 text-slate-600">Total therapy hours (blower-on)</td>
-                  <td className="py-1.5 text-right font-semibold text-slate-900">
-                    {comp.total_usage_hours.toFixed(1)} h
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-
-          <div className="rounded-lg border border-slate-200 p-4">
-            <div className="mb-2 flex items-center justify-between">
-              <h3 className="text-xs font-bold uppercase tracking-wide text-slate-700">2. Respiratory Indices (/hr)</h3>
-              <span
-                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                  ahi.total_ahi < 5 ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
-                }`}
-              >
-                TOTAL AHI {ahi.total_ahi.toFixed(2)}
-              </span>
-            </div>
-            <table className="w-full text-xs">
-              <tbody className="divide-y divide-slate-100">
-                <tr>
-                  <td className="py-1.5 font-medium text-slate-800">Total AHI (OA + CA + OH + CH)</td>
-                  <td className="py-1.5 text-right font-bold text-slate-900">{ahi.total_ahi.toFixed(2)} /h</td>
-                </tr>
-                <tr>
-                  <td className="py-1.5 text-slate-600">AHI excl. Central Hypopneas (Sefam option)</td>
-                  <td className="py-1.5 text-right font-medium text-slate-700">{ahi.ahi_no_ch.toFixed(2)} /h</td>
-                </tr>
-                <tr>
-                  <td className="py-1.5 text-slate-600">Obstructive Apnea Index (OA)</td>
-                  <td className="py-1.5 text-right text-slate-900">
-                    {ahi.oa_index.toFixed(2)} /h ({ahi.counts.oa})
-                  </td>
-                </tr>
-                <tr>
-                  <td className="py-1.5 text-slate-600">Central Apnea Index (CA)</td>
-                  <td className="py-1.5 text-right text-slate-900">
-                    {ahi.ca_index.toFixed(2)} /h ({ahi.counts.ca})
-                  </td>
-                </tr>
-                <tr>
-                  <td className="py-1.5 text-slate-600">Hypopnea Index (OH {ahi.oh_index.toFixed(2)} · CH {ahi.ch_index.toFixed(2)})</td>
-                  <td className="py-1.5 text-right text-slate-900">
-                    {ahi.h_index.toFixed(2)} /h ({ahi.counts.hypopnea})
-                  </td>
-                </tr>
-                <tr>
-                  <td className="py-1.5 text-slate-600">RERA / Flow Limitation / Snore</td>
-                  <td className="py-1.5 text-right text-slate-900">
-                    {ahi.rera_index.toFixed(2)} / {ahi.fl_index.toFixed(2)} / {ahi.snore_index.toFixed(2)}
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+        <div className="report-fields">
+          {fields.map(([name, label]) => (
+            <label key={name}>{label}
+              <input autoComplete="off" className="no-print" type="text" placeholder="Optional" value={draft[name]} onChange={e => onChange({ ...draft, [name]: e.target.value })} />
+              <span className="print-only">{draft[name] || "—"}</span>
+            </label>
+          ))}
         </div>
-
-        {/* Section 2: Pressure, Leak & Device Configuration */}
-        <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3 print-avoid-break">
-          <div className="rounded-lg border border-slate-200 p-4">
-            <h3 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-700">3. Pressure Titration</h3>
-            <dl className="space-y-1 text-xs">
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Min / Max Delivered</dt>
-                <dd className="font-semibold">
-                  {formatNum(press.min)} – {formatNum(press.max)} cmH₂O
-                </dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Median Pressure</dt>
-                <dd className="font-semibold">{formatNum(press.median)} cmH₂O</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-600">95th Percentile</dt>
-                <dd className="font-semibold text-blue-700">{formatNum(press.p95)} cmH₂O</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Median EPAP / IPAP</dt>
-                <dd className="font-medium">
-                  {formatNum(press.epap_median)} / {formatNum(press.ipap_median)} cmH₂O
-                </dd>
-              </div>
-            </dl>
-          </div>
-
-          <div className="rounded-lg border border-slate-200 p-4">
-            <h3 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-700">4. Mask Leak</h3>
-            <dl className="space-y-1 text-xs">
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Unintentional Median</dt>
-                <dd className="font-semibold">{formatNum(leak.unintentional_median)} L/min</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Unintentional 95th</dt>
-                <dd className="font-semibold">{formatNum(leak.unintentional_p95)} L/min</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Total Leak Med / P95</dt>
-                <dd className="font-medium">
-                  {formatNum(leak.total_median)} / {formatNum(leak.total_p95)} L/min
-                </dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Large Leak (&gt;24 L/min)</dt>
-                <dd className="font-semibold">{leak.large_leak_pct.toFixed(1)}% of time</dd>
-              </div>
-            </dl>
-          </div>
-
-          <div className="rounded-lg border border-slate-200 p-4">
-            <h3 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-700">5. Device Settings</h3>
-            <dl className="space-y-1 text-xs">
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Therapy Mode</dt>
-                <dd className="font-semibold">{cfg?.therapy_mode || "APAP"}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Prescribed Range</dt>
-                <dd className="font-semibold">
-                  {cfg?.therapy_mode === "CPAP"
-                    ? `${formatNum(cfg.prescribed_pressure)} cmH₂O`
-                    : `${formatNum(cfg?.min_pressure)} – ${formatNum(cfg?.max_pressure)} cmH₂O`}
-                </dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Ramp / CC+ Relief</dt>
-                <dd className="font-medium">
-                  {cfg?.ramp_mode || "Ramp"} {cfg?.ramp_minutes ?? "—"}m · CC+ {cfg?.comfort_level ?? "—"}
-                </dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-slate-600">Néa H2O / Circuit</dt>
-                <dd className="font-medium">
-                  Lvl {cfg?.humidifier_level ?? "—"} · {cfg?.patient_circuit_mm ? `${cfg.patient_circuit_mm} mm` : "—"}
-                </dd>
-              </div>
-            </dl>
-          </div>
+        {comp && ahi && <>
+          <dl className="facts report-summary">
+            <div><dt>Avg. recorded use</dt><dd>{formatHours(comp.avg_usage_hours)}</dd></div>
+            <div><dt>Median use</dt><dd>{formatHours(comp.median_usage_hours)}</dd></div>
+            <div><dt>Total use</dt><dd>{formatHours(comp.total_usage_hours)}</dd></div>
+            <div><dt>AHI · {range.ahi_nights} nights</dt><dd>{range.ahi_nights ? formatNum(ahi.total_ahi, 2) : "—"} /h</dd></div>
+            <div><dt>≥ 4h · recorded nights</dt><dd>{comp.nights_ge_4h}/{range.nights_with_data} ({comp.compliance_pct_used_nights}%)</dd></div>
+            <div><dt>≥ 4h · calendar nights</dt><dd>{comp.nights_ge_4h}/{range.calendar_days} ({comp.compliance_pct_period}%)</dd></div>
+          </dl>
+          <ReportDetails report={report} />
+        </>}
+        {report.empty && <PeriodReports report={report} />}
+        <div className="report-comments">
+          <label>Notes for review
+            <textarea className="no-print" rows={3} value={draft.comments} onChange={e => onChange({ ...draft, comments: e.target.value })} placeholder="Questions or changes to discuss…" />
+            <span className="print-only">{draft.comments || "—"}</span>
+          </label>
+          {Object.values(notes).some(Boolean) && <label className="check no-print">
+            <input type="checkbox" checked={draft.includeNotes} onChange={e => onChange({ ...draft, includeNotes: e.target.checked })} />
+            Include my night notes in the printed log
+          </label>}
         </div>
-
-        {/* Trend Charts */}
-        <div className="mt-5">
-          <TrendCharts daily={report.daily} />
-        </div>
-
-        {/* Nightly Summary Table */}
-        <div className="mt-6 print-page-break">
-          <h3 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-700">
-            6. Night-by-Night Therapy Log ({report.daily.length} nights)
-          </h3>
-          <div className="overflow-x-auto rounded-lg border border-slate-200">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 text-[11px] uppercase text-slate-600">
-                <tr>
-                  <th className="px-2.5 py-2">Date</th>
-                  <th className="px-2.5 py-2 text-right">Usage</th>
-                  <th className="px-2.5 py-2 text-right">AHI</th>
-                  <th className="px-2.5 py-2 text-right">OA</th>
-                  <th className="px-2.5 py-2 text-right">CA</th>
-                  <th className="px-2.5 py-2 text-right">Hyp</th>
-                  <th className="px-2.5 py-2 text-right">P Med / P95</th>
-                  <th className="px-2.5 py-2 text-right">Leak Med / P95</th>
-                  <th className="px-2.5 py-2 text-right">LL %</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {report.daily.map((d) => (
-                  <tr key={d.sleep_date}>
-                    <td className="px-2.5 py-1.5 font-mono font-medium text-slate-800">{d.sleep_date}</td>
-                    <td className="px-2.5 py-1.5 text-right">{formatHours(d.usage_hours)}</td>
-                    <td className="px-2.5 py-1.5 text-right font-semibold">{d.ahi.toFixed(2)}</td>
-                    <td className="px-2.5 py-1.5 text-right text-slate-600">{d.oa_index.toFixed(1)}</td>
-                    <td className="px-2.5 py-1.5 text-right text-slate-600">{d.ca_index.toFixed(1)}</td>
-                    <td className="px-2.5 py-1.5 text-right text-slate-600">{d.h_index.toFixed(1)}</td>
-                    <td className="px-2.5 py-1.5 text-right">
-                      {formatNum(d.pressure_median)} / {formatNum(d.pressure_p95)}
-                    </td>
-                    <td className="px-2.5 py-1.5 text-right">
-                      {formatNum(d.leak_unintentional_median)} / {formatNum(d.leak_unintentional_p95)}
-                    </td>
-                    <td className="px-2.5 py-1.5 text-right">{d.large_leak_pct.toFixed(1)}%</td>
+        {!report.empty && <section className="print-log">
+          <h3>Nightly log {demo && "· Sample data"}</h3>
+          <p className="helper">Pressure and unintentional leak show the nightly P95. Event counts cover detailed recordings only.</p>
+          <div className="table-scroll">
+            <table>
+              <thead><tr>{["Night", "Usage", "AHI", "OA / CA / OH / CH", "cmH₂O", "L/min", "Large leak"].map(h => <th key={h}>{h}</th>)}</tr></thead>
+              {[...daily].reverse().map(d =>
+                <tbody key={d.sleep_date}>
+                  <tr>
+                    <td>{d.sleep_date}</td><td>{formatHours(d.usage_hours)}</td><td>{formatNum(valueOf(d, "ahi"), 2)}</td>
+                    <td>{d.has_ahi && d.has_waveforms ? [d.oa_count, d.ca_count, d.oh_count, d.ch_count].join(" / ") : "—"}</td>
+                    <td>{formatNum(d.pressure_p95)}</td><td>{formatNum(d.leak_unintentional_p95)}</td>
+                    <td>{d.has_large_leak ? `${formatNum(d.large_leak_pct, 2)}%` : "—"}</td>
                   </tr>
-                ))}
-              </tbody>
+                  {draft.includeNotes && notes[d.sleep_date] && <tr><td className="printed-note" colSpan={7}>{notes[d.sleep_date]}</td></tr>}
+                </tbody>,
+              )}
             </table>
           </div>
-          <p className="mt-3 text-[10px] text-slate-400">
-            Methodology note: SEFAM Néa Auto SD data decoded per OSCAR/oscar-sql specification (10 Hz patient flow =
-            total flow − mask vent leak, 5 Hz mask pressure smoothed with 10 s centered moving average, blower-off spans
-            &lt; 2.0 cmH₂O ≥ 10 s excluded from usage &amp; quantiles). Total AHI includes OA, CA, OH, and CH; AHI excl.
-            CH is reported alongside for parity with Sefam Analyze optional exclusion settings.
-          </p>
-        </div>
-      </div>
+        </section>}
+      </article>
     </div>
   );
 }

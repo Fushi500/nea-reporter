@@ -8,7 +8,9 @@ SD parser to ingest them into nea.sqlite.
 
 from __future__ import annotations
 
+import hashlib
 import re
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .schema import DEFAULT_DB_PATH, DEFAULT_RAW_DIR
-from .sefam_parser import ImportSummary, import_sefam_directory
+from .sefam_parser import MODEL_RE, SERIAL_RE, ImportSummary, import_sefam_directory
 
 DEFAULT_EZSHARE_URL = "http://ezshare.card"
 HREF_RE = re.compile(r'href="([^"]+)"', re.IGNORECASE)
@@ -35,7 +37,7 @@ def check_ezshare_reachable(base_url: str = DEFAULT_EZSHARE_URL, timeout: float 
     """Quick connectivity check for ez Share Wi-Fi SD HTTP server."""
     url = base_url.rstrip("/") + "/dir?dir=A:"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "nea-reporter/0.1"})
+        req = urllib.request.Request(url, headers={"User-Agent": "nea-reporter/0.3"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status == 200
     except (urllib.error.URLError, TimeoutError, OSError):
@@ -43,7 +45,7 @@ def check_ezshare_reachable(base_url: str = DEFAULT_EZSHARE_URL, timeout: float 
 
 
 def _fetch_text(url: str, timeout: float = 10.0) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "nea-reporter/0.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "nea-reporter/0.3"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
@@ -60,14 +62,24 @@ def _list_ezshare_dir(base_url: str, remote_dir: str, timeout: float = 10.0) -> 
             parsed = urllib.parse.urlparse(href)
             qs = urllib.parse.parse_qs(parsed.query)
             target = qs.get("dir", [""])[0]
-            if target and target != remote_dir and len(target) > len(remote_dir):
+            # A directory link must name one direct child, never a path elsewhere.
+            clean = target.replace("\\", "/").rstrip("/")
+            parent, _, name = clean.rpartition("/")
+            if parent == remote_dir.replace("\\", "/").rstrip("/") and (
+                MODEL_RE.fullmatch(name) or SERIAL_RE.fullmatch(name)
+                or re.fullmatch(r"DATA_\d+", name, re.I)
+            ):
                 subdirs.append(target)
         elif "download?file=" in href:
             full_url = urllib.parse.urljoin(base_url.rstrip("/") + "/", href)
             parsed = urllib.parse.urlparse(href)
             qs = urllib.parse.parse_qs(parsed.query)
             fname = Path(qs.get("file", [""])[0].replace("\\", "/")).name
-            if fname:
+            target = urllib.parse.urlsplit(full_url)
+            base = urllib.parse.urlsplit(base_url)
+            if (target.scheme, target.netloc) != (base.scheme, base.netloc):
+                continue
+            if re.fullmatch(r"(?:DATA_\d+\.[A-Z0-9_]+|\d+\.(?:RAM|BKP))", fname, re.I):
                 files.append((fname, full_url))
     return sorted(set(subdirs)), files
 
@@ -80,6 +92,13 @@ def sync_ezshare(
     timeout: float = 10.0,
 ) -> EzShareSyncResult:
     """Pull SEFAM card files from an ez Share Wi-Fi SD card and ingest into nea.sqlite."""
+    try:
+        base = urllib.parse.urlsplit(base_url)
+        if base.scheme not in ("http", "https") or not base.hostname:
+            raise ValueError
+        _ = base.port
+    except ValueError:
+        return EzShareSyncResult(reachable=False, error="Enter the HTTP address of the Wi-Fi card.")
     if not check_ezshare_reachable(base_url, timeout=min(timeout, 3.0)):
         return EzShareSyncResult(reachable=False, error=f"ez Share endpoint {base_url} not reachable")
 
@@ -89,52 +108,75 @@ def sync_ezshare(
     downloaded = 0
     skipped = 0
     queue = ["A:"]
+    sources: set[Path] = set()
+    to_cache: list[tuple[Path, Path]] = []
     visited: set[str] = set()
 
     try:
-        while queue:
-            cur = queue.pop(0)
-            if cur in visited:
-                continue
-            visited.add(cur)
-            subdirs, files = _list_ezshare_dir(base_url, cur, timeout=timeout)
-            rel_parts = [p for p in cur.replace("A:", "").replace("\\", "/").split("/") if p]
-            local_dir = stage.joinpath(*rel_parts) if rel_parts else stage
-            local_dir.mkdir(parents=True, exist_ok=True)
-
-            for fname, dl_url in files:
-                # Skip huge encrypted .RAM/.BKP only if already synced locally, otherwise download all SEFAM files
-                local_file = local_dir / fname
-                req = urllib.request.Request(dl_url, method="HEAD", headers={"User-Agent": "nea-reporter/0.1"})
-                remote_size: int | None = None
-                try:
-                    with urllib.request.urlopen(req, timeout=timeout) as head_resp:
-                        cl = head_resp.headers.get("Content-Length")
-                        if cl and cl.isdigit():
-                            remote_size = int(cl)
-                except (urllib.error.URLError, TimeoutError, OSError):
-                    remote_size = None
-
-                if local_file.exists() and remote_size is not None and local_file.stat().st_size == remote_size:
-                    skipped += 1
+        # Only pass files listed in this sync to the parser. Earlier cards and
+        # removed files can still be in the local download cache.
+        with tempfile.TemporaryDirectory(dir=stage) as mirror:
+            while queue:
+                cur = queue.pop(0)
+                if cur in visited:
                     continue
+                visited.add(cur)
+                subdirs, files = _list_ezshare_dir(base_url, cur, timeout=timeout)
+                parts = cur[2:].replace("\\", "/").strip("/").split("/") if cur != "A:" else []
+                folder = Path(mirror).joinpath(*parts)
+                if len(parts) < 3 and not folder.name.upper().startswith("DATA_"):
+                    queue.extend(subdirs)
+                folder.mkdir(parents=True, exist_ok=True)
+                cache = stage.joinpath(*parts)
+                # Re-read manifests and logs, including same-length changes. A
+                # reused DATA_nnn slot must never pick up the prior night's signals.
+                files.sort(key=lambda pair: not pair[0].upper().endswith(".INI"))
+                for fname, dl_url in files:
+                    name = fname.upper()
+                    if folder.name.upper().startswith("DATA_"):
+                        if not name.startswith(folder.name.upper() + "."):
+                            continue
+                    elif not name.endswith((".RAM", ".BKP")):
+                        continue
+                    cached = cache / name
+                    dest = folder / name
+                    if dest.exists():
+                        continue
+                    if not name.endswith((".INI", ".LOG")) and cached.is_file():
+                        req = urllib.request.Request(dl_url, method="HEAD")
+                        try:
+                            with urllib.request.urlopen(req, timeout=timeout) as response:
+                                size = response.headers.get("Content-Length")
+                            if size and size.isdigit() and int(size) == cached.stat().st_size:
+                                dest.hardlink_to(cached)
+                                skipped += 1
+                                continue
+                        except (urllib.error.URLError, TimeoutError, OSError):
+                            pass
+                    with urllib.request.urlopen(dl_url, timeout=timeout) as response:
+                        data = response.read()
+                    dest.write_bytes(data)
+                    downloaded += 1
+                    if name.endswith(".INI"):
+                        sources.add(folder.parent)
+                        cache = cache / hashlib.sha256(data).hexdigest()
+                    elif not name.endswith(".LOG"):
+                        to_cache.append((dest, cached))
 
-                get_req = urllib.request.Request(dl_url, headers={"User-Agent": "nea-reporter/0.1"})
-                with urllib.request.urlopen(get_req, timeout=timeout) as resp:
-                    local_file.write_bytes(resp.read())
-                downloaded += 1
-
-            for sub in subdirs:
-                sub_name = sub.replace("\\", "/").rstrip("/").split("/")[-1]
-                # Only recurse into SEFAM model/serial/DATA_* folders (skip System Volume Information etc.)
-                if (
-                    re.match(r"^\d+[A-Za-z]$", sub_name)
-                    or re.match(r"^\d+$", sub_name)
-                    or sub_name.upper().startswith("DATA_")
-                ):
-                    queue.append(sub)
-
-        imp = import_sefam_directory(stage, db_path=db_path, raw_dir=raw_dir, source_type="ezshare")
+            if len(sources) != 1:
+                raise ValueError("Choose a Wi-Fi card containing recordings from one device.")
+            imp = import_sefam_directory(sources.pop(), db_path=db_path, raw_dir=raw_dir, source_type="ezshare")
+            # A damaged signal can be repaired on the card without a length
+            # change. Only publish verified copies, after the import commits.
+            for dest, cached in to_cache:
+                if dest.parent.name not in imp.verified_dirs and dest.suffix not in (".RAM", ".BKP"):
+                    continue
+                try:
+                    cached.parent.mkdir(parents=True, exist_ok=True)
+                    dest.replace(cached)
+                except OSError:
+                    imp.warnings.append("Card imported. Could not cache all files for the next sync.")
+                    break
         return EzShareSyncResult(
             reachable=True,
             files_downloaded=downloaded,

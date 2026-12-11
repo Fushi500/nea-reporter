@@ -15,12 +15,15 @@ build/
 web/node_modules/
 web/dist/
 web/*.tsbuildinfo
+web/test-results/
 
 # Local CPAP medical data, SQLite DBs, raw captures, CSV exports (NEVER commit!)
 data/
 *.sqlite
-*.sqlite-wal
-*.sqlite-shm
+*.sqlite-*
+csv_export/
+nea_*.csv
+nea-*.csv
 *.jsonl
 ble_sync_*.json
 SEFAM_Nea_CSV*/

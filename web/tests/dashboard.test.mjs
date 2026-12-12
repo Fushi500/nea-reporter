@@ -213,8 +213,8 @@ test("split Bluetooth night keeps gaps, longest session default and manual selec
   // Reuse the binary fixture generator. Both synthetic sessions belong to the same sleep date.
   const buffer = execFileSync(resolve("../ingest/.venv/bin/python"), ["-c", `
 import json, struct
-from benchmarks.bench_pipeline import make_synthetic_ble_sessions
 from datetime import datetime, timezone
+from nea_ingest.fixture_generator import make_synthetic_ble_sessions
 start = int(datetime(2030, 1, 3, 20, tzinfo=timezone.utc).timestamp())
 sessions = []
 for hours, minutes in [(0, 270), (6, 90)]:
@@ -223,7 +223,7 @@ for hours, minutes in [(0, 270), (6, 90)]:
     record[2] = sum(record[3:]) & 255
     sessions.append({"raw_hex": record.hex()})
 print(json.dumps({"device": {"serial": "1265R00000001"}, "sessions": sessions}))
-`], { cwd: resolve("../ingest") });
+`]);
   await button("Import").click();
   await importInput().setInputFiles({ name: "ble_sync_test.json", mimeType: "application/json", buffer });
   await text("Import complete");

@@ -11,9 +11,8 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
-from benchmarks.bench_pipeline import make_synthetic_ble_sessions
 from nea_ingest.api import create_app
-from nea_ingest.fixture_generator import generate_synthetic_nea_card
+from nea_ingest.fixture_generator import generate_synthetic_nea_card, make_synthetic_ble_sessions
 from nea_ingest.schema import get_connection
 from nea_ingest.sefam_ble import export_csv_bundle
 from nea_ingest.sefam_parser import import_sefam_directory

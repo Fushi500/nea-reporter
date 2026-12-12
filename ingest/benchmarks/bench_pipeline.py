@@ -27,7 +27,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from nea_ingest.api import create_app
-from nea_ingest.fixture_generator import generate_synthetic_nea_card
+from nea_ingest.fixture_generator import generate_synthetic_nea_card, make_synthetic_ble_sessions
 from nea_ingest.schema import get_connection, rebuild_daily_summaries
 from nea_ingest.sefam_ble import (
     BleDeviceInfo,
@@ -42,51 +42,6 @@ from nea_ingest.sefam_parser import (
     compute_breath_metrics,
     import_sefam_directory,
 )
-
-
-def make_synthetic_ble_sessions(count: int = 45, minutes_each: int = 400) -> list[tuple[int, int, bytes]]:
-    """Generate realistic synthetic 79B + N*7B SEFAM Nea Auto QSPI binary sessions."""
-    rng = np.random.default_rng(42)
-    base_epoch = 1793052000  # 2026-10-26 22:00 UTC
-    out: list[tuple[int, int, bytes]] = []
-    ptr = 0x60000000
-
-    for idx in range(count):
-        prev_ptr = ptr - (79 + minutes_each * 7) if idx > 0 else 0
-        hdr = bytearray(79)
-        hdr[0] = 0xA1
-        hdr[1] = 0xFE
-        hdr[3] = 0x04
-        struct.pack_into("<I", hdr, 4, max(0, prev_ptr))
-        ts_sec = base_epoch + idx * 86400
-        struct.pack_into("<I", hdr, 10, ts_sec)
-        struct.pack_into("<H", hdr, 18, 0)
-        hdr[20] = 0x35
-        total_sec = minutes_each * 60
-        struct.pack_into("<III", hdr, 26, total_sec, 0, 120)
-        # 16B settings block at [63:79]
-        hdr[63:79] = bytes([80, 0x5E, 40, 10, 30, 0x0B, 140, 70, 60, 60, 60, 120, 0x79, 4, 3, 1])
-
-        p = rng.integers(68, 125, size=minutes_each, dtype=np.uint8)
-        lk = rng.integers(38, 72, size=minutes_each, dtype=np.uint8)
-        ev = np.zeros(minutes_each, dtype=np.uint8)
-        ev[rng.choice(minutes_each, size=max(1, minutes_each // 35), replace=False)] = 0x01
-        ev[rng.choice(minutes_each, size=max(1, minutes_each // 80), replace=False)] |= 0x04
-        ev[rng.choice(minutes_each, size=max(1, minutes_each // 40), replace=False)] |= 0x10
-        flags = np.zeros(minutes_each, dtype=np.uint8)
-        sn = rng.integers(0, 4, size=minutes_each, dtype=np.uint8)
-        uaw = rng.integers(150, 230, size=minutes_each, dtype=np.uint8)
-        rcs = np.zeros(minutes_each, dtype=np.uint8)
-
-        body = np.column_stack((p, lk, ev, flags, sn, uaw, rcs)).tobytes()
-        blob = bytearray(hdr) + body
-        blob[2] = sum(blob[3:]) & 0xFF
-        raw = bytes(blob)
-        end_ptr = ptr + len(raw)
-        out.append((ptr, end_ptr, raw))
-        ptr = end_ptr
-
-    return out
 
 
 def bench_once(label: str, fn: Any, iterations: int = 1) -> float:

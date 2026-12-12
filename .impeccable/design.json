@@ -1,0 +1,565 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-12T00:53:29.369Z",
+  "title": "Design System: Néa Reporter",
+  "extensions": {
+    "colorMeta": {
+      "ink": {
+        "role": "primary",
+        "displayName": "Petroleum ink",
+        "description": "Primary actions, selected ranges and summary bands.",
+        "canonical": "#063e40",
+        "tonalRamp": [
+          "oklch(15% 0.0139 198.7)",
+          "oklch(26% 0.0294 198.7)",
+          "oklch(38% 0.0427 198.7)",
+          "oklch(49% 0.0523 198.7)",
+          "oklch(61% 0.0534 198.7)",
+          "oklch(72% 0.0449 198.7)",
+          "oklch(84% 0.0304 198.7)",
+          "oklch(95% 0.0123 198.7)"
+        ]
+      },
+      "accent": {
+        "role": "primary",
+        "displayName": "Teal",
+        "description": "Links and active labels.",
+        "canonical": "#096960",
+        "tonalRamp": [
+          "oklch(15% 0.0210 184.4)",
+          "oklch(26% 0.0443 184.4)",
+          "oklch(38% 0.0645 184.4)",
+          "oklch(49% 0.0790 184.4)",
+          "oklch(61% 0.0806 184.4)",
+          "oklch(72% 0.0677 184.4)",
+          "oklch(84% 0.0459 184.4)",
+          "oklch(95% 0.0185 184.4)"
+        ]
+      },
+      "soft": {
+        "role": "primary",
+        "displayName": "Soft mint",
+        "description": "Highlighted chart columns and event rows.",
+        "canonical": "#e6f4ee",
+        "tonalRamp": [
+          "oklch(15% 0.0044 168.5)",
+          "oklch(26% 0.0092 168.5)",
+          "oklch(38% 0.0134 168.5)",
+          "oklch(49% 0.0164 168.5)",
+          "oklch(61% 0.0168 168.5)",
+          "oklch(72% 0.0141 168.5)",
+          "oklch(84% 0.0096 168.5)",
+          "oklch(95% 0.0039 168.5)"
+        ]
+      },
+      "bar": {
+        "role": "primary",
+        "displayName": "Lake teal",
+        "description": "Nightly bars across the period.",
+        "canonical": "#21867f",
+        "tonalRamp": [
+          "oklch(15% 0.0232 188.0)",
+          "oklch(26% 0.0490 188.0)",
+          "oklch(38% 0.0713 188.0)",
+          "oklch(49% 0.0873 188.0)",
+          "oklch(61% 0.0891 188.0)",
+          "oklch(72% 0.0748 188.0)",
+          "oklch(84% 0.0508 188.0)",
+          "oklch(95% 0.0205 188.0)"
+        ]
+      },
+      "bar-short": {
+        "role": "primary",
+        "displayName": "Muted teal",
+        "description": "Usage bars below four hours.",
+        "canonical": "#638d86",
+        "tonalRamp": [
+          "oklch(15% 0.0123 183.2)",
+          "oklch(26% 0.0261 183.2)",
+          "oklch(38% 0.0380 183.2)",
+          "oklch(49% 0.0465 183.2)",
+          "oklch(61% 0.0475 183.2)",
+          "oklch(72% 0.0399 183.2)",
+          "oklch(84% 0.0271 183.2)",
+          "oklch(95% 0.0109 183.2)"
+        ]
+      },
+      "session": {
+        "role": "primary",
+        "displayName": "Sea green",
+        "description": "Session intervals on a local clock.",
+        "canonical": "#39867d",
+        "tonalRamp": [
+          "oklch(15% 0.0200 184.9)",
+          "oklch(26% 0.0424 184.9)",
+          "oklch(38% 0.0616 184.9)",
+          "oklch(49% 0.0755 184.9)",
+          "oklch(61% 0.0771 184.9)",
+          "oklch(72% 0.0647 184.9)",
+          "oklch(84% 0.0439 184.9)",
+          "oklch(95% 0.0177 184.9)"
+        ]
+      },
+      "dawn": {
+        "role": "secondary",
+        "displayName": "Apricot",
+        "description": "Selected night in the charts and short usage dots in history.",
+        "canonical": "#f5965d",
+        "tonalRamp": [
+          "oklch(15% 0.0352 50.5)",
+          "oklch(26% 0.0746 50.5)",
+          "oklch(38% 0.1084 50.5)",
+          "oklch(49% 0.1329 50.5)",
+          "oklch(61% 0.1356 50.5)",
+          "oklch(72% 0.1139 50.5)",
+          "oklch(84% 0.0773 50.5)",
+          "oklch(95% 0.0312 50.5)"
+        ]
+      },
+      "night": {
+        "role": "secondary",
+        "displayName": "Night blue",
+        "description": "Background under the landscape and its text.",
+        "canonical": "#052b31",
+        "tonalRamp": [
+          "oklch(15% 0.0110 210.4)",
+          "oklch(26% 0.0232 210.4)",
+          "oklch(38% 0.0337 210.4)",
+          "oklch(49% 0.0413 210.4)",
+          "oklch(61% 0.0422 210.4)",
+          "oklch(72% 0.0354 210.4)",
+          "oklch(84% 0.0240 210.4)",
+          "oklch(95% 0.0097 210.4)"
+        ]
+      },
+      "ivory": {
+        "role": "secondary",
+        "displayName": "Ivory",
+        "description": "Date and measurements over the lake.",
+        "canonical": "#fffaf1",
+        "tonalRamp": [
+          "oklch(15% 0.0034 82.4)",
+          "oklch(26% 0.0072 82.4)",
+          "oklch(38% 0.0104 82.4)",
+          "oklch(49% 0.0128 82.4)",
+          "oklch(61% 0.0130 82.4)",
+          "oklch(72% 0.0109 82.4)",
+          "oklch(84% 0.0074 82.4)",
+          "oklch(95% 0.0030 82.4)"
+        ]
+      },
+      "mist": {
+        "role": "secondary",
+        "displayName": "Mist",
+        "description": "Source, unit and time labels over the lake.",
+        "canonical": "#d3e4e0",
+        "tonalRamp": [
+          "oklch(15% 0.0049 180.2)",
+          "oklch(26% 0.0104 180.2)",
+          "oklch(38% 0.0151 180.2)",
+          "oklch(49% 0.0185 180.2)",
+          "oklch(61% 0.0189 180.2)",
+          "oklch(72% 0.0159 180.2)",
+          "oklch(84% 0.0108 180.2)",
+          "oklch(95% 0.0043 180.2)"
+        ]
+      },
+      "fg": {
+        "role": "neutral",
+        "displayName": "Dark text",
+        "description": "Headings and principal values.",
+        "canonical": "#102f31",
+        "tonalRamp": [
+          "oklch(15% 0.0095 201.1)",
+          "oklch(26% 0.0201 201.1)",
+          "oklch(38% 0.0292 201.1)",
+          "oklch(49% 0.0358 201.1)",
+          "oklch(61% 0.0365 201.1)",
+          "oklch(72% 0.0307 201.1)",
+          "oklch(84% 0.0208 201.1)",
+          "oklch(95% 0.0084 201.1)"
+        ]
+      },
+      "fg-2": {
+        "role": "neutral",
+        "displayName": "Secondary text",
+        "description": "Table values and field labels.",
+        "canonical": "#304d50",
+        "tonalRamp": [
+          "oklch(15% 0.0091 204.1)",
+          "oklch(26% 0.0193 204.1)",
+          "oklch(38% 0.0280 204.1)",
+          "oklch(49% 0.0343 204.1)",
+          "oklch(61% 0.0350 204.1)",
+          "oklch(72% 0.0294 204.1)",
+          "oklch(84% 0.0200 204.1)",
+          "oklch(95% 0.0081 204.1)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted text",
+        "description": "Captions, dates and axis labels.",
+        "canonical": "#536e70",
+        "tonalRamp": [
+          "oklch(15% 0.0082 201.9)",
+          "oklch(26% 0.0174 201.9)",
+          "oklch(38% 0.0254 201.9)",
+          "oklch(49% 0.0311 201.9)",
+          "oklch(61% 0.0317 201.9)",
+          "oklch(72% 0.0266 201.9)",
+          "oklch(84% 0.0181 201.9)",
+          "oklch(95% 0.0073 201.9)"
+        ]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Mineral paper",
+        "description": "Page background, readouts and the printed summary.",
+        "canonical": "#f3f6f3",
+        "tonalRamp": [
+          "oklch(15% 0.0013 145.5)",
+          "oklch(26% 0.0028 145.5)",
+          "oklch(38% 0.0041 145.5)",
+          "oklch(49% 0.0050 145.5)",
+          "oklch(61% 0.0051 145.5)",
+          "oklch(72% 0.0043 145.5)",
+          "oklch(84% 0.0029 145.5)",
+          "oklch(95% 0.0012 145.5)"
+        ]
+      },
+      "paper": {
+        "role": "neutral",
+        "displayName": "White",
+        "description": "Panels, dialogs and text on ink.",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      },
+      "border": {
+        "role": "neutral",
+        "displayName": "Control border",
+        "description": "Inputs and secondary buttons.",
+        "canonical": "#cddbd6",
+        "tonalRamp": [
+          "oklch(15% 0.0043 172.6)",
+          "oklch(26% 0.0091 172.6)",
+          "oklch(38% 0.0132 172.6)",
+          "oklch(49% 0.0162 172.6)",
+          "oklch(61% 0.0165 172.6)",
+          "oklch(72% 0.0139 172.6)",
+          "oklch(84% 0.0094 172.6)",
+          "oklch(95% 0.0038 172.6)"
+        ]
+      },
+      "border-soft": {
+        "role": "neutral",
+        "displayName": "Row divider",
+        "description": "Panel edges, table rows and section rules.",
+        "canonical": "#dce5df",
+        "tonalRamp": [
+          "oklch(15% 0.0033 157.0)",
+          "oklch(26% 0.0069 157.0)",
+          "oklch(38% 0.0100 157.0)",
+          "oklch(49% 0.0123 157.0)",
+          "oklch(61% 0.0125 157.0)",
+          "oklch(72% 0.0105 157.0)",
+          "oklch(84% 0.0071 157.0)",
+          "oklch(95% 0.0029 157.0)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "date": {
+        "displayName": "Night date",
+        "purpose": "The date of the selected night."
+      },
+      "headline": {
+        "displayName": "Page heading",
+        "purpose": "Waveform and report titles."
+      },
+      "reading": {
+        "displayName": "Nightly reading",
+        "purpose": "Values in the landscape."
+      },
+      "average": {
+        "displayName": "Period average",
+        "purpose": "Values on the metric buttons."
+      },
+      "section": {
+        "displayName": "Section heading",
+        "purpose": "Nightly trends and history."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Dialog and section headings."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Explanatory text."
+      },
+      "control": {
+        "displayName": "Control",
+        "purpose": "Action buttons and select menus."
+      },
+      "helper": {
+        "displayName": "Helper",
+        "purpose": "Captions and field guidance."
+      }
+    },
+    "shadows": [
+      {
+        "name": "Chart tooltip",
+        "value": "0 6px 16px #042c3026",
+        "purpose": "Lift a date and value above the plot."
+      },
+      {
+        "name": "Import status",
+        "value": "0 8px 26px #252a4930",
+        "purpose": "Separate the notification or drop overlay from the page."
+      },
+      {
+        "name": "Dialog",
+        "value": "0 20px 70px #092d3533",
+        "purpose": "Separate an open sheet from the dimmed view."
+      }
+    ],
+    "motion": [
+      {
+        "name": "Button feedback",
+        "value": "160ms ease",
+        "purpose": "Change text, fill and border colors on hover."
+      },
+      {
+        "name": "Night change",
+        "value": "320ms cubic-bezier(.16, 1, .3, 1)",
+        "purpose": "Bring the next set of readings into focus over 3px."
+      },
+      {
+        "name": "Loading",
+        "value": "1s linear infinite",
+        "purpose": "Rotate the busy indicator while data loads."
+      },
+      {
+        "name": "Reduced motion",
+        "value": "none",
+        "purpose": "Remove transitions and animations when reduced motion is requested."
+      }
+    ],
+    "focusRings": [
+      {
+        "name": "Default",
+        "value": "3px solid #138578",
+        "offset": "3px"
+      },
+      {
+        "name": "Landscape",
+        "value": "3px solid #ffcd91",
+        "offset": "3px"
+      },
+      {
+        "name": "Waveforms",
+        "value": "2px solid #096960",
+        "offset": "2px"
+      },
+      {
+        "name": "Session picker",
+        "value": "2px solid #ffcd91",
+        "offset": "2px"
+      }
+    ],
+    "backdrop": {
+      "backgroundColor": "#0a292d83",
+      "backdropFilter": "blur(3px)"
+    },
+    "breakpoints": [
+      {
+        "name": "Compact chart labels",
+        "value": "1160px",
+        "query": "(max-width: 1160px)"
+      },
+      {
+        "name": "Event column",
+        "value": "1050px",
+        "query": "(min-width: 1050px)"
+      },
+      {
+        "name": "Compact frame",
+        "value": "1000px",
+        "query": "(max-width: 1000px)"
+      },
+      {
+        "name": "Stacked charts",
+        "value": "900px",
+        "query": "(max-width: 900px)"
+      },
+      {
+        "name": "Second navigation row",
+        "value": "800px",
+        "query": "(max-width: 800px)"
+      },
+      {
+        "name": "Portrait landscape crop",
+        "value": "760px",
+        "query": "(max-width: 760px)"
+      },
+      {
+        "name": "Stacked report fields",
+        "value": "700px",
+        "query": "(max-width: 700px)"
+      },
+      {
+        "name": "Compact waveform controls",
+        "value": "650px",
+        "query": "(max-width: 650px)"
+      },
+      {
+        "name": "Phone frame",
+        "value": "600px",
+        "query": "(max-width: 600px)"
+      },
+      {
+        "name": "Two-column readings",
+        "value": "580px",
+        "query": "(max-width: 580px)"
+      },
+      {
+        "name": "Compact night controls",
+        "value": "385px",
+        "query": "(max-width: 385px)"
+      },
+      {
+        "name": "Compact navigation",
+        "value": "375px",
+        "query": "(max-width: 375px)"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary action",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Use for the main action in a group.",
+      "html": "<button class=\"ds-btn\" type=\"button\"><svg aria-hidden=\"true\" width=\"17\" height=\"17\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m7 7 10 10-5 5V2l5 5L7 17\"/></svg>Sync Bluetooth</button>",
+      "css": ":host { display:block; max-width:100%; font:400 15px/1.5 \"DM Sans Variable\",sans-serif; font-variant-numeric:tabular-nums; letter-spacing:-.012em; color:var(--fg,#102f31); } button { box-sizing:border-box; border:0; padding:0; background:none; cursor:pointer; font:inherit; letter-spacing:inherit; color:inherit; transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s; } button:disabled { opacity:.58; cursor:default; } svg { display:block; flex:none; } @media (prefers-reduced-motion:reduce) { button { transition:none; } } :focus-visible { outline:3px solid #138578; outline-offset:3px; } .ds-btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-height:39px; padding:0 15px; border-radius:9px; border:1px solid var(--border,#cddbd6); color:var(--fg,#102f31); background:white; font-size:14px; font-weight:600; line-height:1.25; white-space:nowrap; } .ds-btn { color:white; background:var(--ink,#063e40); border-color:var(--ink,#063e40); } .ds-btn:is(:hover,:active):enabled { background:#084e49; border-color:#084e49; }"
+    },
+    {
+      "name": "Secondary action",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Use for import and export alongside a primary action.",
+      "html": "<button class=\"ds-btn\" type=\"button\"><svg aria-hidden=\"true\" width=\"17\" height=\"17\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 8l5-5 5 5M12 3v12\"/></svg>Import</button>",
+      "css": ":host { display:block; max-width:100%; font:400 15px/1.5 \"DM Sans Variable\",sans-serif; font-variant-numeric:tabular-nums; letter-spacing:-.012em; color:var(--fg,#102f31); } button { box-sizing:border-box; border:0; padding:0; background:none; cursor:pointer; font:inherit; letter-spacing:inherit; color:inherit; transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s; } button:disabled { opacity:.58; cursor:default; } svg { display:block; flex:none; } @media (prefers-reduced-motion:reduce) { button { transition:none; } } :focus-visible { outline:3px solid #138578; outline-offset:3px; } .ds-btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-height:39px; padding:0 15px; border-radius:9px; border:1px solid var(--border,#cddbd6); color:var(--fg,#102f31); background:white; font-size:14px; font-weight:600; line-height:1.25; white-space:nowrap; } .ds-btn:is(:hover,:active):enabled { border-color:#99b4ac; background:#f5faf7; }"
+    },
+    {
+      "name": "Night action",
+      "kind": "button",
+      "refersTo": "button-night",
+      "description": "Use the light action over the shaded shore.",
+      "html": "<div class=\"ds-night\"><button type=\"button\" class=\"ds-btn\"><svg aria-hidden=\"true\" width=\"17\" height=\"17\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2\"/></svg>View waveforms</button></div>",
+      "css": ":host { display:block; max-width:100%; font:400 15px/1.5 \"DM Sans Variable\",sans-serif; font-variant-numeric:tabular-nums; letter-spacing:-.012em; color:var(--fg,#102f31); } button { box-sizing:border-box; border:0; padding:0; background:none; cursor:pointer; font:inherit; letter-spacing:inherit; color:inherit; transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s; } button:disabled { opacity:.58; cursor:default; } svg { display:block; flex:none; } @media (prefers-reduced-motion:reduce) { button { transition:none; } } :focus-visible { outline:3px solid #ffcd91; outline-offset:3px; } .ds-night { box-sizing:border-box; background:#052b31; color:#fffaf1; padding:16px; border-radius:var(--radius,16px); } .ds-btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-height:39px; padding:0 15px; border-radius:9px; border:1px solid var(--border,#cddbd6); color:var(--fg,#102f31); background:white; font-size:14px; font-weight:600; line-height:1.25; white-space:nowrap; } .ds-btn { background:#f5faf5; color:#093638; min-height:41px; border:none; padding-inline:18px; } .ds-btn:is(:hover,:active):enabled { background:#ffd8ae; }"
+    },
+    {
+      "name": "Explore sample data",
+      "kind": "button",
+      "refersTo": "button-sample",
+      "description": "Offer sample data alongside the first import.",
+      "html": "<div class=\"ds-night\"><button type=\"button\" class=\"ds-btn\">Explore sample data</button></div>",
+      "css": ":host { display:block; max-width:100%; font:400 15px/1.5 \"DM Sans Variable\",sans-serif; font-variant-numeric:tabular-nums; letter-spacing:-.012em; color:var(--fg,#102f31); } button { box-sizing:border-box; border:0; padding:0; background:none; cursor:pointer; font:inherit; letter-spacing:inherit; color:inherit; transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s; } button:disabled { opacity:.58; cursor:default; } svg { display:block; flex:none; } @media (prefers-reduced-motion:reduce) { button { transition:none; } } :focus-visible { outline:3px solid #ffcd91; outline-offset:3px; } .ds-night { box-sizing:border-box; background:#052b31; color:#fffaf1; padding:16px; border-radius:var(--radius,16px); } .ds-btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; min-height:39px; padding:0 15px; border-radius:9px; border:1px solid var(--border,#cddbd6); color:var(--fg,#102f31); background:white; font-size:14px; font-weight:600; line-height:1.25; white-space:nowrap; } .ds-btn { background:#f5faf5; color:#093638; min-height:41px; border:none; padding-inline:18px; } .ds-btn:is(:hover,:active):enabled { background:#ffd8ae; } .ds-btn { color:white; background:#073a40; border:1px solid #deece6a0; } .ds-btn:is(:hover,:active):enabled { color:var(--ink,#063e40); }"
+    },
+    {
+      "name": "Sample data",
+      "kind": "chip",
+      "refersTo": "sample-chip",
+      "description": "Show the sample label and a way to leave sample mode.",
+      "html": "<button type=\"button\" aria-label=\"Exit sample data\" class=\"ds-sample\">Sample data<svg aria-hidden=\"true\" width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 6 6 18M6 6l12 12\"/></svg></button>",
+      "css": ":host { display:block; max-width:100%; font:400 15px/1.5 \"DM Sans Variable\",sans-serif; font-variant-numeric:tabular-nums; letter-spacing:-.012em; color:var(--fg,#102f31); } button { box-sizing:border-box; border:0; padding:0; background:none; cursor:pointer; font:inherit; letter-spacing:inherit; color:inherit; transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s; } button:disabled { opacity:.58; cursor:default; } svg { display:block; flex:none; } @media (prefers-reduced-motion:reduce) { button { transition:none; } } :focus-visible { outline:3px solid #138578; outline-offset:3px; } .ds-sample { display:inline-flex; align-items:center; gap:5px; background:#ffecd2; color:#613513; border:1px solid #ebcfab; border-radius:7px; padding:6px 8px; font-size:12px; line-height:1; font-weight:570; } .ds-sample:is(:hover,:active) { background:#ffdfb8; }"
+    },
+    {
+      "name": "Date input",
+      "kind": "input",
+      "refersTo": "field",
+      "description": "Use a labeled native field for each end of a custom range.",
+      "html": "<label class=\"ds-field\">Start date<input type=\"date\" value=\"2025-05-01\" required></label>",
+      "css": ":host { display:block; max-width:100%; font:400 15px/1.5 \"DM Sans Variable\",sans-serif; font-variant-numeric:tabular-nums; letter-spacing:-.012em; color:var(--fg,#102f31); } :focus-visible { outline:3px solid #138578; outline-offset:3px; } .ds-field { display:block; color:var(--fg-2,#304d50); font-size:13px; font-weight:600; line-height:1.55; } .ds-field input { display:block; box-sizing:border-box; border:1px solid var(--border,#cddbd6); color:var(--fg,#102f31); background:white; border-radius:8px; width:100%; margin-top:6px; padding:10px 12px; font:inherit; letter-spacing:inherit; font-size:14px; font-weight:430; } .ds-field input:is(:hover,:active) { caret-color:var(--accent,#096960); } @media (max-width:600px) { .ds-field input { font-size:16px; } }"
+    },
+    {
+      "name": "Main navigation",
+      "kind": "nav",
+      "refersTo": "navigation",
+      "description": "Underline the current view and keep the labels visible.",
+      "html": "<nav aria-label=\"Main navigation\" class=\"ds-nav\"><button type=\"button\" aria-current=\"page\"><svg aria-hidden=\"true\" width=\"17\" height=\"17\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 3h5q1 0 1 1v7q0 1-1 1H4q-1 0-1-1V4q0-1 1-1ZM15 3h5q1 0 1 1v3q0 1-1 1h-5q-1 0-1-1V4q0-1 1-1ZM15 12h5q1 0 1 1v7q0 1-1 1h-5q-1 0-1-1v-7q0-1 1-1ZM4 16h5q1 0 1 1v3q0 1-1 1H4q-1 0-1-1v-3q0-1 1-1Z\"/></svg>Overview</button><button type=\"button\"><svg aria-hidden=\"true\" width=\"17\" height=\"17\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2\"/></svg>Waveforms</button><button type=\"button\"><svg aria-hidden=\"true\" width=\"17\" height=\"17\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.85\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7ZM14 2v4a2 2 0 0 0 2 2h4M10 9H8M16 13H8M16 17H8\"/></svg>Report</button></nav>",
+      "css": ":host { display:block; max-width:100%; font:400 15px/1.5 \"DM Sans Variable\",sans-serif; font-variant-numeric:tabular-nums; letter-spacing:-.012em; color:var(--fg,#102f31); } button { box-sizing:border-box; border:0; padding:0; background:none; cursor:pointer; font:inherit; letter-spacing:inherit; color:inherit; transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s; } button:disabled { opacity:.58; cursor:default; } svg { display:block; flex:none; } @media (prefers-reduced-motion:reduce) { button { transition:none; } } :focus-visible { outline:3px solid #138578; outline-offset:3px; } :host { width:330px; container-type:inline-size; } .ds-nav { display:flex; gap:4px; background:white; border-bottom:1px solid var(--border-soft,#dce5df); justify-content:space-between; } .ds-nav button { display:flex; align-items:center; gap:6px; padding-inline:3px; min-height:46px; position:relative; font-size:13px; font-weight:600; color:var(--muted,#536e70); } .ds-nav button:is(:hover,:active,[aria-current]) { color:var(--accent,#096960); } .ds-nav [aria-current]::after { content:\"\"; position:absolute; border-radius:4px 4px 0 0; height:3px; bottom:-1px; inset-inline:0; background:var(--accent,#096960); } @container (max-width:305px) { .ds-nav svg { display:none; } .ds-nav button { font-size:12px; } }"
+    },
+    {
+      "name": "Period presets",
+      "kind": "nav",
+      "refersTo": "presets",
+      "description": "The filled segment shows the active range.",
+      "html": "<div class=\"ds-presets\" role=\"group\" aria-label=\"Period ending on the last recorded night\"><button type=\"button\" aria-pressed=\"false\">7D</button><button type=\"button\" aria-pressed=\"true\">30D</button><button type=\"button\" aria-pressed=\"false\">90D</button><button type=\"button\" aria-pressed=\"false\">All</button></div>",
+      "css": ":host { display:block; max-width:100%; font:400 15px/1.5 \"DM Sans Variable\",sans-serif; font-variant-numeric:tabular-nums; letter-spacing:-.012em; color:var(--fg,#102f31); } button { box-sizing:border-box; border:0; padding:0; background:none; cursor:pointer; font:inherit; letter-spacing:inherit; color:inherit; transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s; } button:disabled { opacity:.58; cursor:default; } svg { display:block; flex:none; } @media (prefers-reduced-motion:reduce) { button { transition:none; } } :focus-visible { outline:3px solid #138578; outline-offset:3px; } .ds-presets { display:flex; gap:2px; padding:4px; border-radius:10px; background:#e2eae5; } .ds-presets button { min-width:50px; min-height:32px; border-radius:7px; font-size:13px; font-weight:580; color:var(--muted,#536e70); } .ds-presets button:is(:hover,:active) { color:var(--fg,#102f31); } .ds-presets button[aria-pressed=\"true\"] { color:white; background:var(--ink,#063e40); } @media (max-width:800px) { .ds-presets button { min-width:44px; } }"
+    },
+    {
+      "name": "Night date",
+      "kind": "card",
+      "refersTo": "night-review",
+      "description": "Move between recorded dates. Dim the arrow at the end of the range.",
+      "html": "<section class=\"ds-night\" aria-label=\"Night review\"><time datetime=\"2025-05-07\">Wed, May 7</time><div class=\"ds-arrows\"><button type=\"button\" aria-label=\"Previous recorded night\"><svg aria-hidden=\"true\" width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m15 18-6-6 6-6\"/></svg></button><button type=\"button\" aria-label=\"Next recorded night\" disabled><svg aria-hidden=\"true\" width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m9 18 6-6-6-6\"/></svg></button></div></section>",
+      "css": ":host { display:block; max-width:100%; font:400 15px/1.5 \"DM Sans Variable\",sans-serif; font-variant-numeric:tabular-nums; letter-spacing:-.012em; color:var(--fg,#102f31); } button { box-sizing:border-box; border:0; padding:0; background:none; cursor:pointer; font:inherit; letter-spacing:inherit; color:inherit; transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s; } button:disabled { opacity:.58; cursor:default; } svg { display:block; flex:none; } @media (prefers-reduced-motion:reduce) { button { transition:none; } } :focus-visible { outline:3px solid #ffcd91; outline-offset:3px; } :host { width:330px; } .ds-night { box-sizing:border-box; background:#052b31; color:#fffaf1; padding:16px; border-radius:var(--radius,16px); } .ds-night { padding:20px 18px; display:flex; align-items:center; flex-wrap:wrap; gap:10px; justify-content:space-between; } .ds-night time { font:450 27px/1.08 var(--display,\"Newsreader Variable\",Georgia,serif); letter-spacing:-.03em; padding-top:5px; } .ds-arrows { display:flex; gap:8px; } .ds-arrows button { display:grid; place-items:center; border:1px solid #e0fbf687; border-radius:50%; width:38px; height:38px; background:#052d3280; } .ds-arrows button:is(:hover,:active):enabled { background:white; color:var(--ink,#063e40); } .ds-arrows button:disabled { opacity:.46; }"
+    },
+    {
+      "name": "Selected night",
+      "kind": "custom",
+      "refersTo": "trend-bar",
+      "description": "Show the selected date in both the plot and its legend.",
+      "html": "<section class=\"ds-trend\" aria-label=\"Sample usage by night\"><div class=\"ds-plot\"><button type=\"button\" class=\"ds-bar\"  aria-label=\"May 1, 6 hours. Night details\" title=\"May 1 · 6h\"><span style=\"height:60%\"></span></button><button type=\"button\" class=\"ds-bar\"  aria-label=\"May 2, 7 hours. Night details\" title=\"May 2 · 7h\"><span style=\"height:70%\"></span></button><button type=\"button\" class=\"ds-bar ds-short\"  aria-label=\"May 3, 3 hours. Night details\" title=\"May 3 · 3h\"><span style=\"height:30%\"></span></button><button type=\"button\" class=\"ds-bar\"  aria-label=\"May 4, 7 hours. Night details\" title=\"May 4 · 7h\"><span style=\"height:70%\"></span></button><button type=\"button\" class=\"ds-bar\"  aria-label=\"May 5, 6 hours. Night details\" title=\"May 5 · 6h\"><span style=\"height:60%\"></span></button><button type=\"button\" class=\"ds-bar\"  aria-label=\"May 6, 8 hours. Night details\" title=\"May 6 · 8h\"><span style=\"height:80%\"></span></button><button type=\"button\" class=\"ds-bar\" aria-current=\"date\" aria-label=\"May 7, 7 hours. Night details\" title=\"May 7 · 7h\"><span style=\"height:70%\"></span></button></div><div class=\"ds-key\"><i aria-hidden=\"true\"></i>May 7 · 7h 00m</div></section>",
+      "css": ":host { display:block; max-width:100%; font:400 15px/1.5 \"DM Sans Variable\",sans-serif; font-variant-numeric:tabular-nums; letter-spacing:-.012em; color:var(--fg,#102f31); } button { box-sizing:border-box; border:0; padding:0; background:none; cursor:pointer; font:inherit; letter-spacing:inherit; color:inherit; transition:color .16s,background-color .16s,border-color .16s,box-shadow .16s; } button:disabled { opacity:.58; cursor:default; } svg { display:block; flex:none; } @media (prefers-reduced-motion:reduce) { button { transition:none; } } :focus-visible { outline:3px solid #138578; outline-offset:3px; } :host { width:300px; } .ds-trend { padding:var(--inset,16px); border:1px solid var(--border-soft,#dce5df); border-radius:var(--radius,16px); background:white; } .ds-plot { display:flex; height:120px; border-bottom:1px solid #e6ece9; } .ds-bar { position:relative; flex:1; display:flex; align-items:end; justify-content:center; border-radius:3px; } .ds-bar:focus-visible { outline-offset:-2px; } .ds-bar span { box-sizing:border-box; width:64%; max-width:43px; border-radius:4px 4px 0 0; background:#21867f; } .ds-short span { background:#638d86; } .ds-bar[aria-current] span, .ds-key i { position:relative; background:var(--dawn,#f5965d); border:1px solid var(--ink,#063e40); } .ds-bar[aria-current] span::before { content:\"\"; position:absolute; left:50%; top:-10px; transform:translateX(-50%); border:4px solid transparent; border-top:5px solid var(--ink,#063e40); } .ds-bar:is(:hover,:active,:focus-visible) { background:var(--soft,#e6f4ee); } .ds-bar:is(:hover,:active,:focus-visible) span { background:var(--ink,#063e40); } .ds-key { display:flex; align-items:center; gap:7px; justify-content:flex-end; margin-top:7px; font-size:13px; font-weight:550; color:var(--fg-2,#304d50); } .ds-key i { box-sizing:border-box; width:10px; height:10px; border-radius:3px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Alpine dawn almanac",
+    "overview": "The lake and mountains frame a single journal entry. The dark shore gives the date and readings a quiet background. Apricot light on the water reappears in the charts, where it helps the reader find the same night.\n\nBelow the landscape, thin rules divide white paper into rows and columns. A reader can scan down a column to compare nights or follow a row across to its source. The report keeps that alignment on paper.",
+    "keyCharacteristics": [
+      "One landscape with live text over the shaded shore.",
+      "Serif dates and tabular figures with units on the same line.",
+      "A selected date shared across the chart, legend and session times.",
+      "Flat panels with fine borders and generous outside margins."
+    ],
+    "rules": [
+      {
+        "name": "The Selected Date Rule",
+        "body": "Outline the apricot marks in ink and place a small pointer above the selected bar. Show the date and value in the legend and bold the matching date in the session list.",
+        "section": "colors"
+      },
+      {
+        "name": "The Units Rule",
+        "body": "Keep a value and its unit together. If a column shares a unit, put it in the heading or repeat it beside each value.",
+        "section": "typography"
+      },
+      {
+        "name": "The Overlay Rule",
+        "body": "Reserve shadows for temporary layers. Use a one-pixel divider between related measurements.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do show the source and date alongside the measurements.",
+      "Do keep gaps visible between separate sessions.",
+      "Do pair a selected color with a label, underline or change in weight."
+    ],
+    "donts": [
+      "Don't bake readings or dates into the landscape.",
+      "Don't turn an unavailable reading into zero. Use a dash and an accessible label.",
+      "Don't split a row of related readings into separate floating cards."
+    ]
+  }
+}

@@ -11,7 +11,6 @@ import pytest
 from fastapi.testclient import TestClient
 from reportlab.pdfgen import canvas
 
-from benchmarks.bench_pipeline import make_synthetic_ble_sessions
 from nea_ingest.access_lite_importer import (
     import_access_lite_report,
     parse_csv_report,
@@ -19,7 +18,7 @@ from nea_ingest.access_lite_importer import (
 )
 from nea_ingest.api import create_app
 from nea_ingest.cli import main
-from nea_ingest.fixture_generator import generate_synthetic_nea_card
+from nea_ingest.fixture_generator import generate_synthetic_nea_card, make_synthetic_ble_sessions
 from nea_ingest.schema import DDL_STATEMENTS, get_connection, rebuild_daily_summaries
 from nea_ingest.sefam_ble import (
     BleDeviceInfo,

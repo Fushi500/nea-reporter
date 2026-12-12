@@ -101,8 +101,8 @@ export function PhysicianReport({ report, demo, notes, draft, onChange }: {
       <article className="panel report-sheet">
         <div className="report-lead">
           <div>
-            {demo && <strong className="sample-warning">Sample data · Synthetic recordings</strong>}
             <h2>CPAP therapy summary</h2>
+            {demo && <strong className="sample-warning">Sample data · Synthetic recordings</strong>}
             {!report.empty && <p>{rangeLabel(range.start_date, range.end_date)} · {range.nights_with_data} of {range.calendar_days} nights recorded</p>}
           </div>
           <div><strong>SEFAM Néa Auto</strong><p>{sources.join(" · ") || "Access Lite"}</p>

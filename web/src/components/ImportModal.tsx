@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  AlertCircle, Bluetooth, CheckCircle2, FileUp, FolderOpen, HardDrive, LoaderCircle, LockKeyhole, Upload, Wifi,
+  AlertCircle, Bluetooth, CheckCircle2, ChevronDown, FileUp, FolderOpen, HardDrive, LoaderCircle, LockKeyhole, Upload, Wifi,
 } from "lucide-react";
 import {
   extractDroppedItems, triggerBleSync, triggerEzShareSync, uploadDroppedFiles, type DroppedFileItem,
@@ -79,7 +79,7 @@ export function ImportModal({ open, onClose, onOpen, onImported, demo }: ImportP
 
   function sync() {
     void run("Looking for your Néa Auto and reading stored nights…", () => triggerBleSync({
-      address: address.trim(), fullResync: fullSync, maxSessions: fullSync ? 500 : 100,
+      address: address.trim(), fullResync: fullSync, maxSessions: 500,
     }));
   }
 
@@ -182,7 +182,7 @@ export function ImportModal({ open, onClose, onOpen, onImported, demo }: ImportP
                 <button className="btn" onClick={sync}>Sync Bluetooth</button>
               </div>
               <details className="import-source">
-                <summary><Wifi />ez Share Wi-Fi card</summary>
+                <summary><Wifi />ez Share Wi-Fi card<ChevronDown /></summary>
                 <form onSubmit={(event) => {
                   event.preventDefault();
                   void run("Connecting to your Wi-Fi SD card…", () => triggerEzShareSync(ezUrl.trim()));

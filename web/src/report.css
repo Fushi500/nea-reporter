@@ -1,10 +1,10 @@
-.report-view { max-width: 1010px; margin-inline: auto; }
+.report-frame { max-width: 1010px; }
 .report-actions, .report-lead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; }
 .report-actions { margin: 0 0 15px; }
 .report-actions .btn { font-size: 13px; }
 .report-sheet { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; padding: clamp(18px, 3vw, 36px); }
 .report-lead { align-items: end; border-bottom: 2px solid var(--fg); padding-bottom: 18px; font-size: 13px; color: var(--fg-2); }
-.report-lead h2 { font-size: 24px; color: var(--fg); margin-bottom: 4px; }
+.report-lead h2 { font: 520 30px/1.12 var(--display); color: var(--fg); margin-bottom: 4px; }
 .report-lead > div + div { text-align: right; }
 .sample-warning { display: block; color: #733912; font-size: 13px; margin-bottom: 8px; }
 .report-fields, .facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 15px; }
@@ -16,7 +16,12 @@
 .facts dt { font-size: 12px; color: var(--muted); line-height: 1.4; }
 .facts dd { font-size: 14px; font-weight: 610; margin-top: 3px; letter-spacing: -.025em; }
 .report-summary, .sheet .facts { margin-top: 0; border-radius: 12px; background: var(--surface); padding: 18px; }
-.report-summary dd { font-size: 18px; }
+.report-summary { background: var(--ink); color: white; padding: 22px; }
+.report-summary dt { color: #c8e3dd; }
+.report-summary dd { font-size: 19px; }
+.report-details h3, .print-log h3 { font-size: 18px; }
+.report-details .facts dt { font-size: 13px; }
+.report-sheet .helper { max-width: 78ch; }
 .report-details .methodology { font-size: 12px; }
 .table-scroll { overflow: auto; margin-top: 15px; }
 .table-scroll table { white-space: nowrap; }
@@ -45,11 +50,12 @@
   .report-lead { padding-bottom: 10px; }
   .report-lead h2 { font-size: 17pt; }
   .report-fields, .facts, .period-row .facts { grid-template-columns: repeat(3, 1fr); gap: 7px 12px; margin-block: 10px; }
-  .report-sheet .report-summary { padding: 10px; }
+  .report-sheet .report-summary { padding: 10px; color: var(--fg); background: var(--surface); }
+  .report-summary dt { color: var(--fg-2); }
   .report-details section { padding-block: 10px 0; }
   .report-sheet h3 { font-size: 11pt; }
   .facts dd, .report-summary dd { font-size: 10pt; margin-top: 1px; }
-  .facts dt, .report-sheet .helper, .report-sheet th, .report-sheet td, .report-sheet .methodology { font-size: 8pt; line-height: 1.4; }
+  .report-details .facts dt, .facts dt, .report-sheet .helper, .report-sheet th, .report-sheet td, .report-sheet .methodology { font-size: 8pt; line-height: 1.4; }
   .report-comments { margin-top: 12px; }
   .report-sheet .table-scroll { overflow: visible; }
   .table-scroll th, .table-scroll td { padding: 5px; }

@@ -1,6 +1,6 @@
 # Néa Reporter
 
-Review SEFAM Néa Auto (1265R, REF M-117012) CPAP recordings on your own computer. Import a card or report, follow nightly changes, inspect a session and print a summary for an appointment.
+Review SEFAM Néa Auto (1265R, REF M-117012) CPAP recordings on your own computer. Start with your latest recorded night, compare it with recent nights, inspect individual sessions and print a summary for an appointment.
 
 ![Néa Reporter dashboard showing 30 synthetic nights](docs/overview.png)
 
@@ -30,10 +30,14 @@ An empty database opens a read-only **Sample data** view. These 30 generated nig
 
 The Bluetooth client allows only read operations. It cannot change machine settings. Imports show added, updated and unchanged counts plus any warnings. Reimport a more complete recording to fill in missing data. Retain your original files.
 
+**Sync Bluetooth** uses the Bluetooth adapter on the computer running the local server. Keep that computer near the Néa and disconnect other apps from the machine while syncing. The dashboard reads up to 500 sessions, stopping at a previously imported session unless you select **Re-read older sessions**. If another computer is closer, run the app there, sync and transfer the resulting `data/raw/ble/ble_sync_*.json` files privately. Drop the files onto the dashboard on the computer where you keep your library.
+
 ## Review and export
 
-- **Overview** opens on the 30 days ending with the most recent recording. Choose a preset or the calendar for a custom interval. Pick any metric to change the trend, then select a bar or a history row. Arrow keys move between bars.
-- **Night details** lists individual sessions. Save a private note to record changes such as a mask switch. Use the **With notes** filter to find these nights again.
+- **Overview** opens on the most recent recording in the last 30 days of data. The date arrows step between recorded nights in the selected range. **View waveforms** opens the longest recording for that night by default. Choose a different session to keep it selected while you review that night.
+- **Nightly trends** shows period values. Choose a metric to plot the recorded nights, or use the calendar for a custom interval. The outlined bar marks the night shown above. Arrow keys move between bars and Enter opens a night.
+- **Session times** places up to seven recorded nights on a local clock. Each segment spans a recording from start to finish. Gaps between sessions stay visible. A recording can include pauses, so its span can differ from usage. Summary files may have no start or end times.
+- **Night details** lists individual sessions. Open it from the date view, a bar, a session timeline or a history row. Save a private note to record changes such as a mask switch. Use the **With notes** filter to find these nights again.
 - **[Waveforms](docs/waveforms.png)** supports zoom, drag to pan, event filters and a clickable timeline. Select an event to center the signals on it. Change sessions with the date list or arrows.
 - **Report** uses the same dates. Optional names and report comments stay in the current tab until a reload or dataset change. Private night notes appear only if you check the inclusion box. Choose **Print / Save PDF** to open the print dialog.
 - **Export CSV** includes all nights in the date range, regardless of sorting, pagination or history filter. It omits free text and device identifiers. Sample exports are marked and rejected by the personal importer.

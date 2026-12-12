@@ -1,13 +1,12 @@
 import { useState } from "react";
 import {
-  Activity, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Bluetooth, ChevronDown, ChevronLeft,
+  Activity, ArrowDown, ArrowUp, ArrowUpDown, Bluetooth, ChevronDown, ChevronLeft,
   ChevronRight, Download, FileText, ListFilter, MemoryStick, NotebookPen, Wifi,
 } from "lucide-react";
 import { formatHours, formatNum, saveNote } from "../api";
 import { clockTime, dateLabel, downloadNights, sourceLabel, valueOf, type Metric } from "../therapy";
 import type { DailySummary, ReportPayload, SessionRecord } from "../types";
 import { Dialog } from "./Dialog";
-import { NightSky } from "./NightSky";
 
 interface HistoryProps {
   report: ReportPayload;
@@ -115,25 +114,6 @@ export function History({ report, demo, notes, onNight }: HistoryProps) {
           </div>}
         </div>
       )}
-    </section>
-  );
-}
-
-export function LatestNight({ day, onOpen, onDetails }: { day: DailySummary; onOpen: () => void; onDetails: () => void }) {
-  return (
-    <section className="latest">
-      <NightSky />
-      <div>
-        <h2>Latest night</h2>
-        <p>{dateLabel(day.sleep_date, { month: "long", weekday: "long", day: "numeric" })}</p>
-      </div>
-      <dl>
-        <div><dt>Usage</dt><dd>{formatHours(day.usage_hours)}</dd></div>
-        <div><dt>AHI</dt><dd>{formatNum(valueOf(day, "ahi"), 2)}</dd></div>
-      </dl>
-      <button onClick={day.has_waveforms ? onOpen : onDetails}>
-        {day.has_waveforms ? "View waveforms" : "Night details"}<ArrowRight />
-      </button>
     </section>
   );
 }

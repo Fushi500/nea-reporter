@@ -4,10 +4,10 @@ import type { DailySummary, ReportPayload } from "./types";
 export type Metric = "usage" | "ahi" | "pressure" | "leak";
 
 export const metrics = {
-  usage: { label: "Usage", unit: "hours", color: "#6254de" },
-  ahi: { label: "AHI", unit: "events/h", color: "#e46374" },
-  pressure: { label: "Pressure", unit: "cmH₂O", color: "#098f87" },
-  leak: { label: "Leak", unit: "L/min", color: "#d78428" },
+  usage: { label: "Usage", unit: "hours" },
+  ahi: { label: "AHI", unit: "events/h" },
+  pressure: { label: "Pressure P95", unit: "cmH₂O" },
+  leak: { label: "Leak P95", unit: "L/min" },
 };
 
 export function valueOf(day: DailySummary, metric: Metric, excludeCH = false) {

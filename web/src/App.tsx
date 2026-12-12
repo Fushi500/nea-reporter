@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertCircle, CalendarDays, ChevronDown, FileText, HardDrive, LayoutDashboard,
   LoaderCircle, LockKeyhole, Settings2, Upload, X,
@@ -6,11 +6,11 @@ import {
 import { fetchNotes, fetchReport, fetchSessions, type DateRange } from "./api";
 import logo from "./nea.svg";
 import { Dialog } from "./components/Dialog";
-import { History, LatestNight, NightDialog } from "./components/History";
+import { History, NightDialog } from "./components/History";
 import { ImportModal } from "./components/ImportModal";
-import { NightSky } from "./components/NightSky";
+import { NightReview } from "./components/NightReview";
 import { blankDraft, PeriodReports, PhysicianReport, ReportDetails } from "./components/PhysicianReport";
-import { SummaryCards, TrendCharts } from "./components/TrendCharts";
+import { TrendCharts } from "./components/TrendCharts";
 import { WaveformViewer } from "./components/WaveformViewer";
 import { rangeLabel, type Metric } from "./therapy";
 import type { DailySummary, ReportPayload, SessionRecord } from "./types";
@@ -115,11 +115,25 @@ export default function App() {
   const [metric, setMetric] = useState<Metric>("usage");
   const [importOpen, setImportOpen] = useState(false);
   const [draft, setDraft] = useState(blankDraft);
-  const trends = useRef<HTMLDivElement>(null);
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const report = data?.report;
   const demo = data?.demo ?? false;
   const sessionList = data?.sessions ?? [];
-  const latest = report?.daily.at(-1);
+  const selected = report?.daily.find(d => d.sleep_date === selectedDate) ?? report?.daily.at(-1);
+  const recordings = useMemo(() => {
+    const groups = new Map<string, SessionRecord[]>();
+    for (const session of data?.sessions ?? []) {
+      if (!session.has_waveforms) continue;
+      const group = groups.get(session.sleep_date) ?? [];
+      group.push(session);
+      groups.set(session.sleep_date, group);
+    }
+    for (const group of groups.values()) group.sort((a, b) => a.start_time_ms - b.start_time_ms);
+    return groups;
+  }, [data?.sessions]);
+  const nightSessions = selected ? recordings.get(selected.sleep_date) ?? [] : [];
+  const activeRecording = nightSessions.find(s => s.id === sessionId)
+    ?? nightSessions.reduce<SessionRecord | null>((a, s) => !a || a.usage_seconds < s.usage_seconds ? s : a, null);
   const current = tabs.find(item => item.id === tab)!;
   const hasNights = !!report?.range.data_max_date;
   const periodsOnly = !!report?.period_summaries.length && !hasNights;
@@ -132,6 +146,7 @@ export default function App() {
   function changeRange(next: DateRange) {
     setRange(next);
     setSessionId(null);
+    setSelectedDate(null);
     setNight(null);
     setDraft(old => ({ ...old, includeNotes: false }));
   }
@@ -147,22 +162,37 @@ export default function App() {
     setMode("personal");
     setNight(null);
     setSessionId(null);
+    setSelectedDate(null);
     setRange({ days: 30 });
     setTab("overview");
     setRefresh(n => n + 1);
     window.scrollTo(0, 0);
   }, [demo]);
 
+  function selectNight(date: string) {
+    setSelectedDate(date);
+    if (date !== selected?.sleep_date) setSessionId(null);
+  }
+  function showDetails(day: DailySummary) {
+    selectNight(day.sleep_date);
+    setNight(day);
+  }
   function openSession(id: number) {
     setSessionId(id);
+    setSelectedDate(sessionList.find(s => s.id === id)?.sleep_date ?? null);
     navigate("waveforms");
   }
-  function selectMetric(next: Metric) {
-    setMetric(next);
-    if (trends.current && trends.current.getBoundingClientRect().bottom > window.innerHeight) {
-      trends.current.scrollIntoView({ block: "nearest", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
-    }
-  }
+  const inReview = tab === "overview" && !!selected;
+  const period = report && hasNights && (
+    <div className="period-info">
+      {rangeLabel(report.range.start_date, report.range.end_date)}
+      <span>{report.daily.length} {report.daily.length === 1 ? "night" : "nights"} recorded</span>
+    </div>
+  );
+  const picker = report && hasNights && <RangePicker range={range} report={report} onChange={changeRange} />;
+  const sample = demo && <button className="sample" onClick={() => switchData("personal")} title="Leave sample data" aria-label="Exit sample data">
+    Sample data <X />
+  </button>;
 
   return (
     <>
@@ -179,7 +209,7 @@ export default function App() {
           <ImportModal open={importOpen} onOpen={() => setImportOpen(true)} onClose={() => setImportOpen(false)} onImported={imported} demo={demo} />
         </div>
       </header>
-      <main className="frame">
+      <main className={tab === "report" ? "frame report-frame" : "frame"}>
         {error ? (
           <div className="empty panel" role="alert">
             <AlertCircle /><h2>Couldn’t load your data</h2><p>{error}</p>
@@ -189,26 +219,16 @@ export default function App() {
           <div className="loading" role="status"><LoaderCircle className="spin" />Opening local data…</div>
         ) : (
           <>
-            <div className="page-heading no-print">
+            {!inReview && <div className="page-heading no-print">
               <div>
-                <div className="page-title">
-                  <h1>{current.title}</h1>
-                  {demo && <button className="sample" onClick={() => switchData("personal")} title="Leave sample data" aria-label="Exit sample data">
-                    Sample data <X />
-                  </button>}
-                </div>
-                {hasNights && <p className="subtitle">
-                  {rangeLabel(report.range.start_date, report.range.end_date)}
-                  <span>{report.daily.length} {report.daily.length === 1 ? "night" : "nights"} recorded</span>
-                </p>}
+                <div className="page-title"><h1>{current.title}</h1>{sample}</div>
+                {period}
               </div>
-              {hasNights && <RangePicker range={range} report={report} onChange={changeRange} />}
-            </div>
-
+              {picker}
+            </div>}
             {report.warnings?.map(w => <p role="alert" key={w} className="data-warning"><AlertCircle />{w}</p>)}
             {!hasNights && !periodsOnly ? (
               <section className="welcome">
-                <NightSky />
                 <div>
                   <h2>Bring in your first night</h2>
                   <p>Sync your SEFAM Néa Auto over Bluetooth, drop an SD card folder or import an Access Lite report.</p>
@@ -227,19 +247,21 @@ export default function App() {
             ) : tab === "report" ? (
               <PhysicianReport report={report} demo={demo} draft={draft} onChange={setDraft} notes={data.notes} />
             ) : tab === "waveforms" ? (
-              <WaveformViewer key={demo ? "sample" : "local"} sessions={sessionList} demo={demo} selectedSessionId={sessionId} onSelectSession={setSessionId} />
-            ) : latest ? (
+              <WaveformViewer key={demo ? "sample" : "local"} sessions={sessionList} demo={demo} selectedSessionId={activeRecording?.id ?? null} onSelectSession={openSession} />
+            ) : selected ? (
               <div className="overview">
-                <SummaryCards report={report} onSelect={selectMetric} />
-                <div className="overview-charts" ref={trends}>
-                  <TrendCharts key={`${report.range.start_date}/${report.range.end_date}`} daily={report.daily} metric={metric} onSelect={setMetric} onNight={setNight} />
-                  <LatestNight day={latest} onDetails={() => setNight(latest)} onOpen={() => {
-                    const session = sessionList.find(s => s.sleep_date === latest.sleep_date && s.has_waveforms);
-                    if (session) openSession(session.id);
-                    else setNight(latest);
-                  }} />
+                <div className="review-scene">
+                  <NightReview day={selected} daily={report.daily} recordings={nightSessions} active={activeRecording}
+                    onSelect={selectNight} onDetails={() => showDetails(selected)} onOpen={openSession} hasNote={!!data.notes[selected.sleep_date]} />
+                  {sample}
                 </div>
-                <History report={report} demo={demo} notes={data.notes} onNight={setNight} />
+                <div className="trend-heading">
+                  <div><h2>Nightly trends</h2>{period}</div>
+                  {picker}
+                </div>
+                <TrendCharts key={`${report.range.start_date}/${report.range.end_date}`} report={report}
+                  metric={metric} onSelect={setMetric} selected={selected} onNight={showDetails} recordings={recordings} />
+                <History report={report} demo={demo} notes={data.notes} onNight={showDetails} />
                 <details className="panel device">
                   <summary><Settings2 />Device settings and event breakdown<ChevronDown /></summary>
                   <ReportDetails report={report} />

@@ -8,7 +8,7 @@ import type {
   WaveformResponse,
   WaveformTrack,
 } from "../types";
-import { sourceLabel } from "../therapy";
+import { dateLabel, sourceLabel } from "../therapy";
 import "./WaveformViewer.css";
 
 interface WaveformViewerProps {
@@ -234,7 +234,7 @@ function paintOverlay(
   ctx.beginPath();
   ctx.rect(left, 0, right - left, bottom);
   ctx.clip();
-  ctx.fillStyle = "#64748b24";
+  ctx.fillStyle = "#627d7528";
   for (const gap of gaps) {
     ctx.fillRect(x(gap.start_ms), top, x(gap.end_ms) - x(gap.start_ms), bottom - top);
   }
@@ -292,15 +292,15 @@ function paintTrack(
   const x = (ms: number) => LEFT + ((ms - view.start) / span) * (right - LEFT);
   const scale = scaleFor(plot.series, view, plot.kind);
   ctx.font = "11px ui-monospace, monospace";
-  ctx.fillStyle = "#55647a";
+  ctx.fillStyle = "#536e70";
   const seconds = !overlay.ble && span < 10 * MINUTE;
   const maxTicks = overlay.ble ? clamp(Math.floor(span / MINUTE), 1, 7) : 7;
   const count = clamp(Math.floor((right - LEFT) / (seconds ? 105 : 76)), 1, maxTicks);
   for (let i = 0; i <= count; i++) {
     const t = view.start + (span * i) / count;
-    ctx.fillStyle = "#edf0f5";
+    ctx.fillStyle = "#e6eeea";
     ctx.fillRect(Math.round(x(t)), top, 1, bottom - top);
-    ctx.fillStyle = "#55647a";
+    ctx.fillStyle = "#536e70";
     ctx.textAlign = i === 0 ? "left" : i === count ? "right" : "center";
     ctx.fillText(clock(t, seconds), x(t), bottom + 16);
   }
@@ -311,9 +311,9 @@ function paintTrack(
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     for (let v = min; v < max + step / 2; v += step) {
-      ctx.fillStyle = Math.abs(v) < 0.001 ? "#c2ccd9" : "#e4e9f1";
+      ctx.fillStyle = Math.abs(v) < 0.001 ? "#b2c7c1" : "#dfe9e5";
       ctx.fillRect(LEFT, Math.round(y(v)), right - LEFT, 1);
-      ctx.fillStyle = "#55647a";
+      ctx.fillStyle = "#536e70";
       ctx.fillText(String(Number(v.toFixed(2))), LEFT - 7, y(v));
     }
     ctx.save();
@@ -324,7 +324,7 @@ function paintTrack(
     ctx.restore();
 
     if (cursor != null) {
-      ctx.fillStyle = "#25335688";
+      ctx.fillStyle = "#113e3f99";
       ctx.fillRect(x(cursor), top, 1, bottom - top);
       for (const { track, color } of plot.series) {
         const value = sampleAt(track, cursor);
@@ -343,7 +343,7 @@ function paintTrack(
   if (!scale && plot.series.some((s) => s.track)) {
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillStyle = "#55647a";
+    ctx.fillStyle = "#536e70";
     ctx.fillText("No samples in this interval", width / 2, height / 2, width - 18);
   }
 }
@@ -356,9 +356,9 @@ function paintTimeline(canvas: HTMLCanvasElement, overlay: Overlay, bounds: Wind
   paintOverlay(ctx, overlay, bounds, x, 6, height - 6, false);
   const boxWidth = Math.max(6, x(view.end) - x(view.start));
   const left = clamp((x(view.start) + x(view.end) - boxWidth) / 2, 0, width - boxWidth);
-  ctx.fillStyle = "#5156c51a";
+  ctx.fillStyle = "#0a756b1a";
   ctx.fillRect(left, 0, boxWidth, height);
-  ctx.strokeStyle = "#6254de";
+  ctx.strokeStyle = "#076c75";
   ctx.lineWidth = 1.5;
   ctx.strokeRect(left + 1, 1, boxWidth - 2, height - 2);
 }
@@ -367,21 +367,21 @@ function createPlots(channels: string[], data: WaveformResponse | null, ble: boo
   const plots: Plot[] = [];
   const series = (name: string, key: string, color: string): Series => ({ name, color, track: data?.tracks[key] });
   if (!ble && channels.includes("flow")) {
-    plots.push({ kind: "flow", title: "Airflow", unit: "L/min", series: [series("Flow", "flow", "#6254de")] });
+    plots.push({ kind: "flow", title: "Airflow", unit: "L/min", series: [series("Flow", "flow", "#076c75")] });
   }
   const pressure: Series[] = [];
-  if (!ble && channels.includes("mask_pressure")) pressure.push(series("Mask", "mask_pressure", "#28385d"));
+  if (!ble && channels.includes("mask_pressure")) pressure.push(series("Mask", "mask_pressure", "#234667"));
   if (channels.includes("therapy_pressure")) {
-    pressure.push(series(ble ? "Pressure" : "Smoothed", "therapy_pressure", "#087d75"));
+    pressure.push(series(ble ? "Pressure" : "Smoothed", "therapy_pressure", "#0d7766"));
   } else if (ble && channels.includes("mask_pressure")) {
-    pressure.push(series("Pressure", "mask_pressure", "#087d75"));
+    pressure.push(series("Pressure", "mask_pressure", "#0d7766"));
   }
   if (pressure.length) plots.push({ kind: "pressure", title: "Pressure", unit: "cmH₂O", series: pressure });
   const leakChannel = totalLeak ? "leak_total" : "leak_unintentional";
   if (channels.includes(leakChannel)) {
     plots.push({
       kind: "leak", title: totalLeak ? "Total leak" : "Unintentional leak", unit: "L/min",
-      series: [series("Leak", leakChannel, "#a45a0a")],
+      series: [series("Leak", leakChannel, "#a44b19")],
     });
   }
   return plots;
@@ -805,7 +805,7 @@ export function WaveformViewer({ sessions, selectedSessionId, onSelectSession, d
           <select aria-label="Select therapy session by night and start time" value={session.id} onChange={(e) => onSelectSession(Number(e.target.value))}>
             {available.map((s) => (
               <option key={s.id} value={s.id}>
-                {s.sleep_date} · {clock(s.start_time_ms)}
+                {dateLabel(s.sleep_date, { month: "short", day: "numeric", year: "numeric" })} · {clock(s.start_time_ms)}
               </option>
             ))}
           </select>

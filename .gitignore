@@ -34,3 +34,7 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+
+# Blood build store and binaries
+.blood/
+blood/build/

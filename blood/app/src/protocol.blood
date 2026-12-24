@@ -1,0 +1,225 @@
+/// The Néa's Bluetooth messages. The device is medical and this program only reads it, so
+/// `command` refuses every opcode outside `READ_OPCODES`. That list is the one in the Python
+/// version's `ALLOWED_READ_OPCODES`; `tests/opcodes.sh` compares the two files.
+namespace nea.protocol
+
+pub const SERVICE: str = "0000abf0-0000-1000-8000-00805f9b34fb"
+pub const WRITE: str = "0000abf1-0000-1000-8000-00805f9b34fb"
+pub const NOTIFY: str = "0000abf2-0000-1000-8000-00805f9b34fb"
+
+const READ_OPCODES: str = "Zg&i!dM+bGKneYwNWCUk"
+
+const COMMAND_ID: u8 = 2
+const PACKET: u64 = 16
+
+pub fn is_read_opcode(opcode: u8) -> bool {
+    let all: [u8] = READ_OPCODES
+    all.find_byte(0, all.len(), opcode) < all.len()
+}
+
+pub enum Refused { NotReadOnly { opcode: u8 } }
+
+@overflow(wrap)
+priv fn sum8(bytes: [u8]) -> u8 {
+    let sum: u8 = 0
+    for b in bytes { sum += b }
+    sum
+}
+
+/// Frames a read command: `opcode` and its argument bytes. The only way this program builds bytes
+/// for the device.
+pub fn command(opcode: u8, args: [u8]) -> Vec<u8> fails { Refused } {
+    if !is_read_opcode(opcode) { fail .NotReadOnly { opcode } }
+    let frame: Vec<u8> = [0x40u8, 0u8, args.len().to_u8(), COMMAND_ID, opcode]
+    frame.push_bytes(args)
+    frame.push(COMMAND_ID ^ 0xFFu8)
+    frame.push(sum8(frame))
+    frame
+}
+
+/// Reads `size` bytes of the device's memory at `address`.
+pub fn read_memory(address: u32, size: u16) -> Vec<u8> fails { Refused } {
+    let args: Vec<u8> = []
+    args.push_u32_be(address)
+    args.push_u16_be(size)
+    command('U', args)?
+}
+
+/// Splits a frame into the 16-byte packets the device accepts, numbered when there are several.
+pub fn packets(frame: [u8]) -> Vec<Vec<u8>> {
+    if frame.len() <= PACKET { return [frame.to_vec()] }
+    let total = (frame.len() + PACKET - 1) / PACKET
+    let out: Vec<Vec<u8>> = []
+    for i in 0..total {
+        let part: Vec<u8> = ['#', '#', total.to_u8(), (i + 1).to_u8()]
+        part.push_bytes(frame[i * PACKET..std.num.min(frame.len(), (i + 1) * PACKET)])
+        out.push(part)
+    }
+    out
+}
+
+/// Joins the device's notifications back into frames.
+pub struct Joiner { parts: Vec<u8> }
+
+pub fn Joiner.new() -> Joiner { Joiner { parts: [] } }
+
+pub fn Joiner.reset(mut j: Joiner) { j.parts.clear() }
+
+/// Takes one notification and returns the frame it completes.
+pub fn Joiner.feed(mut j: Joiner, packet: [u8]) -> Option<Vec<u8>> {
+    if packet.len() == 0 { return .None }
+    if packet[0] == '@' {
+        j.parts.push_bytes(packet)
+        return .Some(std.mem.take(mut j.parts))
+    }
+    if packet.len() >= 4 && packet[0] == '#' && packet[1] == '#' {
+        if packet[3] == 1u8 { j.parts.clear() }
+        j.parts.push_bytes(packet[4..])
+        if packet[2] > 0u8 && packet[3] >= packet[2] { return .Some(std.mem.take(mut j.parts)) }
+        return .None
+    }
+    if j.parts.len() > 0 { j.parts.push_bytes(packet) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Good, Refused, Damaged }
+
+pub fn check(frame: [u8]) -> Answer {
+    if frame.len() < 7 || frame[0] != '@' { return .Damaged }
+    if frame[4] > 250u8 { return .Refused }
+    if sum8(frame[..frame.len() - 1]) == frame[frame.len() - 1] { .Good } else { .Damaged }
+}
+
+/// The text a frame carries between its opcode and `limit`, without padding.
+priv fn text_in(frame: [u8], opcode: u8, limit: u64) -> str {
+    if frame.len() < 8 || frame[4] != opcode { return "" }
+    let out = ""
+    for b in frame[5..std.num.min(limit, frame.len() - 2)] { if b < 128u8 { out.push_byte(b) } }
+    out.trim_bytes({ b => b == 0u8 || b == ' ' || b == '\r' || b == '\n' || b == '\t' })
+}
+
+pub fn serial(frame: [u8]) -> str { text_in(frame, '&', 25) }
+
+pub fn firmware(frame: [u8]) -> str { text_in(frame, 'i', 17) }
+
+pub fn device_type(frame: [u8]) -> Option<u8> {
+    if frame.len() >= 8 && frame[4] == 'g' { .Some(frame[5]) } else { .None }
+}
+
+pub fn model_name(kind: Option<u8>) -> str {
+    match kind { .Some(k) if k == 0x39u8 => "Néa Info", _ => "Néa Auto" }
+}
+
+pub fn hour_meter(frame: [u8]) -> u32 {
+    if frame.len() >= 11 && frame[4] == '+' { std.bytes.load_u32_be(frame, 5) } else { 0u32 }
+}
+
+/// Where the device keeps its recordings: a ring of memory and the newest entry.
+@derive(Copy, Eq, Show)
+pub struct Ring { pub flash_size: u16, pub start: u32, pub size: u32, pub last: u32, pub flash_start: u32 }
+
+pub fn ring(frame: [u8]) -> Option<Ring> {
+    if frame.len() < 25 || frame[4] != 'Y' { return .None }
+    .Some(Ring {
+        flash_size: std.bytes.load_u16_be(frame, 5),
+        start: std.bytes.load_u32_be(frame, 7),
+        size: std.bytes.load_u32_be(frame, 11),
+        last: std.bytes.load_u32_be(frame, 15),
+        flash_start: std.bytes.load_u32_be(frame, 19),
+    })
+}
+
+pub fn Ring.contains(r: Ring, address: u32) -> bool {
+    address >= r.start && address.to_u64() < r.start.to_u64() + r.size.to_u64()
+}
+
+/// Moves `address` by `offset` bytes around the ring. The ring must not be empty.
+pub fn Ring.advance(r: Ring, address: u32, offset: i64) -> u32 {
+    let at = (address.to_i64() - r.start.to_i64() + offset).rem_floor(r.size.to_i64())
+    (r.start.to_i64() + at).to_u32()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Area { pub size: u16, pub address: u32 }
+
+/// Where the device keeps its six records; the third is the recording in progress.
+pub fn areas(frame: [u8]) -> Vec<Area> {
+    if frame.len() < 45 || frame[4] != 'w' { return [] }
+    [Area { size: std.bytes.load_u16_be(frame, 7 + i * 6), address: std.bytes.load_u32_be(frame, 9 + i * 6) } for i in 0u64..6u64]
+}
+
+/// Comfort Control Plus: off, or 1 to 3.
+pub fn comfort_level(flags: u8) -> i64 {
+    if flags & 0x08u8 == 0u8 { return 0 }
+    match flags & 0xC0u8 { 0x80u8 => 3, 0x40u8 => 2, _ => 1 }
+}
+
+fn tenths(b: u8) -> f64 { nea.num.round(b.to_f64() * 0.1, 1) }
+
+/// The therapy settings in force, from the `!` answer, as the JSON object the archive keeps.
+pub fn settings_json(frame: [u8]) -> Option<nea.json.Writer> {
+    if frame.len() < 25 || frame[4] != '!' { return .None }
+    let clock = ""
+    if frame.len() >= 40 {
+        for b in frame[29..40] { if b < 128u8 { clock.push_byte(b) } }
+    }
+    let w = nea.json.Writer.new()
+    w.open()
+    w.real("pap_pressure", tenths(frame[5]))
+    w.int("mask_leak_setting", (frame[6] & 0x3Fu8).to_i64())
+    w.int("mask_category", (frame[6] >> 6u8).to_i64())
+    w.real("min_pressure", tenths(frame[7]))
+    w.real("max_pressure", tenths(frame[8]))
+    w.real("comfort_pressure", tenths(frame[9]))
+    w.int("ramp_minutes", frame[10].to_i64())
+    w.int("max_ramp_minutes", frame[11].to_i64())
+    w.real("max_press_on_apnea", tenths(frame[12]))
+    w.real("max_press_on_run_lid", tenths(frame[13]))
+    w.int("enable_disable_flag", frame[14].to_i64())
+    w.int("comfort_level", comfort_level(frame[14]))
+    w.int("calibration_flag", frame[15].to_i64())
+    w.int("status", frame[16].to_i64())
+    w.int("auto_cpap_type", frame[17].to_i64())
+    w.text("therapy_mode", if frame[17] > 0u8 { "APAP" } else { "CPAP" })
+    w.int("humidifier_level", frame[18].to_i64())
+    w.int("heated_tube_level", frame[19].to_i64())
+    w.int("setting_source", frame[20].to_i64())
+    w.int("session_count", std.bytes.load_u16_le(frame, 21).to_i64())
+    w.text("clock_display", clock.trim_bytes({ b => b == 0u8 || b == ' ' }))
+    w.close()
+    .Some(w)
+}
+
+test "only read commands can be built" {
+    let allowed: u64 = 0
+    for op in 0u64..256u64 {
+        let built = try command(op.to_u8(), [])
+        if built is .Ok(_) { allowed += 1 }
+        assert (built is .Ok(_)) == is_read_opcode(op.to_u8())
+    }
+    assert allowed == 20
+}
+
+test "a frame carries its length, the inverted id and a checksum" {
+    let frame = command('Y', [])?
+    assert frame == [0x40u8, 0u8, 0u8, 2u8, 0x59u8, 0xFDu8, 0x98u8]
+}
+
+test "split packets join back into the frame" {
+    let frame: Vec<u8> = [i.to_u8() for i in 0u64..50u64]
+    let j = Joiner.new()
+    let whole: Option<Vec<u8>> = .None
+    for p in packets(frame) {
+        assert whole is .None
+        whole = j.feed(p)
+    }
+    assert whole is .Some(w) && w == frame
+}
+
+test "ring addresses wrap both ways" {
+    let r = Ring { flash_size: 0u16, start: 0x1000u32, size: 0x100u32, last: 0u32, flash_start: 0u32 }
+    assert r.advance(0x10F0u32, 0x20) == 0x1010u32
+    assert r.advance(0x1010u32, -0x20) == 0x10F0u32
+    assert r.contains(0x10FFu32) && !r.contains(0x1100u32)
+}

@@ -1,0 +1,71 @@
+/// The program: `nea` opens the reporter, `nea import FILE` takes a recording in, `nea sync` reads
+/// the device over Bluetooth.
+namespace nea
+
+pub struct Options {
+    words: Vec<str> = []
+    db: str = ""
+    raw_dir: str = ""
+    port: u16 = 8765
+    no_archive: bool = false
+}
+
+fn read_options() -> Options needs { std.sys.Env } fails { nea.db.Failure } {
+    let o = Options {}
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(word) {
+        i += 1
+        if !word.starts_with("--") { o.words.push(word); continue }
+        if word == "--no-archive" { o.no_archive = true; continue }
+        let .Some(value) = std.sys.Env.arg(i) else { fail .Said { why: "$word needs a value." } }
+        i += 1
+        match word {
+            "--db" => o.db = value
+            "--raw-dir" => o.raw_dir = value
+            "--port" => o.port = std.num.parse_u16(value) catch { _ => fail .Said { why: "--port needs a number." } }
+            _ => fail .Said { why: "Unknown option $word." }
+        }
+    }
+    let home = data_folder()
+    if o.db.len() == 0 { o.db = std.sys.Env.var_non_empty("NEA_DB_PATH") ?? "$home/nea.sqlite" }
+    if o.raw_dir.len() == 0 { o.raw_dir = std.sys.Env.var_non_empty("NEA_RAW_DIR") ?? "$home/raw" }
+    o
+}
+
+/// Where the recordings live unless the options say otherwise.
+fn data_folder() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    "${std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"}/nea-reporter"
+}
+
+fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+
+fn import(o: Options, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { nea.db.Failure } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail .Said { why: "Could not read $path." } }
+    let warnings: Vec<str> = []
+    let (d, sessions) = nea.ble.read_archive(bytes, mut warnings)?
+    let kept = o.raw_dir.len() > 0 && nea.ble.is_kept(path, o.raw_dir)
+    let s = nea.db.with(o.db) { mut db =>
+        nea.ble.store(mut db, d, sessions, if kept || o.no_archive { .None } else { .Some(o.raw_dir.clone()) }, warnings, false)?
+    }?
+    say("${s.added} added, ${s.updated} updated, ${s.skipped} skipped")
+    for w in s.warnings { say("  $w") }
+}
+
+fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { nea.db.Failure } {
+    let o = read_options()?
+    let verb = if o.words.len() > 0 { o.words[0].clone() } else { "open" }
+    match verb {
+        "import" => {
+            if o.words.len() < 2 { fail .Said { why: "Usage: nea import FILE" } }
+            import(o, o.words[1])?
+        }
+        _ => fail .Said { why: "Unknown command $verb." }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln(nea.db.failure_text(e)); 1 } }
+    }
+}

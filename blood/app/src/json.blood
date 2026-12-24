@@ -1,0 +1,130 @@
+/// A small JSON writer for the answers and archives, whose shape mirrors the Python version's.
+namespace nea.json
+
+/// Text built one member at a time; commas go in by themselves.
+pub struct Writer { out: std.bytes.Bytes }
+
+pub fn Writer.new() -> Writer { Writer { out: .new() } }
+
+pub fn Writer.with_capacity(bytes: u64) -> Writer { Writer { out: .with_capacity(bytes) } }
+
+pub fn Writer.view_of(w: Writer) -> [u8] { w.out.view_of() }
+
+pub fn Writer.into_bytes(move w: Writer) -> std.bytes.Bytes { let Writer { out } = move w; out }
+
+pub fn Writer.to_str(w: Writer) -> str { std.text.from_utf8_lossy(w.out.view_of()) }
+
+@inline
+fn Writer.comma(mut w: Writer) {
+    let n = w.out.len()
+    if n == 0 { return }
+    let last = w.out.byte(n - 1)
+    if last != '{' && last != '[' && last != ':' { w.out.push_byte(',') }
+}
+
+pub fn Writer.key(mut w: Writer, name: str) {
+    w.comma()
+    push_text(mut w.out, name)
+    w.out.push_byte(':')
+}
+
+pub fn Writer.open(mut w: Writer) { w.comma(); w.out.push_byte('{') }
+
+pub fn Writer.close(mut w: Writer) { w.out.push_byte('}') }
+
+pub fn Writer.open_list(mut w: Writer) { w.comma(); w.out.push_byte('[') }
+
+pub fn Writer.close_list(mut w: Writer) { w.out.push_byte(']') }
+
+pub fn Writer.add_text(mut w: Writer, value: str) { w.comma(); push_text(mut w.out, value) }
+
+pub fn Writer.add_int(mut w: Writer, value: i64) { w.comma(); w.out.push_i64(value) }
+
+pub fn Writer.add_real(mut w: Writer, value: f64) { w.comma(); push_real(mut w.out, value) }
+
+pub fn Writer.add_bool(mut w: Writer, value: bool) { w.comma(); w.out.push_str(if value { "true" } else { "false" }) }
+
+pub fn Writer.add_null(mut w: Writer) { w.comma(); w.out.push_str("null") }
+
+/// Adds text that is already JSON.
+pub fn Writer.add_raw(mut w: Writer, value: [u8]) { w.comma(); w.out.push_bytes(value) }
+
+pub fn Writer.text(mut w: Writer, name: str, value: str) { w.key(name); w.add_text(value) }
+
+pub fn Writer.int(mut w: Writer, name: str, value: i64) { w.key(name); w.add_int(value) }
+
+pub fn Writer.real(mut w: Writer, name: str, value: f64) { w.key(name); w.add_real(value) }
+
+pub fn Writer.bool(mut w: Writer, name: str, value: bool) { w.key(name); w.add_bool(value) }
+
+pub fn Writer.null(mut w: Writer, name: str) { w.key(name); w.add_null() }
+
+pub fn Writer.raw(mut w: Writer, name: str, value: [u8]) { w.key(name); w.add_raw(value) }
+
+pub fn Writer.real_opt(mut w: Writer, name: str, value: Option<f64>) {
+    match value { .Some(v) => w.real(name, v), .None => w.null(name) }
+}
+
+pub fn Writer.int_opt(mut w: Writer, name: str, value: Option<i64>) {
+    match value { .Some(v) => w.int(name, v), .None => w.null(name) }
+}
+
+pub fn Writer.text_opt(mut w: Writer, name: str, value: Option<str>) {
+    match value { .Some(v) => w.text(name, v), .None => w.null(name) }
+}
+
+/// Adds a database value under `name`.
+pub fn Writer.value(mut w: Writer, name: str, value: bsqlite.OwnedVal) {
+    w.key(name)
+    match value {
+        .Null => w.add_null()
+        .Int(n) => w.add_int(n)
+        .Real(x) => w.add_real(x)
+        .Text(t) => w.add_text(std.text.from_utf8_lossy(t))
+        .Blob(_) => w.add_null()
+    }
+}
+
+/// The shortest decimal that reads back as `x`; JSON has no word for infinity or not-a-number.
+fn push_real(mut out: std.bytes.Bytes, x: f64) {
+    if !(x > -1.0e308 && x < 1.0e308) { out.push_str("null"); return }
+    let whole = x.floor()
+    if whole == x && x > -1.0e15 && x < 1.0e15 { out.push_i64(x.to_i64()); out.push_str(".0"); return }
+    out.push_str("$x")
+}
+
+/// Quotes `s`. `<` is escaped too, so a page can carry the text inside a script element.
+fn push_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 0x20u8 && b != '"' && b != '\\' && b != '<' { continue }
+        out.push_bytes(bytes[from..i])
+        from = i + 1
+        match b {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            _ => { out.push_str("\\u"); out.push_hex(b.to_u64(), 4, std.enc.Case.Lower) }
+        }
+    }
+    out.push_bytes(bytes[from..])
+    out.push_byte('"')
+}
+
+test "members are separated and text is escaped" {
+    let w = Writer.new()
+    w.open()
+    w.text("a", "x\"<\n")
+    w.real("b", 2.0)
+    w.key("c")
+    w.open_list()
+    w.add_int(1)
+    w.add_real(0.1)
+    w.add_null()
+    w.close_list()
+    w.close()
+    assert w.to_str() == r#"{"a":"x\"\u003c\n","b":2.0,"c":[1,0.1,null]}"#
+}

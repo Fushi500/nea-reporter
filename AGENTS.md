@@ -1,0 +1,23 @@
+# Néa Reporter in Blood
+
+## Goal, in Darius's words (24 Dec 2026)
+
+> "Nu imi pasa ca nu ne ajuta, vreau sa fie portat ambele pe blood. Layer cure, ecran comun, fleet, nea-reporter."
+
+> "direct c , nu imi pasa de react , nu imi pasa sa fie neaparat o aplicatie, e important doar sa fie cat mai rapida si eficienta."
+
+"C" was the offer he picked: everything in Blood, including the SD card, the reports and printing, without a smaller Mac-only version first.
+
+- **What decides between two ways of doing something: which one is faster and uses less.** Measure both, don't argue.
+- React can go. The form is free: a window or a page.
+- The Python version keeps working until he says otherwise. It is also the reference for every number.
+
+## Rules that don't move
+
+- **The device is medical and only ever read.** The commands allowed are exactly `ALLOWED_READ_OPCODES` in `ingest/nea_ingest/sefam_ble.py`. A test compares the two lists. Never send a write, prescription, clock or erase command.
+- **His therapy data is private.** It stays on his devices. Never in commits, reports, screenshots, prompts to other models or web requests. This repository is public. Tests use only generated recordings.
+- **Same numbers as Python** on the same generated input before anything is replaced. A test that does not read Python's own result does not prove this.
+- `~/nea-reporter` on the Mac is in use. Don't change or delete it.
+- The Bluetooth sync runs on the Mac, from a normal app or Terminal, not over SSH.
+- Everything is Blood, in the version pinned in `workspace.blood`. The exceptions are what a browser or Apple's Bluetooth cannot take in Blood. Keep them small and say why in the file.
+- Wrap builds, tests and measurements with `~/fleet/bin/fleet-run --build|--light -- <command>`.

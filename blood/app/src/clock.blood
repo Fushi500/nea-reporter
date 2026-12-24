@@ -1,0 +1,60 @@
+/// Civil time as the device and the Python version use it: wall-clock seconds, turned into an
+/// instant with the computer's own time zone.
+namespace nea.clock
+
+const DAY: i64 = 86400
+
+/// Seconds since 1970 of a wall-clock reading, as if it were UTC.
+pub fn civil_seconds(d: std.time.Date, hour: i64, minute: i64, second: i64) -> i64 {
+    std.time.days_from_civil(d) * DAY + hour * 3600 + minute * 60 + second
+}
+
+fn local_of(utc: i64) -> i64 needs { std.sys.Clock } {
+    utc + (std.sys.Clock.zone_offset(std.time.Timestamp { ns: utc * 1_000_000_000 }) ?? 0)
+}
+
+/// The instant of a wall-clock reading, with Python's `datetime.timestamp()` rule for the hours
+/// a clock change skips or repeats.
+pub fn instant(civil: i64) -> i64 needs { std.sys.Clock } {
+    let a = local_of(civil) - civil
+    let first = civil - a
+    let seen = local_of(first)
+    let b: i64 = 0
+    if seen == civil {
+        let earlier = first - DAY
+        b = local_of(earlier) - earlier
+        if a == b { return first }
+    } else {
+        b = seen - first
+    }
+    let second = civil - b
+    if local_of(second) == civil { return second }
+    if seen == civil { return first }
+    if first > second { first } else { second }
+}
+
+/// Wall-clock seconds of an instant.
+pub fn civil_of(instant: i64) -> i64 needs { std.sys.Clock } { local_of(instant) }
+
+pub fn date_of(civil: i64) -> std.time.Date { std.time.civil_from_days(civil.div_floor(DAY)) }
+
+/// The night a recording belongs to: before noon it counts for the previous day.
+pub fn sleep_date(civil: i64) -> str { std.time.format_date(date_of(civil - DAY / 2)) }
+
+/// `YYYY-MM-DD HH:MM:SS` of wall-clock seconds.
+pub fn stamp(civil: i64) -> str {
+    let left = civil.rem_floor(DAY)
+    "${std.time.format_date(date_of(civil))} ${hhmm(left / 60)}:${two(left % 60)}"
+}
+
+/// `HH:MM` of a minute of the day.
+pub fn hhmm(minute: i64) -> str { "${two(minute / 60)}:${two(minute % 60)}" }
+
+pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+test "a recording before noon belongs to the night before" {
+    let noon = civil_seconds(std.time.parse_date("2026-12-09")?, 12, 0, 0)
+    assert sleep_date(noon) == "2026-12-09"
+    assert sleep_date(noon - 1) == "2026-12-08"
+    assert stamp(noon - 1) == "2026-12-09 11:59:59"
+}

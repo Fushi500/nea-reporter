@@ -1,0 +1,282 @@
+/// The database layout. It is the Python version's, word for word, so either program opens the
+/// other's file. The PRAGMA lines moved to `nea.db.open`.
+namespace nea.schema
+
+pub const VERSION: i64 = 2
+
+pub const TABLES: str = r#"
+
+CREATE TABLE IF NOT EXISTS schema_version (
+    version     INTEGER PRIMARY KEY,
+    applied_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    serial          TEXT UNIQUE NOT NULL,
+    brand           TEXT NOT NULL DEFAULT 'Sefam',
+    model           TEXT NOT NULL DEFAULT 'Néa Auto',
+    model_code      TEXT NOT NULL DEFAULT '1265R',
+    ref_code        TEXT NOT NULL DEFAULT 'M-117012',
+    humidifier_ref  TEXT NOT NULL DEFAULT 'M-217030-01',
+    firmware        TEXT,
+    ble_address     TEXT,
+    first_seen_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS import_runs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_type     TEXT NOT NULL,          -- 'sd_card', 'ezshare', 'access_lite', 'ble', 'upload'
+    source_path     TEXT,
+    sessions_added  INTEGER NOT NULL DEFAULT 0,
+    sessions_updated INTEGER NOT NULL DEFAULT 0,
+    sessions_skipped INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'ok',
+    notes           TEXT,
+    created_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS imported_files (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_serial   TEXT,
+    relative_path   TEXT NOT NULL,
+    sha256          TEXT NOT NULL,
+    file_size       INTEGER NOT NULL,
+    archived_path   TEXT,
+    imported_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(device_serial, relative_path, sha256)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id                   INTEGER NOT NULL,
+    session_key                 TEXT NOT NULL,          -- UTC epoch str or local_start_ms or report key
+    source_type                 TEXT NOT NULL,          -- 'sd_card', 'ezshare', 'access_lite', 'ble'
+    dir_name                    TEXT,                   -- e.g. DATA_000
+    sleep_date                  TEXT NOT NULL,          -- YYYY-MM-DD (noon-to-noon sleep day)
+    start_time_ms               INTEGER NOT NULL,
+    end_time_ms                 INTEGER NOT NULL,
+    utc_epoch                   INTEGER,
+    span_seconds                REAL NOT NULL DEFAULT 0,
+    usage_seconds               REAL NOT NULL DEFAULT 0,
+    has_waveforms               INTEGER NOT NULL DEFAULT 0,
+    content_checksum            TEXT,
+
+    -- Event counts
+    oa_count                    INTEGER NOT NULL DEFAULT 0,
+    ca_count                    INTEGER NOT NULL DEFAULT 0,
+    oh_count                    INTEGER NOT NULL DEFAULT 0,
+    ch_count                    INTEGER NOT NULL DEFAULT 0,
+    hypopnea_count              INTEGER NOT NULL DEFAULT 0,
+    rera_count                  INTEGER NOT NULL DEFAULT 0,
+    snore_count                 INTEGER NOT NULL DEFAULT 0,
+    fl_count                    INTEGER NOT NULL DEFAULT 0,
+
+    -- Indices (events / hour of usage_seconds)
+    ahi                         REAL NOT NULL DEFAULT 0,
+    ahi_no_ch                   REAL NOT NULL DEFAULT 0,
+    oahi                        REAL NOT NULL DEFAULT 0,
+    cahi                        REAL NOT NULL DEFAULT 0,
+    oa_index                    REAL NOT NULL DEFAULT 0,
+    ca_index                    REAL NOT NULL DEFAULT 0,
+    h_index                     REAL NOT NULL DEFAULT 0,
+    rera_index                  REAL NOT NULL DEFAULT 0,
+    snore_index                 REAL NOT NULL DEFAULT 0,
+    fl_index                    REAL NOT NULL DEFAULT 0,
+
+    -- Pressure statistics (cmH2O)
+    pressure_min                REAL,
+    pressure_median             REAL,
+    pressure_avg                REAL,
+    pressure_p95                REAL,
+    pressure_max                REAL,
+    epap_median                 REAL,
+    epap_p95                    REAL,
+    ipap_median                 REAL,
+    ipap_p95                    REAL,
+
+    -- Leak statistics (L/min)
+    leak_total_median           REAL,
+    leak_total_p95              REAL,
+    leak_total_max              REAL,
+    leak_unintentional_median   REAL,
+    leak_unintentional_p95      REAL,
+    leak_unintentional_max      REAL,
+    large_leak_seconds          REAL NOT NULL DEFAULT 0,
+    large_leak_pct              REAL NOT NULL DEFAULT 0,
+
+    -- Derived breath metrics
+    resp_rate_median            REAL,
+    tidal_volume_median         REAL,
+    minute_vent_median          REAL,
+
+    -- Therapy settings in force for this session
+    therapy_mode                TEXT,                   -- 'APAP' or 'CPAP'
+    prescribed_pressure         REAL,
+    min_pressure                REAL,
+    max_pressure                REAL,
+    ramp_minutes                INTEGER,
+    ramp_pressure               REAL,
+    ramp_mode                   TEXT,                   -- 'I.Ramp' or 'T.Ramp'
+    comfort_level               INTEGER,                -- CC+ 0..3
+    humidifier_level            INTEGER,                -- Nea H2O 0..10
+    mask_leak_setting           INTEGER,                -- theoretical leak at 12 cmH2O (L/min)
+    patient_circuit_mm          INTEGER,                -- 15 or 22
+
+    raw_metadata_json           TEXT,
+    created_at                  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at                  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE,
+    UNIQUE(device_id, session_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_sleep_date ON sessions(sleep_date);
+CREATE INDEX IF NOT EXISTS idx_sessions_start_time ON sessions(start_time_ms);
+
+CREATE TABLE IF NOT EXISTS session_slices (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  INTEGER NOT NULL,
+    start_ms    INTEGER NOT NULL,
+    end_ms      INTEGER NOT NULL,
+    status      INTEGER NOT NULL,   -- 1 = MaskOn / BlowerOn, 0 = MaskOff / BlowerOff
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_slices_session ON session_slices(session_id);
+
+CREATE TABLE IF NOT EXISTS respiratory_events (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      INTEGER NOT NULL,
+    event_code      INTEGER NOT NULL,   -- 3=OA, 4=CA, 5=OH, 6=CH, 7=Snore, 8=FL, 99=RERA
+    event_type      TEXT NOT NULL,      -- 'OA', 'CA', 'OH', 'CH', 'SNORE', 'FL', 'RERA'
+    start_ms        INTEGER NOT NULL,
+    end_ms          INTEGER NOT NULL,
+    duration_sec    REAL NOT NULL DEFAULT 0,
+    counts_for_ahi  INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_resp_events_session_time ON respiratory_events(session_id, end_ms);
+
+CREATE TABLE IF NOT EXISTS waveform_chunks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      INTEGER NOT NULL,
+    channel         TEXT NOT NULL,      -- 'flow', 'mask_pressure', 'therapy_pressure', 'leak_total', 'leak_unintentional'
+    resolution      TEXT NOT NULL,      -- 'raw' (full sample rate int16) or 'overview_1s' (1 Hz min/max/avg int16 triplets)
+    chunk_index     INTEGER NOT NULL,
+    start_ms        INTEGER NOT NULL,
+    end_ms          INTEGER NOT NULL,
+    sample_rate_hz  REAL NOT NULL,
+    sample_count    INTEGER NOT NULL,
+    gain            REAL NOT NULL,      -- physical = int16_val * gain (sentinel -32768 = invalid/NaN)
+    encoding        TEXT NOT NULL DEFAULT 'zlib_i16le',
+    data_blob       BLOB NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+    UNIQUE(session_id, channel, resolution, chunk_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_waveform_lookup
+    ON waveform_chunks(session_id, channel, resolution, start_ms, end_ms);
+
+CREATE TABLE IF NOT EXISTS daily_summaries (
+    sleep_date                  TEXT PRIMARY KEY,
+    session_count               INTEGER NOT NULL DEFAULT 0,
+    has_waveforms               INTEGER NOT NULL DEFAULT 0,
+    primary_source              TEXT NOT NULL DEFAULT 'sd_card',
+    usage_hours                 REAL NOT NULL DEFAULT 0,
+    span_hours                  REAL NOT NULL DEFAULT 0,
+    is_compliant                INTEGER NOT NULL DEFAULT 0,  -- usage_hours >= 4.0
+
+    oa_count                    INTEGER NOT NULL DEFAULT 0,
+    ca_count                    INTEGER NOT NULL DEFAULT 0,
+    oh_count                    INTEGER NOT NULL DEFAULT 0,
+    ch_count                    INTEGER NOT NULL DEFAULT 0,
+    hypopnea_count              INTEGER NOT NULL DEFAULT 0,
+    rera_count                  INTEGER NOT NULL DEFAULT 0,
+    snore_count                 INTEGER NOT NULL DEFAULT 0,
+    fl_count                    INTEGER NOT NULL DEFAULT 0,
+
+    ahi                         REAL NOT NULL DEFAULT 0,
+    ahi_no_ch                   REAL NOT NULL DEFAULT 0,
+    oahi                        REAL NOT NULL DEFAULT 0,
+    cahi                        REAL NOT NULL DEFAULT 0,
+    oa_index                    REAL NOT NULL DEFAULT 0,
+    ca_index                    REAL NOT NULL DEFAULT 0,
+    h_index                     REAL NOT NULL DEFAULT 0,
+    rera_index                  REAL NOT NULL DEFAULT 0,
+
+    pressure_min                REAL,
+    pressure_median             REAL,
+    pressure_p95                REAL,
+    pressure_max                REAL,
+    epap_median                 REAL,
+    ipap_median                 REAL,
+
+    leak_total_median           REAL,
+    leak_total_p95              REAL,
+    leak_unintentional_median   REAL,
+    leak_unintentional_p95      REAL,
+    large_leak_pct              REAL NOT NULL DEFAULT 0,
+
+    therapy_mode                TEXT,
+    min_pressure_setting        REAL,
+    max_pressure_setting        REAL,
+    humidifier_level            INTEGER,
+    comfort_level               INTEGER,
+
+    updated_at                  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- A report can give averages for a period without any individual night records.
+CREATE TABLE IF NOT EXISTS period_summaries (
+    checksum                    TEXT PRIMARY KEY NOT NULL,
+    start_date                  TEXT,
+    end_date                    TEXT,
+    usage_hours                 REAL,
+    ahi                         REAL,
+    pressure_median             REAL,
+    pressure_p95                REAL,
+    leak_unintentional_median   REAL,
+    leak_unintentional_p95      REAL,
+    legacy_session_id           INTEGER UNIQUE
+);
+
+CREATE VIEW IF NOT EXISTS nightly_sessions AS
+SELECT s.* FROM sessions s
+WHERE s.source_type != 'access_lite' OR NOT EXISTS (
+    -- V1 could import one PDF once against a placeholder device and again
+    -- against the physical device. Both rows describe the same report.
+    SELECT 1 FROM period_summaries p
+    WHERE p.legacy_session_id = s.id OR p.checksum = s.content_checksum
+);
+
+-- Keep the source selection made during rollup available to every read path.
+CREATE TABLE IF NOT EXISTS daily_session_links (
+    session_id      INTEGER PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    sleep_date      TEXT NOT NULL REFERENCES daily_summaries(sleep_date) ON DELETE CASCADE,
+    has_large_leak  INTEGER NOT NULL,
+    has_ahi         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_links_sleep_date ON daily_session_links(sleep_date);
+
+CREATE TABLE IF NOT EXISTS night_notes (
+    sleep_date  TEXT PRIMARY KEY,
+    note        TEXT NOT NULL,
+    updated_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ble_probe_logs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    captured_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    device_name     TEXT,
+    device_address  TEXT,
+    rssi            INTEGER,
+    event_type      TEXT NOT NULL,      -- 'advertisement', 'gatt_dump', 'notification', 'decoded_summary'
+    service_uuid    TEXT,
+    char_uuid       TEXT,
+    payload_hex     TEXT,
+    decoded_json    TEXT
+);
+"#

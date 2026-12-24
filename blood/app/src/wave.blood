@@ -1,0 +1,151 @@
+/// Signals as the database keeps them: 16-bit steps of 0.1, compressed in 10-minute pieces, with a
+/// lowest, highest and average for every second.
+namespace nea.wave
+
+pub const MISSING: i16 = -32768i16
+pub const GAIN: f64 = 0.1
+
+const PIECE_SECONDS: u64 = 600
+
+pub struct Event { pub code: i64, pub start_ms: i64, pub end_ms: i64, pub seconds: f64 }
+
+pub fn event_name(code: i64) -> str {
+    match code { 3 => "OA", 4 => "CA", 5 => "OH", 6 => "CH", 7 => "SNORE", 8 => "FL", _ => "" }
+}
+
+/// Whether an event counts towards the hourly index.
+pub fn counts(code: i64) -> bool { code >= 3 && code <= 6 }
+
+pub struct Chunk {
+    pub channel: str
+    pub resolution: str
+    pub index: i64
+    pub start_ms: i64
+    pub end_ms: i64
+    pub rate: f64
+    pub count: i64
+    pub encoding: str
+    pub data: Vec<u8>
+}
+
+/// A value in steps of 0.1, halves to even, as NumPy's `rint(x * 10)` on 32-bit floats.
+@inline
+pub fn pack(x: f32) -> i16 {
+    let steps = (x * 10.0f32).round_ties_even()
+    if steps > 32767.0f32 { return 32767i16 }
+    if steps < -32767.0f32 { return -32767i16 }
+    steps.to_i16()
+}
+
+fn squeeze(values: [i16]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(values.len() * 2)
+    for v in values { bytes.push_u16_le((v.to_i32() & 0xFFFFi32).to_u16()) }
+    std.compress.deflate.deflate_zlib_level(bytes, 1)
+}
+
+/// One value a minute, as Bluetooth recordings have.
+pub fn minute_chunk(channel: str, values: [i16], start_ms: i64) -> Chunk {
+    Chunk {
+        channel: channel.clone(), resolution: "raw", index: 0, start_ms, end_ms: start_ms + values.len().to_i64() * 60000,
+        rate: 1.0 / 60.0, count: values.len().to_i64(), encoding: "zlib_i16le", data: squeeze(values),
+    }
+}
+
+/// A signal of `rate` whole samples a second: its 10-minute pieces and its second-by-second summary.
+pub fn chunks(channel: str, values: [i16], rate: u64, start_ms: i64) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    if values.len() == 0 || rate == 0 { return out }
+    let piece = PIECE_SECONDS * rate
+    let step = 1000.0 / rate.to_f64()
+    let from: u64 = 0
+    while from < values.len() {
+        let to = std.num.min(values.len(), from + piece)
+        out.push(Chunk {
+            channel: channel.clone(), resolution: "raw", index: out.len().to_i64(),
+            start_ms: (start_ms.to_f64() + from.to_f64() * step).round_ties_even().to_i64(),
+            end_ms: (start_ms.to_f64() + to.to_f64() * step).round_ties_even().to_i64(),
+            rate: rate.to_f64(), count: (to - from).to_i64(), encoding: "zlib_i16le", data: squeeze(values[from..to]),
+        })
+        from = to
+    }
+    let seconds = (values.len() + rate - 1) / rate
+    out.push(Chunk {
+        channel: channel.clone(), resolution: "overview_1s", index: 0, start_ms, end_ms: start_ms + seconds.to_i64() * 1000,
+        rate: 1.0, count: seconds.to_i64(), encoding: "zlib_i16le_minmaxavg", data: squeeze(overview(values, rate)),
+    })
+    out
+}
+
+/// Lowest, highest and average of each second; three missing marks when the second has no value.
+fn overview(values: [i16], rate: u64) -> Vec<i16> {
+    let seconds = (values.len() + rate - 1) / rate
+    let out: Vec<i16> = Vec.with_capacity(seconds * 3)
+    for s in 0..seconds {
+        let low = 32767i16
+        let high = -32767i16
+        let sum: i64 = 0
+        let n: i64 = 0
+        for v in values[s * rate..std.num.min(values.len(), (s + 1) * rate)] {
+            if v == MISSING { continue }
+            if v < low { low = v }
+            if v > high { high = v }
+            sum += v.to_i64()
+            n += 1
+        }
+        if n == 0 { out.push(MISSING); out.push(MISSING); out.push(MISSING); continue }
+        out.push(low)
+        out.push(high)
+        out.push((sum.to_f64() / n.to_f64()).round_ties_even().to_i16())
+    }
+    out
+}
+
+pub fn unpack(data: [u8]) -> Vec<i16> fails { nea.db.Failure } {
+    let bytes = std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { size_hint: data.len() * 4 }) catch {
+        _ => fail .Said { why: "A stored signal is damaged. Import the recording again." }
+    }
+    [std.bytes.load_i16_le(bytes, i * 2) for i in 0u64..bytes.len() / 2]
+}
+
+pub fn store_chunks(mut db: bsqlite.Database, session: i64, chunks: [Chunk]) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    for c in chunks {
+        nea.db.run(
+            mut db,
+            r#"INSERT OR REPLACE INTO waveform_chunks (session_id, channel, resolution, chunk_index, start_ms, end_ms,
+                   sample_rate_hz, sample_count, gain, encoding, data_blob) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            [
+                nea.db.int(session), nea.db.text(c.channel), nea.db.text(c.resolution), nea.db.int(c.index), nea.db.int(c.start_ms),
+                nea.db.int(c.end_ms), nea.db.real(c.rate), nea.db.int(c.count), nea.db.real(GAIN), nea.db.text(c.encoding), bsqlite.OwnedVal.blob(c.data),
+            ],
+        )?
+    }
+}
+
+pub fn store_events(mut db: bsqlite.Database, session: i64, events: [Event]) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    for e in events {
+        nea.db.run(
+            mut db,
+            r#"INSERT INTO respiratory_events (session_id, event_code, event_type, start_ms, end_ms, duration_sec, counts_for_ahi)
+               VALUES (?, ?, ?, ?, ?, ?, ?)"#,
+            [
+                nea.db.int(session), nea.db.int(e.code), nea.db.text(event_name(e.code)), nea.db.int(e.start_ms),
+                nea.db.int(e.end_ms), nea.db.real(e.seconds), bsqlite.OwnedVal.bool(counts(e.code)),
+            ],
+        )?
+    }
+}
+
+test "each second keeps its lowest, highest and average" {
+    let xs: Vec<i16> = [1i16, 4i16, MISSING, 6i16, MISSING, MISSING, 9i16]
+    let o = overview(xs, 2)
+    let want: Vec<i16> = [1i16, 4i16, 2i16, 6i16, 6i16, 6i16, MISSING, MISSING, MISSING, 9i16, 9i16, 9i16]
+    assert o == want
+}
+
+test "a packed signal unpacks to the same values" {
+    let xs = [i.to_i16() for i in 0i64..1300i64]
+    let made = chunks("flow", xs, 1, 5000)
+    assert made.len() == 4
+    assert made[2].start_ms == 1205000 && made[2].count == 100
+    assert unpack(made[1].data)?[0] == 600i16
+}

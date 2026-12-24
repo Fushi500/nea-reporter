@@ -1,0 +1,391 @@
+/// The local database: opening it, reading rows by column name, and the choice of which recordings
+/// make up each night.
+namespace nea.db
+
+/// Statistics that leave out disconnected minutes carry this version in their metadata.
+pub const STATS_VERSION: i64 = 2
+
+pub enum Failure { Database { why: str }, Said { why: str } }
+
+pub fn failure_text(f: Failure) -> str { match f { .Database { why } => why.clone(), .Said { why } => why.clone() } }
+
+fn broke(e: bsqlite.Error) -> Failure { Failure.Database { why: "Database: ${bsqlite.error_text(e)}" } }
+
+pub fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+pub fn int(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+
+pub fn real(x: f64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Real(x) }
+
+pub fn text_opt(s: Option<str>) -> bsqlite.OwnedVal { match s { .Some(v) => text(v), .None => .Null } }
+
+pub fn int_opt(n: Option<i64>) -> bsqlite.OwnedVal { match n { .Some(v) => .Int(v), .None => .Null } }
+
+pub fn real_opt(x: Option<f64>) -> bsqlite.OwnedVal { match x { .Some(v) => .Real(v), .None => .Null } }
+
+/// The number in a cell, whole or not; `.None` for anything else.
+pub fn number(v: bsqlite.OwnedVal) -> Option<f64> {
+    match v { .Int(n) => .Some(n.to_f64()), .Real(x) => .Some(x), _ => .None }
+}
+
+pub fn string(v: bsqlite.OwnedVal) -> str { match v.as_str() { .Some(s) => s, .None => "" } }
+
+pub fn whole(v: bsqlite.OwnedVal) -> i64 { v.as_i64() ?? 0 }
+
+pub fn query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Failure } {
+    db.query_params(sql, params) catch { e => fail broke(e) }
+}
+
+pub fn run(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let _ = db.exec_params(sql, params) catch { e => fail broke(e) }
+}
+
+/// Opens the database for reading and writing, creating it or bringing an older one up to date.
+pub fn open(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    if (try std.path.parent(path)) is .Ok(folder) {
+        std.sys.Fs.make_dir_all(folder) catch { _ => fail .Said { why: "Could not create the folder $folder." } }
+    }
+    let db = bsqlite.Database.open_rw_trusted(path) catch { e => fail broke(e) }
+    errdefer bsqlite.Database.close(move db)
+    prepare(mut db)?
+    db
+}
+
+/// Opens the database for `body` and closes it afterwards, also when `body` fails.
+@inline
+pub fn with<T>(path: str, body: |mut bsqlite.Database| -> T from { body } fails E) -> T needs { std.sys.Clock, std.sys.Fs } fails { Failure, E } {
+    let db = open(path)?
+    defer bsqlite.Database.close(move db)
+    body(mut db)?
+}
+
+priv fn prepare(mut db: bsqlite.Database) needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let _ = db.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") catch { e => fail broke(e) }
+    let current = try { db.query("SELECT 1 FROM schema_version WHERE version = 2")?.len() > 0 } catch { _ => false }
+    if current { return }
+    let _ = db.exec("BEGIN IMMEDIATE") catch { e => fail broke(e) }
+    errdefer undo(mut db)
+    let _ = db.exec(nea.schema.TABLES) catch { e => fail broke(e) }
+    let devices = query(mut db, "PRAGMA table_info(devices)", [])?
+    if !devices.rows.view_of().any({ r => string(r.vals[1]) == "ble_address" }) {
+        run(mut db, "ALTER TABLE devices ADD COLUMN ble_address TEXT", [])?
+    }
+    run(mut db, "INSERT OR IGNORE INTO schema_version (version) VALUES (?)", [int(nea.schema.VERSION)])?
+    // Version 1 stored a report's averages as if they were one night. Keep the source rows, mark
+    // them, and rebuild only what is worked out from them.
+    run(
+        mut db,
+        r#"INSERT OR IGNORE INTO period_summaries (
+               checksum, end_date, usage_hours, ahi, pressure_median, pressure_p95,
+               leak_unintentional_median, leak_unintentional_p95, legacy_session_id)
+           SELECT COALESCE(content_checksum, 'legacy:' || id), sleep_date,
+                  usage_seconds / 3600.0, ahi, pressure_median, pressure_p95,
+                  leak_unintentional_median, leak_unintentional_p95, id
+           FROM sessions WHERE source_type = 'access_lite'
+             AND instr(raw_metadata_json, '"notes": "Period summary imported from Sefam Access Lite report"') > 0"#,
+        [],
+    )?
+    rebuild_nights(mut db, .None)?
+    let _ = db.exec("COMMIT") catch { e => fail broke(e) }
+}
+
+pub fn undo(mut db: bsqlite.Database) needs { std.sys.Fs } { if db.is_in_transaction() { let _ = try db.exec("ROLLBACK") } }
+
+/// Runs `body` as one change: all of it is kept, or none.
+@inline
+pub fn change<T>(mut db: bsqlite.Database, body: |mut bsqlite.Database| -> T from { body } fails E) -> T needs { std.sys.Fs } fails { Failure, E } {
+    let _ = db.exec("BEGIN IMMEDIATE") catch { e => fail broke(e) }
+    let done = false
+    defer { if !done { undo(mut db) } }
+    let value = body(mut db)?
+    let _ = db.exec("COMMIT") catch { e => fail broke(e) }
+    done = true
+    value
+}
+
+/// Query rows whose cells are found by column name.
+pub struct Rows { pub set: bsqlite.RowSet, at: std.Map<str, u64> }
+
+pub fn Rows.of(move set: bsqlite.RowSet) -> Rows {
+    let at: std.Map<str, u64> = std.Map.new()
+    for i in 0..set.columns.len() { let _ = at.insert(set.columns[i].name.clone(), i) }
+    Rows { set, at }
+}
+
+pub fn Rows.len(r: Rows) -> u64 { r.set.rows.len() }
+
+/// A cell by its column's name, which the query must have asked for.
+pub fn Rows.cell(r: Rows, row: u64, name: str) -> view bsqlite.OwnedVal from { r } {
+    let i = r.at.get(name) ?? std.u64.MAX
+    r.set.rows[row].vals[i]
+}
+
+pub fn Rows.number(r: Rows, row: u64, name: str) -> Option<f64> { number(r.cell(row, name)) }
+
+pub fn Rows.whole(r: Rows, row: u64, name: str) -> i64 { whole(r.cell(row, name)) }
+
+pub fn Rows.string(r: Rows, row: u64, name: str) -> str { string(r.cell(row, name)) }
+
+/// Adds every cell of a row to an open JSON object, under its column's name.
+pub fn Rows.write(r: Rows, row: u64, mut w: nea.json.Writer) {
+    for i in 0..r.set.columns.len() { w.value(r.set.columns[i].name, r.set.rows[row].vals[i]) }
+}
+
+/// What can be trusted about a stored recording. Older imports counted disconnected minutes as
+/// leaks, and could not tell a night without events from one whose event log was missing.
+@derive(Copy)
+pub struct Trust {
+    pub needs_ble_refresh: bool
+    pub needs_log_check: bool
+    pub has_ahi: bool
+    pub has_large_leak: bool
+}
+
+fn truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false
+        .Bool { value } => value
+        .Number { .. } => (v.as_f64() ?? 0.0) != 0.0
+        _ => v.len() > 0
+    }
+}
+
+pub fn Rows.trust(r: Rows, row: u64) -> Trust {
+    let parsed = std.json.Value.parse(r.string(row, "raw_metadata_json")) ?? std.json.Value.Null
+    let source = r.string(row, "source_type")
+    let has_waveforms = r.whole(row, "has_waveforms") != 0
+    let stats: Option<i64> = if parsed.get_view("stats_version") is .Some(v) { v.as_i64() } else { .None }
+    let old_leaks = source == "ble" && has_waveforms && (stats ?? 0) != STATS_VERSION
+
+    let told = parsed.get_view("has_ahi")
+    let counted = r.whole(row, "oa_count") + r.whole(row, "ca_count") + r.whole(row, "hypopnea_count")
+    let unverified = (source == "sd_card" || source == "ezshare") && told is .None &&
+        (r.number(row, "ahi") ?? 0.0) == 0.0 && counted == 0
+    let has_ahi = (r.number(row, "usage_seconds") ?? 0.0) > 0.0
+    if told is .Some(v) { has_ahi = has_ahi && truthy(v) }
+    if source == "ble" && !has_waveforms && parsed.is_object() && parsed.len() > 0 {
+        if parsed.get_view("ahi") is .Some(v) { has_ahi = has_ahi && !v.is_null() } else { has_ahi = false }
+    }
+    let pct = r.number(row, "large_leak_pct") ?? 0.0
+    let marked = false
+    if parsed.get_view("has_large_leak") is .Some(v) { marked = truthy(v) }
+    let measured = has_waveforms && !r.cell(row, "leak_unintentional_p95").is_null()
+    Trust {
+        needs_ble_refresh: old_leaks,
+        needs_log_check: unverified,
+        has_ahi: has_ahi && !unverified,
+        has_large_leak: !old_leaks && pct >= 0.0 && pct <= 100.0 && (pct > 0.0 || marked || measured),
+    }
+}
+
+fn is_leak(name: str) -> bool { name.starts_with("leak_total_") || name.starts_with("leak_unintentional_") }
+
+/// A figure with the ones that can't be trusted left out.
+pub fn Rows.trusted(r: Rows, row: u64, trust: Trust, name: str) -> Option<f64> {
+    if trust.needs_ble_refresh {
+        if is_leak(name) { return .None }
+        if name.starts_with("large_leak_") { return .Some(0.0) }
+    }
+    r.number(row, name)
+}
+
+/// Adds a recording to an open JSON object the way every reader sees it.
+pub fn Rows.write_trusted(r: Rows, row: u64, trust: Trust, mut w: nea.json.Writer) {
+    for i in 0..r.set.columns.len() {
+        let name = r.set.columns[i].name.clone()
+        if trust.needs_ble_refresh && is_leak(name) { w.null(name) }
+        else if trust.needs_ble_refresh && name.starts_with("large_leak_") { w.real(name, 0.0) }
+        else { w.value(name, r.set.rows[row].vals[i]) }
+    }
+    w.bool("needs_ble_refresh", trust.needs_ble_refresh)
+    w.bool("needs_log_check", trust.needs_log_check)
+    w.bool("has_ahi", trust.has_ahi)
+    w.bool("has_large_leak", trust.has_large_leak)
+}
+
+/// Report averages an older version stored as a night; they are not nights.
+pub struct Averages { ids: std.Set<i64>, checksums: std.Set<str> }
+
+pub fn averages(mut db: bsqlite.Database) -> Averages needs { std.sys.Fs } fails { Failure } {
+    let found = query(mut db, "SELECT legacy_session_id, checksum FROM period_summaries", [])?
+    let a = Averages { ids: std.Set.new(), checksums: std.Set.new() }
+    for r in found.rows {
+        if r.vals[0].as_i64() is .Some(id) { let _ = a.ids.insert(id) }
+        let _ = a.checksums.insert(string(r.vals[1]))
+    }
+    a
+}
+
+/// Whether a stored recording is a night, not a period's averages.
+pub fn Averages.leaves(a: Averages, r: Rows, row: u64) -> bool {
+    if r.string(row, "source_type") != "access_lite" { return true }
+    !a.ids.contains(r.whole(row, "id")) && !a.checksums.contains(r.string(row, "content_checksum"))
+}
+
+fn marks(n: u64) -> str {
+    let out = "?"
+    for _ in 1..n { out.push(",?") }
+    out
+}
+
+fn is_card(source: str) -> bool { source == "sd_card" || source == "ezshare" }
+
+/// The recordings that make up one night. The SD card wins over Bluetooth, which wins over an
+/// imported summary; of two devices or two summaries, the latest import wins.
+fn choose(r: Rows, night: [u64]) -> Vec<u64> {
+    let picked = [i for i in night if is_card(r.string(i, "source_type")) && r.whole(i, "has_waveforms") != 0]
+    if picked.len() == 0 { picked = [i for i in night if r.string(i, "source_type") == "ble" && r.whole(i, "has_waveforms") == 1] }
+    if picked.len() == 0 { return [newest(r, night)] }
+    let device = r.whole(newest(r, picked), "device_id")
+    [i for i in picked if r.whole(i, "device_id") == device]
+}
+
+fn newest(r: Rows, among: [u64]) -> u64 {
+    let best = among[0]
+    for i in among {
+        let here = r.string(i, "updated_at")
+        let there = r.string(best, "updated_at")
+        if here > there || (here == there && r.whole(i, "id") > r.whole(best, "id")) { best = i }
+    }
+    best
+}
+
+const RATES: [str; 8] = ["ahi", "ahi_no_ch", "oahi", "cahi", "oa_index", "ca_index", "h_index", "rera_index"]
+
+/// Works out the nights again from the stored recordings: all of them, or only `dates`.
+pub fn rebuild_nights(mut db: bsqlite.Database, dates: Option<Vec<str>>) needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let where_ = ""
+    let params: Vec<bsqlite.OwnedVal> = []
+    if dates is .Some(list) {
+        if list.len() == 0 { return }
+        params = [text(d) for d in list]
+        where_ = "WHERE sleep_date IN (${marks(list.len())})"
+    }
+    run(mut db, "DELETE FROM daily_summaries $where_", params)?
+    let r = Rows.of(query(mut db, "SELECT * FROM sessions $where_ ORDER BY sleep_date, start_time_ms, id", params)?)
+    let other = averages(mut db)?
+    let nights = [i for i in 0..r.len() if other.leaves(r, i)]
+    let from: u64 = 0
+    while from < nights.len() {
+        let date = r.string(nights[from], "sleep_date")
+        let to = from + 1
+        while to < nights.len() && r.string(nights[to], "sleep_date") == date { to += 1 }
+        store_night(mut db, r, date, choose(r, nights[from..to]))?
+        from = to
+    }
+}
+
+fn total(r: Rows, active: [u64], name: str) -> f64 {
+    let sum = 0.0
+    for i in active { sum += r.number(i, name) ?? 0.0 }
+    sum
+}
+
+fn count(r: Rows, active: [u64], name: str) -> i64 {
+    let sum: i64 = 0
+    for i in active { sum += r.whole(i, name) }
+    sum
+}
+
+/// A figure's average over a night's recordings, weighted by the hours each one covers.
+fn average(r: Rows, active: [u64], trust: [Trust], name: str) -> bsqlite.OwnedVal {
+    let sum = 0.0
+    let weight = 0.0
+    for k in 0..active.len() {
+        let used = r.number(active[k], "usage_seconds") ?? 0.0
+        if r.trusted(active[k], trust[k], name) is .Some(v) && used > 0.0 {
+            sum += v * used
+            weight += used
+        }
+    }
+    if weight > 0.0 { real(sum / weight) } else { .Null }
+}
+
+fn store_night(mut db: bsqlite.Database, r: Rows, date: str, active: Vec<u64>) needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let trust = [r.trust(i) for i in active]
+    let last = active[active.len() - 1]
+    let hours = total(r, active, "usage_seconds") / 3600.0
+    let oa = count(r, active, "oa_count")
+    let ca = count(r, active, "ca_count")
+    let oh = count(r, active, "oh_count")
+    let ch = count(r, active, "ch_count")
+    let hypopneas = std.num.max(count(r, active, "hypopnea_count"), oh + ch)
+    let rera = count(r, active, "rera_count")
+    let has_waveforms = active.view_of().any({ i => r.whole(i, "has_waveforms") != 0 })
+
+    let rates: Vec<f64> = []
+    if hours > 0.0 && has_waveforms {
+        let without_ch = oa + ca + if oh + ch > 0 { oh } else { count(r, active, "hypopnea_count") }
+        for n in [oa + ca + hypopneas, without_ch, oa + oh, ca + ch, oa, ca, hypopneas, rera] { rates.push(n.to_f64() / hours) }
+    } else {
+        // A summary's own rates stand. Its rounded or partial counts can't give the total back.
+        for name in RATES { rates.push(r.number(last, name) ?? 0.0) }
+    }
+
+    let longest = active[0]
+    for i in active { if (r.number(i, "usage_seconds") ?? 0.0) > (r.number(longest, "usage_seconds") ?? 0.0) { longest = i } }
+
+    let lowest: Option<f64> = .None
+    let highest: Option<f64> = .None
+    for i in active {
+        if r.number(i, "pressure_min") is .Some(v) { if v < (lowest ?? v + 1.0) { lowest = .Some(v) } }
+        if r.number(i, "pressure_max") is .Some(v) { if v > (highest ?? v - 1.0) { highest = .Some(v) } }
+    }
+    let leaking = 0.0
+    let measured = 0.0
+    for k in 0..active.len() {
+        if !trust[k].has_large_leak { continue }
+        let used = r.number(active[k], "usage_seconds") ?? 0.0
+        leaking += (r.number(active[k], "large_leak_pct") ?? 0.0) * used
+        measured += used
+    }
+
+    let row: Vec<bsqlite.OwnedVal> = [
+        text(date), int(active.len().to_i64()), bsqlite.OwnedVal.bool(has_waveforms), text(r.string(last, "source_type")),
+        real(hours), real(nea.num.round(total(r, active, "span_seconds") / 3600.0, 4)), bsqlite.OwnedVal.bool(hours >= 4.0),
+        int(oa), int(ca), int(oh), int(ch), int(hypopneas), int(rera), int(count(r, active, "snore_count")), int(count(r, active, "fl_count")),
+    ]
+    for x in rates { row.push(real(nea.num.round(x, 3))) }
+    row.push(real_opt(lowest))
+    row.push(average(r, active, trust, "pressure_median"))
+    row.push(average(r, active, trust, "pressure_p95"))
+    row.push(real_opt(highest))
+    for name in ["epap_median", "ipap_median", "leak_total_median", "leak_total_p95", "leak_unintentional_median", "leak_unintentional_p95"] {
+        row.push(average(r, active, trust, name))
+    }
+    row.push(real(nea.num.round(if measured > 0.0 { leaking / measured } else { 0.0 }, 2)))
+    for name in ["therapy_mode", "min_pressure", "max_pressure", "humidifier_level", "comfort_level"] {
+        row.push(r.cell(longest, name).to_owned())
+    }
+    run(
+        mut db,
+        r#"INSERT OR REPLACE INTO daily_summaries (
+               sleep_date, session_count, has_waveforms, primary_source, usage_hours, span_hours, is_compliant,
+               oa_count, ca_count, oh_count, ch_count, hypopnea_count, rera_count, snore_count, fl_count,
+               ahi, ahi_no_ch, oahi, cahi, oa_index, ca_index, h_index, rera_index,
+               pressure_min, pressure_median, pressure_p95, pressure_max, epap_median, ipap_median,
+               leak_total_median, leak_total_p95, leak_unintentional_median, leak_unintentional_p95, large_leak_pct,
+               therapy_mode, min_pressure_setting, max_pressure_setting, humidifier_level, comfort_level, updated_at)
+           VALUES (?,?,?,?,?,?,?, ?,?,?,?,?,?,?,?, ?,?,?,?,?,?,?,?, ?,?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,?, CURRENT_TIMESTAMP)"#,
+        row,
+    )?
+    for k in 0..active.len() {
+        run(
+            mut db,
+            "INSERT INTO daily_session_links (session_id, sleep_date, has_large_leak, has_ahi) VALUES (?, ?, ?, ?)",
+            [int(r.whole(active[k], "id")), text(date), bsqlite.OwnedVal.bool(trust[k].has_large_leak), bsqlite.OwnedVal.bool(trust[k].has_ahi)],
+        )?
+    }
+}
+
+test "a new database has the Python version's tables and opens again" {
+    provide { std.sys.Host } {
+        let path = "/tmp/nea-db-test-${std.sys.Clock.now()}.sqlite"
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let tables = with(path) { mut db => whole(query(mut db, "SELECT COUNT(*) FROM daily_summaries", [])?.rows[0].vals[0]) }?
+        assert tables == 0
+        assert with(path) { mut db => whole(query(mut db, "SELECT version FROM schema_version", [])?.rows[0].vals[0]) }? == 2
+    }
+}

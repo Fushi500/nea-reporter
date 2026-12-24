@@ -10,6 +10,9 @@ pub struct Options {
     sample: str = ""
     port: u16 = 8765
     no_archive: bool = false
+    address: str = ""
+    max_sessions: u64 = 100
+    full: bool = false
 }
 
 fn read_options() -> Options needs { std.sys.Env } fails { nea.db.Failure } {
@@ -19,6 +22,7 @@ fn read_options() -> Options needs { std.sys.Env } fails { nea.db.Failure } {
         i += 1
         if !word.starts_with("--") { o.words.push(word); continue }
         if word == "--no-archive" { o.no_archive = true; continue }
+        if word == "--full" { o.full = true; continue }
         let .Some(value) = std.sys.Env.arg(i) else { fail .Said { why: "$word needs a value." } }
         i += 1
         match word {
@@ -26,6 +30,8 @@ fn read_options() -> Options needs { std.sys.Env } fails { nea.db.Failure } {
             "--raw-dir" => o.raw_dir = value
             "--sample" => o.sample = value
             "--port" => o.port = std.num.parse_u16(value) catch { _ => fail .Said { why: "--port needs a number." } }
+            "--address" => o.address = value
+            "--max-sessions" => o.max_sessions = std.num.parse_u64(value) catch { _ => fail .Said { why: "--max-sessions needs a number." } }
             _ => fail .Said { why: "Unknown option $word." }
         }
     }
@@ -91,7 +97,25 @@ fn serve(o: Options) needs { std.sys.Host } fails { nea.db.Failure } {
     } catch { _ => fail .Said { why: "Could not open $at. Is Néa Reporter already running?" } }
 }
 
-fn run() needs { std.sys.Host, std.tasks.Tasks } fails { nea.db.Failure } {
+/// Reads the device. Only a Mac has the Bluetooth part, and macOS gives it only to a program
+/// started on the Mac itself.
+fn sync(o: Options) needs { nea.Radio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { nea.db.Failure } {
+    if std.os.target() is .MacOs {
+        if std.sys.Env.var_non_empty("SSH_CONNECTION") is .Some(_) { fail .Said { why: nea.sync.explain("not authorized") } }
+        let wanted = nea.sync.Wanted {
+            db: o.db.clone(),
+            raw_dir: if o.no_archive { .None } else { .Some(o.raw_dir.clone()) },
+            address: o.address.clone(),
+            max_sessions: o.max_sessions,
+            full: o.full,
+        }
+        let _ = nea.sync.run(wanted)?
+    } else {
+        fail .Said { why: "Bluetooth sync runs on the Mac. Start `nea sync` there, then bring its archive here with `nea import FILE`." }
+    }
+}
+
+fn run() needs { nea.Radio, std.sys.Host, std.tasks.Tasks } fails { nea.db.Failure } {
     let o = read_options()?
     let verb = if o.words.len() > 0 { o.words[0].clone() } else { "open" }
     match verb {
@@ -102,12 +126,13 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { nea.db.Failure } {
         }
         // What the program reads in a PDF, for a report whose figures it doesn't find.
         "report-text" if o.words.len() > 1 => say(nea.pdftext.extract(std.sys.Fs.read(o.words[1]) catch { _ => fail .Said { why: "Could not read ${o.words[1]}." } })?)
+        "sync" => sync(o)?
         _ => fail .Said { why: "Unknown command $verb." }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, nea_mac.Apple, nea.MacRadio(std.sync.Shared.new_mutex<nea_mac.Central>(nea_mac.Central.new())) } {
         try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln(nea.db.failure_text(e)); 1 } }
     }
 }

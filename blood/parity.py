@@ -2,11 +2,12 @@
 """Runs the Python version and the Blood version on the same generated input and compares every
 stored value and every answer. Python, because it has to call the Python version itself.
 
-    ../ingest/.venv/bin/python parity.py [ble] [reports] [card] [api] [csv]
+    ../ingest/.venv/bin/python parity.py [opcodes] [ble] [sync] [card] [api] [reports]
 """
 
 import json
 import os
+import re
 import sqlite3
 import struct
 import shutil
@@ -92,11 +93,12 @@ def blood(*args):
     return done.stdout
 
 
-def compare_databases(py, bl, what):
+def compare_databases(py, bl, what, aloud=True):
     a, b = tables(py), tables(bl)
     for name in TABLES:
         same(a[name], b[name], f"{what}: {name}")
-    print(f"{what}: " + ", ".join(f"{len(a[n])} {n}" for n in ("sessions", "daily_summaries", "respiratory_events", "waveform_chunks")))
+    if aloud:
+        print(f"{what}: " + ", ".join(f"{len(a[n])} {n}" for n in ("sessions", "daily_summaries", "respiratory_events", "waveform_chunks")))
 
 
 def ble_archive(path, count, minutes, seed):
@@ -125,7 +127,16 @@ def ble_archive(path, count, minutes, seed):
             struct.pack_into("<III", b, 26, 0, 0, 0)
         b[2] = sum(b[3:]) & 0xFF
         items.append({"raw_hex": bytes(b).hex(), "start_ptr": f"0x{start:08x}", "end_ptr": f"0x{end:08x}"})
-    path.write_text(json.dumps({"device": {"ble_name": "1265R00000001BLE", "serial": "1265R00000001", "firmware": "VER :A010600"}, "sessions": items}))
+    path.write_text(json.dumps({"device": {"ble_name": "1265R00000001BLE", "serial": "1265R00000001", "firmware": "VER :A010600", "settings": {"status": 1, "clock_display": "22:00", "ramp_minutes": 99}}, "sessions": items}))
+
+
+def check_opcodes(tmp):
+    """The device is medical: Blood may send exactly the read commands Python may, no others."""
+    found = re.findall(r'READ_OPCODES: str = "(.*)"', (HERE / "app/src/protocol.blood").read_text())
+    python = "".join(sorted(map(chr, sefam_ble.ALLOWED_READ_OPCODES)))
+    if [sorted(x) for x in found] != [sorted(python)]:
+        problems.append(f"allowed device commands: {python!r} in Python, {found} in Blood")
+    print(f"Allowed device commands: {len(python)}")
 
 
 def check_ble(tmp):
@@ -269,7 +280,17 @@ def check_reports(tmp):
     parity_reports.check(tmp, NEA, same, compare_databases)
 
 
-CHECKS = {"ble": check_ble, "card": check_card, "api": check_api, "reports": check_reports}
+def check_sync(tmp):
+    import pretend_nea
+
+    def compare(py, bl, what):
+        compare_databases(py, bl, what, False)
+        same(*([json.loads(x.read_text()) for x in sorted((db.with_suffix("") / "ble").glob("*.json"))] for db in (py, bl)), f"{what}: archive")
+
+    pretend_nea.check(HERE / "build" / "nea-sync-check", tmp, problems, compare)
+
+
+CHECKS = {"opcodes": check_opcodes, "ble": check_ble, "sync": check_sync, "card": check_card, "api": check_api, "reports": check_reports}
 
 if __name__ == "__main__":
     base = HERE.parent / "data" / "bench"

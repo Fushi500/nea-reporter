@@ -192,6 +192,7 @@ fn store_all(mut db: bsqlite.Database, d: Device, sessions: [nea.session.Session
     )?
 
     let known = known_sessions(mut db, device)?
+    let device_settings = std.json.Value.parse(d.settings) ?? std.json.Value.Null
     for s in sessions {
         let before = known.get_view(s.key())
         if before is .Some(k) {
@@ -205,7 +206,7 @@ fn store_all(mut db: bsqlite.Database, d: Device, sessions: [nea.session.Session
             nea.db.run(mut db, "DELETE FROM sessions WHERE id = ?", [nea.db.int(k.id)])?
             sum.updated += 1
         } else { sum.added += 1 }
-        store_session(mut db, device, s)?
+        store_session(mut db, device, s, device_settings)?
         note_date(mut sum.dates, s.sleep_date())
     }
     std.slice.sort(mut sum.dates.view_of_mut())
@@ -233,7 +234,21 @@ fn rounded(xs: Option<nea.num.Spread>) -> [bsqlite.OwnedVal; 5] {
         nea.db.real(nea.num.round(s.p95, 2)), nea.db.real(nea.num.round(s.max, 2))]
 }
 
-fn store_session(mut db: bsqlite.Database, device: i64, s: nea.session.Session) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+/// The recording's own settings, and those only the device itself reported.
+fn settings_with(own: nea.session.Settings, device_settings: std.json.Value) -> str {
+    let w = nea.json.Writer.new()
+    own.write(mut w)
+    let all = w.to_str()
+    let known = std.json.Value.parse(all) ?? std.json.Value.Null
+    let .Object { keys, values } = device_settings else { return all }
+    let more = nea.json.Writer.new()
+    more.open()
+    for i in 0..keys.len() { if known.get_view(keys[i]) is .None { more.raw(keys[i], values[i].encode()) } }
+    let extra = more.to_str()
+    if extra.len() > 1 { "${all[..all.len() - 1]},${extra[1..]}}" } else { all }
+}
+
+fn store_session(mut db: bsqlite.Database, device: i64, s: nea.session.Session, device_settings: std.json.Value) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
     let oa: i64 = 0
     let ca: i64 = 0
     let oh: i64 = 0
@@ -287,8 +302,7 @@ fn store_session(mut db: bsqlite.Database, device: i64, s: nea.session.Session) 
     meta.int("rcs_minutes", periodic)
     meta.real_opt("uaw_tendency_median", typical_airway)
     meta.int("heated_tube_level", s.settings.heated_tube)
-    meta.key("ble_settings")
-    s.settings.write(mut meta)
+    meta.raw("ble_settings", settings_with(s.settings, device_settings))
     meta.close()
 
     let row: Vec<bsqlite.OwnedVal> = [

@@ -1,6 +1,6 @@
 /// The Néa's Bluetooth messages. The device is medical and this program only reads it, so
 /// `command` refuses every opcode outside `READ_OPCODES`. That list is the one in the Python
-/// version's `ALLOWED_READ_OPCODES`; `tests/opcodes.sh` compares the two files.
+/// version's `ALLOWED_READ_OPCODES`; `parity.py opcodes` compares the two files.
 namespace nea.protocol
 
 pub const SERVICE: str = "0000abf0-0000-1000-8000-00805f9b34fb"
@@ -88,7 +88,12 @@ pub enum Answer { Good, Refused, Damaged }
 pub fn check(frame: [u8]) -> Answer {
     if frame.len() < 7 || frame[0] != '@' { return .Damaged }
     if frame[4] > 250u8 { return .Refused }
-    if sum8(frame[..frame.len() - 1]) == frame[frame.len() - 1] { .Good } else { .Damaged }
+    if sum_holds(frame) { .Good } else { .Damaged }
+}
+
+/// Whether the frame's last byte is the sum of the others.
+pub fn sum_holds(frame: [u8]) -> bool {
+    frame.len() >= 7 && frame[0] == '@' && sum8(frame[..frame.len() - 1]) == frame[frame.len() - 1]
 }
 
 /// The text a frame carries between its opcode and `limit`, without padding.

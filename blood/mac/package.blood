@@ -1,0 +1,26 @@
+/// Apple's Bluetooth, for reading the Néa on a Mac. Its own package because only a package that
+/// declares C code may call it.
+Package {
+    name: "nea_mac"
+    caps: [.Clock]
+    test_caps: [.Stdio]
+    ffi: Ffi {
+        symbols: [
+            "objc_*", "sel_registerName", "class_addMethod", "class_addProtocol", "class_createInstance", "object_getIndexedIvars", "memcpy",
+            "dispatch_queue_create", "dispatch_release", "dispatch_sync_f",
+            "pipe", "poll", "read", "write", "close", "nea_mac_*",
+            "CBCentralManager", "CBManager", "CBUUID", "NSObject", "NSArray", "NSData", "NSString", "NSUUID",
+            "UTF8String", "UUIDString", "UUID", "UUIDWithString:", "alloc", "arrayWithObject:", "arrayByAddingObject:", "authorization",
+            "cancelPeripheralConnection:", "characteristics", "connectPeripheral:options:", "containsObject:", "count", "dataWithBytes:length:",
+            "description", "discoverCharacteristics:forService:", "discoverServices:", "getBytes:length:", "identifier",
+            "initWithDelegate:queue:", "initWithUUIDString:", "isEqual:", "length", "maximumWriteValueLengthForType:", "name",
+            "objectAtIndex:", "objectForKey:", "readValueForCharacteristic:", "retrievePeripheralsWithIdentifiers:",
+            "scanForPeripheralsWithServices:options:", "services", "setDelegate:", "setNotifyValue:forCharacteristic:", "state",
+            "stopScan", "stringWithUTF8String:", "value", "writeValue:forCharacteristic:type:",
+            // Only the tests' pretend Bluetooth uses these.
+            "class_getInstanceMethod", "method_getTypeEncoding", "dispatch_async_f", "CBMutable*", "NSDictionary", "NSError", "centralManager*", "peripheral:*",
+            "initWithType:*", "setCharacteristics:", "setValue:", "dictionaryWithObject:forKey:", "errorWithDomain:code:userInfo:",
+        ]
+        macos: Link { c_sources: ["src/info.m"], frameworks: ["Foundation", "CoreBluetooth"] }
+    }
+}

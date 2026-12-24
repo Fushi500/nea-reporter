@@ -1,0 +1,1134 @@
+/// Takes the text out of a PDF, with the same words, spaces and line breaks as pypdf, which the
+/// Python version uses: the report patterns depend on where lines end. The `pdf` package reads the
+/// file's objects; its own text reader stops at embedded fonts, which nearly every report has.
+///
+/// The steps follow pypdf 7.4 (_text_extractor.py, _cmap.py, generic/_font.py):
+/// Copyright (c) 2006, Mathieu Fenniak. Copyright (c) 2007, Ashish Kulkarni. All rights reserved.
+/// Redistribution and use in source and binary forms, with or without modification, are permitted
+/// provided that the following conditions are met: redistributions of source code must retain the
+/// above copyright notice, this list of conditions and the following disclaimer; redistributions in
+/// binary form must reproduce them in the documentation and/or other materials provided with the
+/// distribution; the name of the author may not be used to endorse or promote products derived from
+/// this software without specific prior written permission.
+/// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+/// IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+/// FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+/// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+/// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+/// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
+/// IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+/// OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+namespace nea.pdftext
+
+/// Decoded size one stream may reach.
+const MOST_BYTES: u64 = 75_000_000
+
+/// Forms drawn inside a report, in total.
+const MOST_FORMS: u64 = 5000
+
+fn damaged(e: pdf.Error) -> nea.db.Failure {
+    let why = pdf.format_pdf_error(e)
+    if why.contains("encrypted") {
+        return .Said { why: "This PDF is locked. Save a copy without a password or restrictions, then import that." }
+    }
+    .Said { why: "This PDF could not be read ($why)." }
+}
+
+// Objects ----------------------------------------------------------------------------------------
+
+/// The open file. Objects are read as they are asked for.
+struct File { doc: pdf.Doc, fonts: Vec<Font>, known: std.Map<pdf.ObjId, u64>, glyphs: std.Map<str, u32>, forms: u64 = 0 }
+
+/// A dictionary's value, with references followed. `.None` when missing or null.
+fn File.entry(mut f: File, data: [u8], dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { nea.db.Failure } {
+    let .Some(id) = pdf.dict_get(data, f.doc.arena, f.doc.objstm_pool.view_of(), dict, key) else { return .None }
+    let to = pdf.resolve_obj(data, mut f.doc, id) catch { e => fail damaged(e) }
+    if pdf.arena_get(f.doc.arena, to) is .Null { .None } else { .Some(to) }
+}
+
+fn File.item(mut f: File, data: [u8], id: pdf.ObjId) -> pdf.ObjId fails { nea.db.Failure } {
+    pdf.resolve_obj(data, mut f.doc, id) catch { e => fail damaged(e) }
+}
+
+fn File.items(f: File, id: Option<pdf.ObjId>) -> Vec<pdf.ObjId> {
+    let .Some(list) = id else { return [] }
+    let .Array { start, len } = pdf.arena_get(f.doc.arena, list) else { return [] }
+    f.doc.arena.items()[start.to_u64()..start.to_u64() + len.to_u64()].to_vec()
+}
+
+fn File.bytes(f: File, data: [u8], s: pdf.ByteSpan) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    pdf.push_span(mut out, data, f.doc.arena.pool(), f.doc.objstm_pool.view_of(), s)
+    out
+}
+
+fn File.number(f: File, data: [u8], id: Option<pdf.ObjId>) -> Option<f64> {
+    let .Some(at) = id else { return .None }
+    match pdf.arena_get(f.doc.arena, at) {
+        .Int(n) => .Some(n.to_f64())
+        .Real(s) => .Some(real(f.bytes(data, s)))
+        _ => .None
+    }
+}
+
+fn File.name(f: File, data: [u8], id: Option<pdf.ObjId>) -> str {
+    let .Some(at) = id else { return "" }
+    match pdf.arena_get(f.doc.arena, at) {
+        .Name(s) => std.text.from_utf8_lossy(f.bytes(data, s).view_of())
+        _ => ""
+    }
+}
+
+fn File.is_dict(f: File, id: pdf.ObjId) -> bool { pdf.arena_get(f.doc.arena, id) is .Dict { .. } | .Stream { .. } }
+
+fn real(digits: [u8]) -> f64 {
+    let s = std.text.from_utf8_lossy(digits)
+    if s.starts_with("+") { s = s[1..].clone() }
+    if s.starts_with(".") { s = "0$s" }
+    if s.starts_with("-.") { s = "-0${s[1..]}" }
+    if s.ends_with(".") { s.push("0") }
+    std.num.parse_f64(s) ?? 0.0
+}
+
+/// A stream's bytes with its compression undone.
+fn File.stream(mut f: File, data: [u8], id: pdf.ObjId) -> Vec<u8> fails { nea.db.Failure } {
+    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(f.doc.arena, id) else { return [] }
+    let raw = data[data_start..data_start + data_len]
+    let filter = f.entry(data, dict, "Filter")?
+    let names: Vec<str> = []
+    if f.name(data, filter).len() > 0 { names.push(f.name(data, filter)) }
+    for i in f.items(filter) { let at = f.item(data, i)?; names.push(f.name(data, .Some(at))) }
+    let known = names.view_of().all({ n => n == "FlateDecode" || n == "Fl" || n == "ASCIIHexDecode" || n == "AHx" })
+    if known || f.entry(data, dict, "DecodeParms")? is .Some(_) {
+        return pdf.decode_stream_with_dict(data, f.doc.arena, f.doc.objstm_pool.view_of(), dict, raw, MOST_BYTES) catch { e => fail damaged(e) }
+    }
+    let out = raw.to_vec()
+    for n in names {
+        out = match n {
+            "ASCII85Decode" | "A85" => ascii85(out)
+            "ASCIIHexDecode" | "AHx" => hex_bytes(out)
+            "RunLengthDecode" | "RL" => run_length(out)
+            "LZWDecode" | "LZW" => lzw(out)
+            "FlateDecode" | "Fl" => std.compress.deflate.inflate_zlib(out, std.compress.deflate.Options { max_out: MOST_BYTES }) catch {
+                _ => fail .Said { why: "This PDF could not be read (damaged compressed text)." }
+            }
+            _ => fail .Said { why: "This PDF could not be read (its text is stored as $n)." }
+        }
+    }
+    out
+}
+
+fn ascii85(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len() * 4 / 5 + 4)
+    let word: u64 = 0
+    let n: u64 = 0
+    for b in raw {
+        if b == '~' { break }
+        if b == 'z' && n == 0 { for _ in 0u64..4u64 { out.push(0u8) }; continue }
+        if b < '!' || b > 'u' { continue }
+        word = word * 85 + (b - 33u8).to_u64()
+        n += 1
+        if n == 5 {
+            for k in [24u64, 16u64, 8u64, 0u64] { out.push((word >> k & 255).to_u8()) }
+            word = 0
+            n = 0
+        }
+    }
+    if n > 1 {
+        for _ in n..5 { word = word * 85 + 84 }
+        for k in 0..n - 1 { out.push((word >> (24 - 8 * k) & 255).to_u8()) }
+    }
+    out
+}
+
+fn digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10u8 } else if b >= 'A' && b <= 'F' { b - 'A' + 10u8 } else { 255u8 }
+}
+
+/// Bytes from hexadecimal digits up to `>`; an odd last digit counts as followed by 0.
+fn hex_bytes(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: Option<u8> = .None
+    for b in raw {
+        if b == '>' { break }
+        let d = digit(b)
+        if d == 255u8 { continue }
+        if half is .Some(h) { out.push(h * 16u8 + d); half = .None } else { half = .Some(d) }
+    }
+    if half is .Some(h) { out.push(h * 16u8) }
+    out
+}
+
+fn run_length(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() && raw[i] != 128u8 && out.len() < MOST_BYTES {
+        let n = raw[i].to_u64()
+        i += 1
+        if n < 128 {
+            let to = std.num.min(i + n + 1, raw.len())
+            for b in raw[i..to] { out.push(b) }
+            i = to
+        } else if i < raw.len() {
+            for _ in 0..257 - n { out.push(raw[i]) }
+            i += 1
+        }
+    }
+    out
+}
+
+fn lzw(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Every code after 257 repeats a stretch of the output: where it starts and how long it is.
+    let start: Vec<u64> = []
+    let long: Vec<u64> = []
+    let bits: u64 = 0
+    let have: u64 = 0
+    let width: u64 = 9
+    let before: Option<(u64, u64)> = .None
+    for b in raw {
+        bits = (bits << 8 | b.to_u64()) & 0xFFFFFF
+        have += 8
+        if have < width { continue }
+        have -= width
+        let code = bits >> have & ((1u64 << width) - 1)
+        if code == 257 || out.len() > MOST_BYTES { break }
+        if code == 256 { start.clear(); long.clear(); width = 9; before = .None; continue }
+        let at = out.len()
+        if code < 256 { out.push(code.to_u8()) }
+        else if code - 258 < start.len() { let k = code - 258; for i in 0..long[k] { out.push(out[start[k] + i]) } }
+        else if before is .Some((s, n)) { for i in 0..n { out.push(out[s + i]) }; out.push(out[s]) }
+        else { break }
+        // A new code is the stretch before this one and this one's first byte.
+        if before is .Some((s, n)) { if start.len() < 3838 { start.push(s); long.push(n + 1) } }
+        before = .Some((at, out.len() - at))
+        // The width grows one code early, as PDF files are written.
+        let next = 258 + start.len() + 1
+        width = if next >= 2047 + 1 { 12 } else if next >= 1024 { 11 } else if next >= 512 { 10 } else { 9 }
+    }
+    out
+}
+
+// Fonts ------------------------------------------------------------------------------------------
+
+/// How one font's codes turn into text and how far each moves the pen, in thousandths of its size.
+struct Font {
+    /// Codes are two bytes, as in most embedded fonts.
+    wide: bool = false
+    /// What each one-byte code stands for when the font's own map doesn't say.
+    letters: Vec<str> = []
+    /// The font's own map from codes to text.
+    map: std.Map<u64, str>
+    widths: std.Map<u64, f64>
+    other_width: f64 = 500.0
+    space: u64 = 32
+    space_width: f64 = 250.0
+}
+
+/// A code of several characters. No single code equals it, but pypdf still counts it as a space.
+const JOINED: u64 = 1u64 << 40
+
+fn scalar(c: u32) -> str { std.text.from_scalar(if c < 0x110000u32 && (c < 0xD800u32 || c > 0xDFFFu32) { c } else { 0xFFFDu32 }) }
+
+fn hex_value(s: str) -> Option<u32> {
+    let n = std.num.parse_u64_radix(s, 16) ?? 0x110000
+    if n < 0x110000 { .Some(n.to_u32()) } else { .None }
+}
+
+/// 256 characters from one of the `code:character` tables.
+fn encoding(words: str) -> Vec<str> {
+    let out = [scalar(i.to_u32()) for i in 0u64..256u64]
+    let changed = nea.access_lite.table(words)
+    for code in changed.keys_view() { out[code.to_u64()] = scalar(hex_value(changed.get(code) ?? "") ?? 0xFFFDu32) }
+    out
+}
+
+fn named_encoding(name: str) -> Option<Vec<str>> {
+    match name {
+        "StandardEncoding" => .Some(encoding(nea.tables.STANDARD))
+        "WinAnsiEncoding" => .Some(encoding(nea.tables.WIN_ANSI))
+        "MacRomanEncoding" => .Some(encoding(nea.tables.MAC_ROMAN))
+        "PDFDocEncoding" => .Some(encoding(nea.tables.PDF_DOC))
+        "Symbol" => .Some(encoding(nea.tables.SYMBOL))
+        "ZapfDingbats" => .Some(encoding(nea.tables.DINGBATS))
+        _ => .None
+    }
+}
+
+/// The character a glyph name stands for, or the name itself.
+fn File.glyph(mut f: File, name: str) -> str {
+    if f.glyphs.len() == 0 {
+        for w in nea.tables.GLYPHS.split_whitespace() {
+            let at = w.find(":") ?? 0
+            let _ = f.glyphs.insert(w[..at].clone(), hex_value(w[at + 1..].clone()) ?? 0u32)
+        }
+    }
+    if f.glyphs.lookup(name) is .Some(c) { return scalar(c) }
+    let digits = if name.starts_with("uni") { name[3..].clone() } else if name.starts_with("u") { name[1..].clone() } else { "" }
+    if hex_value(digits) is .Some(c) { return scalar(c) }
+    "/$name"
+}
+
+/// The codes named in the readable first part of an embedded Type 1 font.
+fn File.built_in(mut f: File, data: [u8], font: pdf.ObjId, mut letters: Vec<str>) fails { nea.db.Failure } {
+    let .Some(about) = f.entry(data, font, "FontDescriptor")? else { return }
+    let .Some(file) = f.entry(data, about, "FontFile")? else { return }
+    let program = f.stream(data, file)?
+    let text = std.text.from_utf8_lossy(program)
+    let clear = text.split("eexec\n")[0].split("/Encoding")
+    if clear.len() < 2 { return }
+    for line in clear[1].replace("\r", "\n").split("\n") {
+        if !line.starts_with("dup") { continue }
+        let words = line.replace("/", " /").split_whitespace()
+        if words.len() < 4 || words[3] != "put" { continue }
+        let code = std.num.parse_u64(words[1]) ?? 256
+        if code > 255 || !words[2].starts_with("/") { continue }
+        let c = f.glyph(words[2][1..].clone())
+        if !c.starts_with("/") || c.len() == 1 { letters[code] = c }
+    }
+}
+
+/// What the font's one-byte codes stand for; empty when codes are two bytes.
+fn File.letters(mut f: File, data: [u8], font: pdf.ObjId) -> Vec<str> fails { nea.db.Failure } {
+    let stated = f.entry(data, font, "Encoding")?
+    let kind = f.name(data, f.entry(data, font, "Subtype")?)
+    let base: Option<str> = .None
+    let differences: Option<pdf.ObjId> = .None
+    let is_dict = false
+    if stated is .Some(e) {
+        is_dict = f.is_dict(e)
+        if is_dict {
+            if f.entry(data, e, "BaseEncoding")? is .Some(b) { base = .Some(f.name(data, .Some(b))) }
+            differences = f.entry(data, e, "Differences")?
+        }
+    }
+    let own = kind == "Type1" && (stated is .None || (is_dict && base is .None))
+    let letters: Vec<str> = []
+    if stated is .None || (is_dict && base is .None && differences is .None) {
+        letters = named_encoding(f.name(data, f.entry(data, font, "BaseFont")?)) ?? encoding(nea.tables.STANDARD)
+        if own { f.built_in(data, font, mut letters)? }
+        return letters
+    }
+    if !is_dict {
+        let name = f.name(data, stated)
+        if named_encoding(name) is .Some(found) { return found }
+        for part in ["EUC-", "GBK", "ETen", "RKSJ"] {
+            if name.contains(part) { fail .Said { why: "This PDF could not be read (it uses the Chinese or Japanese encoding $name)." } }
+        }
+        if kind == "Type0" || name.contains("-UCS2-") || name.contains("-UTF16-") || name.starts_with("Identity-") { return [] }
+        return encoding(nea.tables.STANDARD)
+    }
+    letters = named_encoding(base ?? "") ?? encoding(nea.tables.STANDARD)
+    if own && differences is .Some(_) { f.built_in(data, font, mut letters)? }
+    let code: u64 = 0
+    for i in f.items(differences) {
+        let at = f.item(data, i)?
+        match pdf.arena_get(f.doc.arena, at) {
+            .Int(n) => code = if n >= 0 { n.to_u64() } else { 256 }
+            .Name(_) => {
+                if code < 256 { let name = f.name(data, .Some(at)); letters[code] = f.glyph(name) }
+                code += 1
+            }
+            _ => {}
+        }
+    }
+    letters
+}
+
+/// UTF-16 text; characters outside Unicode become U+FFFD. `.None` for half a character.
+fn wide_text(b: [u8]) -> Option<str> {
+    if b.len() % 2 == 1 { return .None }
+    let out = ""
+    for c in wide_codes(b) { out.push(scalar(c.to_u32())) }
+    .Some(out)
+}
+
+/// Two-byte codes, with the two halves of a character beyond U+FFFF joined.
+fn wide_codes(b: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(b.len() / 2)
+    let i: u64 = 0
+    let odd = b.len() % 2 == 1
+    while i + 1 < b.len() {
+        let c = b[i].to_u64() * 256 + b[i + 1].to_u64()
+        i += 2
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < b.len() {
+            let low = b[i].to_u64() * 256 + b[i + 1].to_u64()
+            if low >= 0xDC00 && low < 0xE000 { out.push(0x10000 + (c - 0xD800) * 1024 + low - 0xDC00); i += 2; continue }
+        }
+        out.push(if odd && c >= 0xD800 && c < 0xE000 { 0xFFFD } else { c })
+    }
+    if odd { out.push(0xFFFD) }
+    out
+}
+
+/// Hexadecimal digits as bytes; `.None` unless every character is a digit and they pair up.
+fn exact_hex(s: str) -> Option<Vec<u8>> {
+    let b: [u8] = s
+    if b.len() % 2 == 1 || !b.all({ c => digit(c) != 255u8 }) { return .None }
+    .Some(hex_bytes(b))
+}
+
+/// The map key of a code written in `size` bytes, as pypdf reads it.
+fn map_key(code: [u8], size: u64) -> Option<u64> {
+    if size == 1 { return .Some(if code.len() == 1 { code[0].to_u64() } else { JOINED + number_of(code) }) }
+    if code.len() % 2 == 1 { return .None }
+    let c = wide_codes(code)
+    .Some(if c.len() == 1 { c[0] } else { JOINED + number_of(code) })
+}
+
+fn number_of(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for x in b { n = (n & 0xFFFFFFFF) * 256 + x.to_u64() }
+    n % JOINED
+}
+
+fn bytes_of(n: u64, size: u64) -> Vec<u8> { [(n >> (8 * (size - 1 - k)) & 255).to_u8() for k in 0..size] }
+
+/// A font's own map from codes to text, and the one-byte codes it covers.
+struct Named { map: std.Map<u64, str>, single: Vec<u64> = [], size: u64 = 0, open: Option<u64> = .None }
+
+fn Named.add(mut m: Named, code: u64, text: str) -> bool {
+    let .Some(key) = map_key(bytes_of(code, m.size), m.size) else { return false }
+    let _ = m.map.insert(key, text.clone())
+    if code < 256 { m.single.push(code) }
+    true
+}
+
+/// Destinations for consecutive codes. Whether the list was closed; stops at a broken one.
+fn Named.list(mut m: Named, words: [str], start: u64) {
+    let code = start
+    for w in words {
+        if w == "]" { m.open = .None; return }
+        let .Some(raw) = exact_hex(w) else { return }
+        let .Some(text) = wide_text(raw) else { return }
+        if !m.add(code, text) { return }
+        code += 1
+    }
+    m.open = .Some(code)
+}
+
+fn Named.range(mut m: Named, words: [str]) {
+    if m.open is .Some(code) { m.list(words, code); return }
+    if words.len() < 2 { return }
+    let .Some(first) = hex_number(words[0]) else { return }
+    let .Some(last) = hex_number(words[1]) else { return }
+    m.size = (std.num.max(words[0].len(), words[1].len()) + 1) / 2
+    if words.len() < 3 { return }
+    if words[2] == "[" { m.list(words[3..], first); return }
+    let to = words[2].clone()
+    while to.len() < 4 { to = "0$to" }
+    let .Some(raw) = exact_hex(to) else { return }
+    if last >= first && last - first > 100_000 { return }
+    for code in first..std.num.max(last + 1, first) {
+        let .Some(text) = wide_text(raw) else { return }
+        if !m.add(code, text) { return }
+        let k = raw.len()
+        while k > 0 {
+            k -= 1
+            if raw[k] < 255u8 { raw[k] += 1u8; break }
+            raw[k] = 0u8
+        }
+    }
+}
+
+fn hex_number(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 16 { return .None }
+    let n: u64 = std.num.parse_u64_radix(s, 16) catch { _ => return .None }
+    .Some(n)
+}
+
+fn Named.pairs(mut m: Named, words: [str]) {
+    if words.len() == 0 { return }
+    m.size = words[0].len() / 2
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        let text = ""
+        // A lone point stands for an empty text here.
+        if exact_hex(words[i + 1]) is .Some(raw) {
+            if raw.len() < 2 { for b in raw { text.push(scalar(b.to_u32())) } }
+            else { let .Some(t) = wide_text(raw) else { return }; text = t }
+        }
+        let .Some(code) = exact_hex(words[i]) else { return }
+        let .Some(key) = map_key(code, m.size) else { return }
+        let _ = m.map.insert(key, text)
+        if number_of(code) < 256 { m.single.push(number_of(code)) }
+        i += 2
+    }
+}
+
+/// Reads a font's /ToUnicode program, whose lines may be broken or run together.
+fn read_map(program: str) -> Named {
+    let s = program.trim()
+    for w in ["beginbfchar", "endbfchar", "beginbfrange", "endbfrange"] { s = s.replace(w, "\n$w\n") }
+    let parts = s.replace("<<", "\n{\n").replace(">>", "\n}\n").split("<")
+    let out = ""
+    for p in parts {
+        if out.len() > 0 { out.push(" ") }
+        let end = p.find(">") ?? p.len()
+        if end == p.len() { out.push(p); continue }
+        if end == 0 { out.push(".") } else { let word = p[..end].clone(); out.push(word.replace(" ", "")) }
+        out.push(" ")
+        out.push(p[end + 1..])
+    }
+    let m = Named { map: std.Map.new() }
+    let ranges = false
+    let pairs = false
+    for raw in out.replace("[", " [ ").replace("]", " ]\n ").replace("\r", "\n").replace("\t", " ").split("\n") {
+        let line = raw.trim()
+        if line.len() == 0 || line.starts_with("%") { continue }
+        if line.contains("beginbfrange") { ranges = true }
+        else if line.contains("endbfrange") { ranges = false }
+        else if line.contains("beginbfchar") { pairs = true }
+        else if line.contains("endbfchar") { pairs = false }
+        else if ranges { m.range(line.split_whitespace()) }
+        else if pairs { m.pairs(line.split_whitespace()) }
+    }
+    m
+}
+
+/// Widths of the fonts every reader has built in, by the character's code point.
+fn built_in_widths(name: str) -> Option<(std.Map<u32, f64>, bool)> {
+    let out: std.Map<u32, f64> = std.Map.new()
+    if name == "Symbol" || name == "ZapfDingbats" {
+        let t = nea.access_lite.table(if name == "Symbol" { nea.tables.SYMBOL_WIDTHS } else { nea.tables.DINGBATS_WIDTHS })
+        for c in t.keys_view() { let _ = out.insert(c, std.num.parse_f64(t.get(c) ?? "0") ?? 0.0) }
+        return .Some((out, false))
+    }
+    let characters = nea.tables.TEXT_CHARACTERS.split_whitespace()
+    let is_fixed = false
+    let widths = match name {
+        "Helvetica" | "Helvetica-Oblique" | "Arial" | "Arial,Italic" => nea.tables.HELVETICA.split_whitespace()
+        "Helvetica-Bold" | "Helvetica-BoldOblique" | "Arial,Bold" | "Arial,BoldItalic" => nea.tables.HELVETICA_BOLD.split_whitespace()
+        "Times-Roman" | "TimesNewRoman" => nea.tables.TIMES.split_whitespace()
+        "Times-Bold" | "TimesNewRoman,Bold" => nea.tables.TIMES_BOLD.split_whitespace()
+        "Times-Italic" | "TimesNewRoman,Italic" => nea.tables.TIMES_ITALIC.split_whitespace()
+        "Times-BoldItalic" | "TimesNewRoman,BoldItalic" => nea.tables.TIMES_BOLD_ITALIC.split_whitespace()
+        "Courier" | "Courier-Bold" | "Courier-Oblique" | "Courier-BoldOblique" | "CourierNew" | "CourierNew,Bold" | "CourierNew,Italic" | "CourierNew,BoldItalic" => {
+            is_fixed = true
+            ["600" for _ in characters]
+        }
+        _ => return .None
+    }
+    for i in 0..characters.len() {
+        let _ = out.insert(hex_value(characters[i]) ?? 0u32, std.num.parse_f64(widths[i]) ?? 0.0)
+    }
+    .Some((out, is_fixed))
+}
+
+fn File.simple_widths(mut f: File, data: [u8], font: pdf.ObjId, kind: str, letters: [str], mut font_out: Font, mut is_fixed: bool) fails { nea.db.Failure } {
+    let scale: Option<f64> = .None
+    if kind == "Type3" {
+        // Its widths are in the font's own units, which its matrix turns into text units.
+        let first = f.items(f.entry(data, font, "FontMatrix")?)
+        let x = 0.001
+        if first.len() == 6 { let at = f.item(data, first[0])?; x = f.number(data, .Some(at)) ?? 0.001 }
+        scale = .Some(if x != 0.0 { x.abs() * 1000.0 } else { 1.0 })
+    }
+    if f.entry(data, font, "Widths")? is .Some(list) {
+        let code = f.number(data, f.entry(data, font, "FirstChar")?) ?? 0.0
+        for i in f.items(.Some(list)) {
+            if code < 0.0 || code > 255.0 { break }
+            let at = f.item(data, i)?
+            let w = f.number(data, .Some(at)) ?? 0.0
+            let _ = font_out.widths.insert(code.to_u64(), if scale is .Some(s) { w * s } else { w.trunc() })
+            code += 1.0
+        }
+        return
+    }
+    let .Some((known, fixed)) = built_in_widths(f.name(data, f.entry(data, font, "BaseFont")?)) else { return }
+    is_fixed = fixed
+    for code in 0..letters.len() {
+        if letters[code].len() == 0 { continue }
+        let c = std.text.decode_char(letters[code], 0)
+        if c.len == letters[code].len() && known.lookup(c.c) is .Some(w) { let _ = font_out.widths.insert(code, w) }
+    }
+}
+
+fn File.wide_widths(mut f: File, data: [u8], inner: pdf.ObjId, mut font: Font) fails { nea.db.Failure } {
+    let list = f.items(f.entry(data, inner, "W")?)
+    let i: u64 = 0
+    while i + 1 < list.len() {
+        let at = f.item(data, list[i])?
+        let .Some(first) = f.number(data, .Some(at)) else { i += 1; continue }
+        let next = f.item(data, list[i + 1])?
+        if pdf.arena_get(f.doc.arena, next) is .Array { .. } {
+            let code = std.num.max(first, 0.0).to_u64()
+            for w in f.items(.Some(next)) {
+                let at = f.item(data, w)?
+                let _ = font.widths.insert(code, f.number(data, .Some(at)) ?? 0.0)
+                code += 1
+            }
+            i += 2
+            continue
+        }
+        let last = f.number(data, .Some(next))
+        if last is .None || i + 2 >= list.len() { i += 1; continue }
+        let at = f.item(data, list[i + 2])?
+        let .Some(w) = f.number(data, .Some(at)) else { i += 1; continue }
+        let to = std.num.min((last ?? 0.0).to_u64(), 0x10FFFF)
+        for code in std.num.max(first, 0.0).to_u64()..to + 1 { let _ = font.widths.insert(code, w) }
+        i += 3
+    }
+}
+
+/// A named font of a page, read once however many pages share it.
+fn File.font(mut f: File, data: [u8], at: pdf.ObjId) -> u64 fails { nea.db.Failure } {
+    if f.known.lookup(at) is .Some(i) { return i }
+    let kind = f.name(data, f.entry(data, at, "Subtype")?)
+    let letters = f.letters(data, at)?
+    let out = Font { wide: letters.len() == 0, map: std.Map.new(), widths: std.Map.new() }
+
+    let named = f.entry(data, at, "ToUnicode")?
+    if named is .Some(id) {
+        let program = "beginbfrange\n<0000> <0001> <0000>\nendbfrange"
+        if pdf.arena_get(f.doc.arena, id) is .Stream { .. } { program = std.text.from_utf8_lossy(f.stream(data, id)?) }
+        let m = read_map(program)
+        if !out.wide { for c in m.single { letters[c] = scalar(c.to_u32()) } }
+        out.map = m.map.clone()
+    }
+
+    let is_fixed = false
+    // Where the font's figures are: in itself, or in the inner font that has the letters.
+    let holder: Option<pdf.ObjId> = .Some(at)
+    if kind == "Type1" || kind == "MMType1" || kind == "TrueType" || kind == "Type3" {
+        // Drawn letters without a text map have no known meaning, and pypdf leaves their widths out.
+        let is_text = true
+        if kind == "Type3" && named is .None {
+            if f.entry(data, at, "CharProcs")? is .Some(drawn) {
+                if pdf.arena_get(f.doc.arena, drawn) is .Dict { start, len } {
+                    let keys = [e.key for e in f.doc.arena.entries()[start.to_u64()..start.to_u64() + len.to_u64()]]
+                    for k in keys {
+                        let name = std.text.from_utf8_lossy(f.bytes(data, k).view_of())
+                        let _ = f.glyph(name)
+                        if !f.glyphs.contains(name) { is_text = false }
+                    }
+                }
+            }
+        }
+        if is_text { f.simple_widths(data, at, kind, letters, mut out, mut is_fixed)? } else { holder = .None }
+    } else {
+        holder = .None
+        let inner = f.items(f.entry(data, at, "DescendantFonts")?)
+        if inner.len() > 0 {
+            let deep = f.item(data, inner[0])?
+            f.wide_widths(data, deep, mut out)?
+            holder = .Some(deep)
+        }
+    }
+    let stated: Option<f64> = .None
+    if holder is .Some(h) {
+        stated = f.number(data, f.entry(data, h, "DW")?)
+        if f.entry(data, h, "FontDescriptor")? is .Some(about) {
+            is_fixed = (f.number(data, f.entry(data, about, "Flags")?) ?? 32.0).to_u64() % 2 == 1
+            if h == at { stated = f.number(data, f.entry(data, about, "MissingWidth")?) }
+        }
+    }
+    out.letters = move letters
+    out.settle(is_fixed, stated)
+    f.fonts.push(move out)
+    let _ = f.known.insert(at, f.fonts.len() - 1)
+    f.fonts.len() - 1
+}
+
+/// Works out which code is the space and the widths the font doesn't state.
+fn Font.settle(mut f: Font, is_fixed: bool, stated: Option<f64>) {
+    f.space = 32
+    let found = false
+    for k in f.map.keys_view() { if !found && (f.map.get(k) ?? "") == " " { f.space = k; found = true } }
+    for i in 0..f.letters.len() { if !found && f.letters[i] == " " { f.space = i; found = true } }
+
+    let space = f.widths.lookup(f.space) ?? 0.0
+    if f.widths.len() == 0 { f.other_width = 500.0 }
+    else if space != 0.0 { f.other_width = if is_fixed { space } else { (2.0 * space).trunc() } }
+    else {
+        let sum: f64 = 0.0
+        let n: f64 = 0.0
+        for k in f.widths.keys_view() { let w = f.widths.get(k) ?? 0.0; if w > 0.0 { sum += w; n += 1.0 } }
+        f.other_width = if n > 0.0 { (sum / n).floor() } else { 500.0 }
+    }
+    f.space_width = if space > 0.0 { space } else if is_fixed { f.other_width } else { (f.other_width / 2.0).floor() }
+    if stated is .Some(w) { if w > 0.0 { f.other_width = w } }
+}
+
+fn Font.codes(f: Font, shown: [u8]) -> Vec<u64> { if f.wide { wide_codes(shown) } else { [b.to_u64() for b in shown] } }
+
+fn Font.width(f: Font, code: u64) -> f64 { if code == f.space { f.space_width } else { f.widths.lookup(code) ?? f.other_width } }
+
+// Page content -----------------------------------------------------------------------------------
+
+enum Operand { Number(f64), Text(Vec<u8>), Name(str), List(Vec<Operand>), Other }
+
+fn is_blank(b: u8) -> bool { b == 0u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8 }
+
+fn is_mark(b: u8) -> bool { b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%' }
+
+/// Reads a page's drawing instructions piece by piece.
+struct Scan { at: u64 = 0 }
+
+fn broken() -> nea.db.Failure { .Said { why: "This PDF could not be read (damaged page content)." } }
+
+fn Scan.skip(mut s: Scan, d: [u8]) {
+    while s.at < d.len() {
+        if d[s.at] == '%' { while s.at < d.len() && d[s.at] != 10u8 && d[s.at] != 13u8 { s.at += 1 } }
+        else if is_blank(d[s.at]) || d[s.at] == 11u8 { s.at += 1 }
+        else { return }
+    }
+}
+
+fn Scan.word(mut s: Scan, d: [u8]) -> str {
+    let from = s.at
+    while s.at < d.len() && !is_blank(d[s.at]) && !is_mark(d[s.at]) { s.at += 1 }
+    std.text.from_utf8_lossy(d[from..s.at])
+}
+
+fn Scan.literal(mut s: Scan, d: [u8]) -> Vec<u8> fails { nea.db.Failure } {
+    let out: Vec<u8> = []
+    let depth: u64 = 1
+    s.at += 1
+    loop {
+        if s.at >= d.len() { fail broken() }
+        let b = d[s.at]
+        s.at += 1
+        if b == '(' { depth += 1 }
+        else if b == ')' { depth -= 1; if depth == 0 { return out } }
+        else if b == '\\' {
+            if s.at >= d.len() { fail broken() }
+            let e = d[s.at]
+            s.at += 1
+            if e >= '0' && e <= '7' {
+                let n = (e - '0').to_u64()
+                let k: u64 = 0
+                while k < 2 && s.at + k < d.len() && d[s.at + k] >= '0' && d[s.at + k] <= '7' { n = n * 8 + (d[s.at + k] - '0').to_u64(); k += 1 }
+                if n > 255 { out.push('\\'); s.at -= 1 } else { out.push(n.to_u8()); s.at += k }
+                continue
+            }
+            if e == 10u8 || e == 13u8 {
+                if s.at < d.len() && (d[s.at] == 10u8 || d[s.at] == 13u8) { s.at += 1 }
+                continue
+            }
+            match e {
+                'n' => out.push(10u8)
+                'r' => out.push(13u8)
+                't' => out.push(9u8)
+                'b' => out.push(8u8)
+                'f' => out.push(12u8)
+                _ => {
+                    let plain: [u8] = "()/\\ %<>[]#_&$$"
+                    if !plain.any({ x => x == e }) { out.push('\\') }
+                    out.push(e)
+                }
+            }
+            continue
+        }
+        out.push(b)
+    }
+}
+
+/// One value: a number, text, name, list or something that carries no text.
+fn Scan.value(mut s: Scan, d: [u8], depth: u64) -> Operand fails { nea.db.Failure } {
+    if depth > 64 { fail broken() }
+    let b = d[s.at]
+    if b == '(' { return .Text(s.literal(d)?) }
+    if b == '/' {
+        s.at += 1
+        let raw = s.word(d)
+        if !raw.contains("#") { return .Name(raw) }
+        let plain = std.bytes.Bytes.new()
+        let r: [u8] = raw
+        let i: u64 = 0
+        while i < r.len() {
+            if r[i] == '#' && i + 2 < r.len() && digit(r[i + 1]) < 16u8 && digit(r[i + 2]) < 16u8 {
+                plain.push_byte(digit(r[i + 1]) * 16u8 + digit(r[i + 2]))
+                i += 3
+            } else { plain.push_byte(r[i]); i += 1 }
+        }
+        return .Name(std.text.from_utf8_lossy(plain.view_of()))
+    }
+    let is_dict = b == '<' && s.at + 1 < d.len() && d[s.at + 1] == '<'
+    if b == '<' && !is_dict {
+        let end = d.find_byte(s.at, d.len(), '>')
+        if end >= d.len() { fail broken() }
+        let out = hex_bytes(d[s.at + 1..end])
+        s.at = end + 1
+        return .Text(out)
+    }
+    if b == '[' || is_dict {
+        s.at += if is_dict { 2 } else { 1 }
+        let list: Vec<Operand> = []
+        loop {
+            s.skip(d)
+            if s.at >= d.len() { fail broken() }
+            if d[s.at] == ']' && !is_dict { s.at += 1; return .List(list) }
+            if d[s.at] == '>' && is_dict { s.at += 2; return .Other }
+            if std.text.is_ascii_alpha(d[s.at]) { let _ = s.word(d); continue }
+            list.push(s.value(d, depth + 1)?)
+        }
+    }
+    if std.text.is_ascii_digit(b) || b == '+' || b == '-' || b == '.' {
+        let from = s.at
+        while s.at < d.len() && (std.text.is_ascii_digit(d[s.at]) || d[s.at] == '+' || d[s.at] == '-' || d[s.at] == '.') { s.at += 1 }
+        return .Number(real(d[from..s.at]))
+    }
+    fail broken()
+}
+
+/// Steps over a picture drawn inside the instructions, whose bytes may look like anything.
+fn Scan.picture(mut s: Scan, d: [u8]) {
+    while s.at + 1 < d.len() && !(d[s.at] == 'I' && d[s.at + 1] == 'D' && is_blank(d[s.at - 1])) { s.at += 1 }
+    s.at = std.num.min(s.at + 3, d.len())
+    while s.at < d.len() {
+        let ends = d[s.at] == 'E' && s.at + 1 < d.len() && d[s.at + 1] == 'I' && (is_blank(d[s.at - 1]) || d[s.at - 1] == '>')
+        if ends && (s.at + 2 >= d.len() || is_blank(d[s.at + 2])) {
+            // Bytes that go on as text really are past the picture.
+            let next = d[std.num.min(s.at + 2, d.len())..std.num.min(s.at + 12, d.len())]
+            if next.all({ c => is_blank(c) || (c >= 32u8 && c < 127u8) }) { s.at += 2; return }
+        }
+        s.at += 1
+    }
+}
+
+const SAME: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+fn times(m: [f64; 6], n: [f64; 6]) -> [f64; 6] {
+    [m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3], m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
+        m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5]]
+}
+
+@derive(Copy)
+struct Saved { place: [f64; 6], font: u64, size: f64, stretch: f64, letter_gap: f64, word_gap: f64, leading: f64 }
+
+/// The font figures that decide between a kerned letter, a space and a new line.
+@derive(Copy)
+struct Fit { size: f64, gap: f64, height: f64 }
+
+/// Where the pen is and the text so far. Two shown strings are joined, spaced or put on two lines
+/// by how far the pen moved between them.
+struct Pen {
+    now: Saved
+    text_at: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    stack: Vec<Saved> = []
+    last_place: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    last_text_at: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    gap: f64 = 119.0
+    last_gap: Option<f64> = .None
+    width: f64 = 0.0
+    height: f64 = 0.0
+    /// Which way the current line runs, and the lowest and highest baseline on it.
+    line: Option<(u64, f64, f64)> = .None
+    /// A move that no text has followed yet: the width shown before it and the font then.
+    moved: Option<(f64, Fit)> = .None
+    text: str = ""
+    out: str = ""
+    leftwards: bool = false
+}
+
+fn Pen.new() -> Pen {
+    Pen { now: Saved { place: SAME, font: 0, size: 12.0, stretch: 1.0, letter_gap: 0.0, word_gap: 0.0, leading: 0.0 } }
+}
+
+fn Pen.fit(p: Pen) -> Fit { Fit { size: p.now.size, gap: std.num.min(p.gap, p.last_gap ?? p.gap), height: p.height } }
+
+fn Pen.flush(mut p: Pen) { p.out.push(p.text); p.text = "" }
+
+fn last_byte(p: Pen) -> u8 {
+    let s: [u8] = if p.text.len() > 0 { p.text } else { p.out }
+    if s.len() == 0 { 0u8 } else { s[s.len() - 1] }
+}
+
+/// Puts a space or a line break before what comes next, if the pen moved that far.
+fn Pen.settle(mut p: Pen, shown: f64, fit: Fit) {
+    let before = times(p.last_text_at, p.last_place)
+    let m = times(p.text_at, p.now.place)
+    let upright = m[3] > 0.000001 || m[3] < -0.000001
+    let dx = m[4] - before[4]
+    let dy = m[5] - before[5]
+    let along = if upright { dx } else { dy }
+    let across = if upright { dy } else { dx }
+    let axis: u64 = if upright { 5 } else { 4 }
+    let base = m[axis]
+    let far = across.abs()
+    if p.line is .Some((way, low, high)) {
+        if way == axis { far = if low <= base && base <= high { 0.0 } else { std.num.min((base - low).abs(), (base - high).abs()) } }
+    }
+    let wide = (before[0] * before[0] + before[1] * before[1]).sqrt()
+    let tall = (before[2] * before[2] + before[3] * before[3]).sqrt()
+    let limit = 0.8 * std.num.min(fit.height * tall, fit.size * (m[2] * m[2] + m[3] * m[3]).sqrt())
+    let last = last_byte(p)
+    let is_start = last == 0u8 || last == '\n'
+    if far > limit {
+        if !is_start { p.flush(); p.out.push("\n") }
+        p.line = .Some((axis, base, base))
+    } else {
+        if (across.abs() > limit || along >= (fit.gap * fit.size / 1000.0 + shown) * wide) && last != 0u8 && last != ' ' { p.text.push(" ") }
+        let kept = p.line
+        p.line = .Some((axis, base, base))
+        if kept is .Some((way, low, high)) {
+            if !is_start && way == axis { p.line = .Some((axis, std.num.min(low, base), std.num.max(high, base))) }
+        }
+    }
+    p.last_text_at = p.text_at
+    p.last_place = p.now.place
+}
+
+fn within(c: u32, ranges: [(u32, u32)]) -> bool { ranges.any({ r => c >= r.0 && c <= r.1 }) }
+
+fn is_leftwards(c: u32) -> bool { within(c, [(0x590u32, 0x8FFu32), (0xFB1Du32, 0xFDFFu32), (0xFE70u32, 0xFEFFu32)]) }
+
+/// Signs that fit in either direction.
+fn is_neutral(c: u32) -> bool {
+    within(c, [(0u32, 0x2Fu32), (0x3Au32, 0x40u32), (0x660u32, 0x66Du32), (0x6F0u32, 0x6F9u32), (0x2000u32, 0x206Fu32), (0x20A0u32, 0x21FFu32)])
+}
+
+/// Adds one code's text, putting Hebrew and Arabic in reading order.
+fn Pen.add(mut p: Pen, piece: str) {
+    if !p.leftwards {
+        let b: [u8] = piece
+        if b.all({ x => x < 0xD6u8 }) { p.text.push(piece); return }
+    }
+    if piece.len() > 0 {
+        let c = std.text.decode_char(piece, 0)
+        if c.len == piece.len() && !is_neutral(c.c) && is_leftwards(c.c) != p.leftwards { p.flush(); p.leftwards = !p.leftwards }
+    }
+    if p.leftwards { p.text = "$piece${p.text}" } else { p.text.push(piece) }
+}
+
+fn Pen.show(mut p: Pen, font: Font, shown: [u8]) {
+    p.last_gap = .None
+    let codes = font.codes(shown)
+    let width: f64 = 0.0
+    let spaces: f64 = 0.0
+    for c in codes {
+        width += font.width(c)
+        if font.map.get_view(c) is .Some(text) { p.add(text) }
+        else if font.wide { p.add(scalar(c.to_u32())) }
+        else {
+            if c == 32 { spaces += 1.0 }
+            for x in font.letters[c].chars() { p.add(scalar(x)) }
+            continue
+        }
+        if !font.wide && c == 32 { spaces += 1.0 }
+    }
+    let count = if font.wide { (shown.len() / 2 + shown.len() % 2).to_f64() } else { codes.len().to_f64() }
+    p.width += (width * p.now.size + (p.now.letter_gap * count + p.now.word_gap * spaces) * 1000.0) * p.now.stretch
+    p.height = p.now.size
+}
+
+/// What happens around every shown string: settle an earlier move, show, settle this position.
+fn Pen.tj(mut p: Pen, font: Font, shown: Option<[u8]>) {
+    if p.moved is .Some((width, fit)) { p.moved = .None; p.settle(width, fit) }
+    if shown is .Some(b) { p.show(font, b) }
+    p.settle(0.0, p.fit())
+}
+
+fn Pen.space(mut p: Pen, offset: f64) {
+    let width = p.width - offset * p.now.size * p.now.stretch
+    let last = last_byte(p)
+    if -offset >= p.gap && last != 0u8 && last != ' ' && last != '\n' {
+        if p.moved is .Some((w, fit)) { p.moved = .None; p.settle(w, fit) }
+        p.last_gap = .None
+        p.text.push(" ")
+        p.height = p.now.size
+        p.settle(0.0, p.fit())
+    }
+    p.width = width
+}
+
+fn Pen.go(mut p: Pen) {
+    let shown = p.width / 1000.0
+    p.width = 0.0
+    p.moved = if p.moved is .Some((w, fit)) { .Some((w + shown, fit)) } else { .Some((shown, p.fit())) }
+}
+
+fn Pen.shift(mut p: Pen, x: f64, y: f64) {
+    p.text_at[4] += x * p.text_at[0] + y * p.text_at[2]
+    p.text_at[5] += x * p.text_at[1] + y * p.text_at[3]
+    p.go()
+}
+
+fn Pen.next_line(mut p: Pen) {
+    p.text_at[4] -= p.now.leading * p.text_at[2]
+    p.text_at[5] -= p.now.leading * p.text_at[3]
+    p.go()
+}
+
+fn number_at(o: [Operand], i: u64, other: f64) -> f64 { if i < o.len() { if o[i] is .Number(x) { return x } }; other }
+
+fn text_at(o: [Operand], i: u64) -> Option<[u8]> from { o } {
+    if i < o.len() { if o[i] is .Text(b) { return .Some(b.view_of()) } }
+    .None
+}
+
+/// Six numbers, or no change at all when any is missing.
+fn matrix(o: [Operand]) -> Option<[f64; 6]> {
+    if o.len() < 6 { return .None }
+    let m = SAME
+    for i in 0u64..6u64 { if o[i] is .Number(x) { m[i] = x } else { return .None } }
+    .Some(m)
+}
+
+fn Pen.step(mut p: Pen, op: str, o: [Operand], fonts: [Font], by_name: std.Map<str, u64>) {
+    match op {
+        "BT" => { p.text_at = SAME; p.flush() }
+        "ET" => p.flush()
+        "q" => p.stack.push(p.now)
+        "Q" => if p.stack.len() > 0 { p.now = p.stack[p.stack.len() - 1]; p.stack.truncate(p.stack.len() - 1) } else { p.now.place = SAME }
+        "cm" => { p.flush(); p.now.place = if matrix(o) is .Some(m) { times(m, p.now.place) } else { SAME } }
+        "Tz" => p.now.stretch = number_at(o, 0, 100.0) / 100.0
+        "Tc" => p.now.letter_gap = number_at(o, 0, 0.0)
+        "Tw" => p.now.word_gap = number_at(o, 0, 0.0)
+        "TL" => p.now.leading = number_at(o, 0, 0.0)
+        "Tf" => {
+            if p.text.len() > 0 { p.last_gap = .Some(p.gap); p.flush() }
+            p.now.font = 1
+            if o.len() > 0 { if o[0] is .Name(n) { p.now.font = by_name.lookup(n) ?? 1 } }
+            p.gap = 0.475 * fonts[p.now.font].space_width
+            p.now.size = number_at(o, 1, p.now.size)
+        }
+        "Td" => p.shift(number_at(o, 0, 0.0), number_at(o, 1, 0.0))
+        "TD" => if o.len() >= 2 {
+            if o[1] is .Number(y) { p.now.leading = -y }
+            p.shift(number_at(o, 0, 0.0), number_at(o, 1, 0.0))
+        }
+        "Tm" => { p.text_at = matrix(o) ?? SAME; p.go() }
+        "T*" => p.next_line()
+        "Tj" => p.tj(fonts[p.now.font], text_at(o, 0))
+        "TJ" => if o.len() > 0 {
+            if o[0] is .List(items) {
+                for x in items {
+                    match x {
+                        .Text(b) => p.tj(fonts[p.now.font], .Some(b))
+                        .Number(n) => p.space(n)
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "'" => { p.next_line(); p.tj(fonts[p.now.font], text_at(o, 0)) }
+        "\"" => if o.len() >= 3 {
+            p.now.word_gap = number_at(o, 0, 0.0)
+            p.now.letter_gap = number_at(o, 1, 0.0)
+            p.next_line()
+            p.tj(fonts[p.now.font], text_at(o, 2))
+        }
+        _ => {}
+    }
+}
+
+/// The text of a page or of a form drawn on it. `inside` names the forms being drawn, so one that
+/// draws itself stops.
+fn File.read(mut f: File, data: [u8], resources: Option<pdf.ObjId>, content: [u8], mut inside: Vec<pdf.ObjId>) -> str fails { nea.db.Failure } {
+    let .Some(res) = resources else { return "" }
+    let .Dict { len: entries, .. } = pdf.arena_get(f.doc.arena, res) else { return "" }
+    if entries == 0u32 { return "" }
+    let by_name: std.Map<str, u64> = std.Map.new()
+    if f.entry(data, res, "Font")? is .Some(table) {
+        if pdf.arena_get(f.doc.arena, table) is .Dict { start, len } {
+            for i in start.to_u64()..start.to_u64() + len.to_u64() {
+                let e = f.doc.arena.entries()[i]
+                let name = std.text.from_utf8_lossy(f.bytes(data, e.key).view_of())
+                let at = f.item(data, e.val)?
+                if f.is_dict(at) { let _ = by_name.insert(name, f.font(data, at)?) }
+            }
+        }
+    }
+    let forms = f.entry(data, res, "XObject")?
+    let p = Pen.new()
+    let s = Scan {}
+    let o: Vec<Operand> = []
+    loop {
+        s.skip(content)
+        if s.at >= content.len() { break }
+        let b = content[s.at]
+        if !(std.text.is_ascii_alpha(b) || b == '\'' || b == '"') { o.push(s.value(content, 0)?); continue }
+        let op = s.word(content)
+        if op == "BI" { s.picture(content); continue }
+        if op == "Do" && o.len() > 0 {
+            p.flush()
+            if p.out.len() > 0 && !p.out.ends_with("\n") { p.out.push("\n") }
+            if o[0] is .Name(name) && forms is .Some(table) {
+                // A form that can't be read leaves the rest of the page readable.
+                p.out.push(f.form(data, table, name, mut inside) ?? "")
+            }
+        } else { p.step(op, o, f.fonts, by_name) }
+        o.clear()
+    }
+    p.flush()
+    p.out
+}
+
+fn File.form(mut f: File, data: [u8], table: pdf.ObjId, name: str, mut inside: Vec<pdf.ObjId>) -> str fails { nea.db.Failure } {
+    let .Some(at) = f.entry(data, table, name)? else { return "" }
+    let kind = f.name(data, f.entry(data, at, "Subtype")?)
+    if kind == "Image" || kind.len() == 0 || inside.contains(at) || inside.len() > 40 || f.forms >= MOST_FORMS { return "" }
+    f.forms += 1
+    let resources = f.entry(data, at, "Resources")?
+    let content = f.stream(data, at)?
+    inside.push(at)
+    defer inside.truncate(inside.len() - 1)
+    f.read(data, resources, content, mut inside)?
+}
+
+fn File.page(mut f: File, data: [u8], info: pdf.PageInfo) -> str fails { nea.db.Failure } {
+    let at = pdf.get_obj(data, mut f.doc, info.obj_num) catch { e => fail damaged(e) }
+    let .Some(contents) = f.entry(data, at, "Contents")? else { return "" }
+    let all: Vec<u8> = []
+    if pdf.arena_get(f.doc.arena, contents) is .Stream { .. } { all = f.stream(data, contents)? }
+    for i in f.items(.Some(contents)) {
+        let part = f.item(data, i)?
+        all.append_copy(f.stream(data, part)?)
+        if all.len() == 0 || all[all.len() - 1] != '\n' { all.push('\n') }
+    }
+    let resources: Option<pdf.ObjId> = .None
+    if info.inh_resources is .Some(r) { resources = .Some(f.item(data, r)?) }
+    let inside: Vec<pdf.ObjId> = []
+    f.read(data, resources, all, mut inside)?
+}
+
+/// Every page's text, a line break between pages. A damaged file gets a second try, repaired.
+pub fn extract(data: [u8]) -> str fails { nea.db.Failure } {
+    if data.len() == 0 { fail .Said { why: "Cannot read an empty file" } }
+    read(data) catch { e => {
+        let .Some(clean) = nea.pdfrepair.rebuilt(data) else { fail e }
+        read(clean) catch { _ => fail e }
+    } }
+}
+
+fn read(data: [u8]) -> str fails { nea.db.Failure } {
+    let doc = pdf.parse_doc(data) catch { e => fail damaged(e) }
+    let first = Font { letters: encoding(nea.tables.WIN_ANSI), map: std.Map.new(), widths: std.Map.new() }
+    let unknown = Font { letters: [scalar(0xFFFDu32) for _ in 0u64..256u64], map: std.Map.new(), widths: std.Map.new() }
+    let f = File { doc: move doc, fonts: [move first, move unknown], known: std.Map.new(), glyphs: std.Map.new() }
+    let pages = pdf.collect_pages(data, mut f.doc) catch { e => fail damaged(e) }
+    let out = ""
+    for i in 0..pages.len() {
+        if i > 0 { out.push("\n") }
+        out.push(f.page(data, pages[i])?)
+    }
+    out
+}
+
+fn sample(content: str, font: str, map: str) -> str {
+    let out = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+    out.push("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 5 0 R /Resources << /Font << /F1 4 0 R >> >> >>\nendobj\n")
+    out.push("4 0 obj\n$font\nendobj\n5 0 obj\n<< /Length ${content.len()} >>\nstream\n$content\nendstream\nendobj\n")
+    out.push("6 0 obj\n<< /Length ${map.len()} >>\nstream\n$map\nendstream\nendobj\ntrailer\n<< /Root 1 0 R /Size 7 >>\nstartxref\n0\n%%EOF\n")
+    out
+}
+
+test "text comes out line by line, from a file whose index is missing" {
+    let file = sample("BT /F1 12 Tf 72 700 Td (AHI: 2.9) Tj 0 -20 Td (Usage) Tj 60 0 Td (6h) Tj ET", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "")
+    assert extract(file)? == "AHI: 2.9\nUsage 6h"
+}
+
+test "two-byte codes go through the font's own map" {
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /Made /Encoding /Identity-H /ToUnicode 6 0 R /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Made /DW 500 >>] >>"
+    let map = "2 beginbfchar\n<0001> <0041>\n<0002> <00660069>\nendbfchar\n1 beginbfrange\n<0010> <0012> <0030>\nendbfrange"
+    assert extract(sample("BT /F1 12 Tf 72 700 Td <00010002001000110012> Tj ET", font, map))? == "Afi012"
+}
+
+test "the older ways of packing a stream" {
+    assert std.text.from_utf8_lossy(ascii85(b"87cURD]i,\"Ebo80~>")) == "Hello World!"
+    assert std.text.from_utf8_lossy(hex_bytes(b"41 48 4>")) == "AH@"
+    assert std.text.from_utf8_lossy(run_length(b"\x02abc\xfex\x80")) == "abcxxx"
+    assert lzw(b"\x80\x0b\x60\x50\x22\x0c\x0c\x85\x01") == [45u8, 45u8, 45u8, 45u8, 45u8, 65u8, 45u8, 45u8, 45u8, 66u8]
+}

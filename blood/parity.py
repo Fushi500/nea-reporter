@@ -2,7 +2,7 @@
 """Runs the Python version and the Blood version on the same generated input and compares every
 stored value and every answer. Python, because it has to call the Python version itself.
 
-    ../ingest/.venv/bin/python parity.py [ble] [card] [api] [csv]
+    ../ingest/.venv/bin/python parity.py [ble] [reports] [card] [api] [csv]
 """
 
 import json
@@ -23,6 +23,7 @@ sys.path.insert(0, str(HERE.parent / "ingest"))
 import httpx  # noqa: E402
 import numpy as np  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+import parity_reports  # noqa: E402
 
 from nea_ingest.api import create_app  # noqa: E402
 from nea_ingest import fixture_generator, schema, sefam_ble, sefam_parser  # noqa: E402
@@ -263,8 +264,12 @@ def check_api(tmp):
     print(f"answers: {len(paths)} addresses compared")
 
 
-CHECKS = {"ble": check_ble, "card": check_card, "api": check_api}
 
+def check_reports(tmp):
+    parity_reports.check(tmp, NEA, same, compare_databases)
+
+
+CHECKS = {"ble": check_ble, "card": check_card, "api": check_api, "reports": check_reports}
 
 if __name__ == "__main__":
     base = HERE.parent / "data" / "bench"

@@ -1,0 +1,892 @@
+/// Reads Access Lite and Analyze reports (PDF, CSV, text) without inventing nights: a table row is a
+/// night, and a report that only states averages is kept apart as a period.
+///
+/// The patterns are the Python version's, word for word, so both read the same lines.
+namespace nea.access_lite
+
+const SERIAL: str = "1265R-ACCESS-LITE"
+
+const SAMPLE: str = "Sample data cannot be imported into your personal history."
+
+const NUMBER: str = r"(?:\d{1,7}(?:[.,]\d+)?|[.,]\d+)"
+
+const DATE: str = r"\b(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{2}[./-]\d{2}[./-]\d{4})\b"
+
+const DURATION: str = r"(?:\d{1,2}\s*h\s*\d{1,2}\s*(?:min|m)?|\d{1,2}:\d{2}(?::\d{2})?|\d{1,2}(?:[.,]\d+)?\s*h)"
+
+/// The zero of every other script's digits; one to nine follow each.
+const ZEROS: [u32; 67] = [
+    0x660u32, 0x6F0u32, 0x7C0u32, 0x966u32, 0x9E6u32, 0xA66u32, 0xAE6u32, 0xB66u32, 0xBE6u32, 0xC66u32, 0xCE6u32, 0xD66u32,
+    0xDE6u32, 0xE50u32, 0xED0u32, 0xF20u32, 0x1040u32, 0x1090u32, 0x17E0u32, 0x1810u32, 0x1946u32, 0x19D0u32, 0x1A80u32, 0x1A90u32,
+    0x1B50u32, 0x1BB0u32, 0x1C40u32, 0x1C50u32, 0xA620u32, 0xA8D0u32, 0xA900u32, 0xA9D0u32, 0xA9F0u32, 0xAA50u32, 0xABF0u32, 0xFF10u32,
+    0x104A0u32, 0x10D30u32, 0x11066u32, 0x110F0u32, 0x11136u32, 0x111D0u32, 0x112F0u32, 0x11450u32, 0x114D0u32, 0x11650u32, 0x116C0u32, 0x11730u32,
+    0x118E0u32, 0x11950u32, 0x11C50u32, 0x11D50u32, 0x11DA0u32, 0x11F50u32, 0x16A60u32, 0x16AC0u32, 0x16B50u32, 0x1D7CEu32, 0x1D7D8u32, 0x1D7E2u32,
+    0x1D7ECu32, 0x1D7F6u32, 0x1E140u32, 0x1E2F0u32, 0x1E4F0u32, 0x1E950u32, 0x1FBF0u32,
+]
+
+/// Python's csv module refuses longer cells.
+const LONGEST_CELL: u64 = 131072
+
+pub struct Summary {
+    pub file: str = ""
+    /// `pdf`, `csv` or `txt`, by what the file holds.
+    pub format: str = ""
+    pub added: u64 = 0
+    pub updated: u64 = 0
+    pub skipped: u64 = 0
+    pub dates: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+/// One night of a report. Rates are events per hour, leaks are in L/min.
+struct Night {
+    date: str
+    hours: f64
+    ahi: f64
+    /// Obstructive, central, hypopnea, RERA, snore and flow limitation rates.
+    rates: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pressure_min: Option<f64> = .None
+    pressure_median: Option<f64> = .None
+    pressure_p95: Option<f64> = .None
+    pressure_max: Option<f64> = .None
+    leak_median: Option<f64> = .None
+    leak_p95: Option<f64> = .None
+    large_leak: Option<f64> = .None
+    mode: Option<str> = .None
+    humidifier: Option<i64> = .None
+    comfort: Option<i64> = .None
+    ahi_no_ch: Option<f64> = .None
+    /// Measured counts, when the file has them: OA, CA, OH, CH.
+    counts: [Option<i64>; 4] = [.None, .None, .None, .None]
+    source: Option<str> = .None
+    sessions: Option<i64> = .None
+}
+
+/// A report's averages over a period; never a night.
+struct Period {
+    start: Option<str>
+    end: Option<str>
+    hours: Option<f64>
+    ahi: Option<f64>
+    pressure_median: Option<f64>
+    pressure_p95: Option<f64>
+    leak_median: Option<f64>
+    leak_p95: Option<f64>
+}
+
+struct Found { nights: Vec<Night> = [], period: Option<Period> = .None, warnings: Vec<str> = [] }
+
+// Patterns ---------------------------------------------------------------------------------------
+
+fn pattern(text: str) -> regex.PcreMatcher fails { nea.db.Failure } {
+    // For Python the Turkish letters are an I like any other, so `AHİ` is a label too.
+    regex.compile_pcre_with(text.replace("i", "[iıİ]"), regex.PcreOptions { case_insensitive: true, multi_line: true }) catch {
+        e => fail .Said { why: "The report pattern is wrong: ${e.why}." }
+    }
+}
+
+/// The groups of the first match; an unmatched group is `.None`.
+fn groups(p: regex.PcreMatcher, text: str) -> Option<Vec<Option<str>>> fails { nea.db.Failure } {
+    let found = p.try_captures_at(text, 0) catch { _ => fail .Said { why: "This report's text is too complex to search." } }
+    let .Some(spans) = found else { return .None }
+    let out: Vec<Option<str>> = []
+    for s in spans { out.push(if s is .Some(at) { .Some(text[at.lo..at.hi].clone()) } else { .None }) }
+    .Some(out)
+}
+
+fn group(g: Vec<Option<str>>, i: u64) -> str { if i < g.len() { g[i].clone() ?? "" } else { "" } }
+
+struct Patterns {
+    number: regex.PcreMatcher
+    per_second: regex.PcreMatcher
+    hours_minutes: regex.PcreMatcher
+    clock: regex.PcreMatcher
+    amount: regex.PcreMatcher
+}
+
+fn Patterns.new() -> Patterns fails { nea.db.Failure } {
+    Patterns {
+        number: pattern(r"\A(NUMBER)\s*(?:%|(?:events?\s*)?/\s*h|cmh[2₂]o|l\s*/\s*(?:s|min))?\z".replace("NUMBER", NUMBER))?,
+        per_second: pattern(r"\bl\s*/\s*s\b|_l_s\b")?,
+        hours_minutes: pattern(r"\A(\d{1,2})\s*h\s*(\d{1,2})\s*(?:min|m)?\z")?,
+        clock: pattern(r"\A(\d{1,2}):(\d{2})(?::(\d{2}))?\z")?,
+        amount: pattern(r"\A(\d{1,6}(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|min|m|seconds?|sec|s)?\z")?,
+    }
+}
+
+/// Python's idea of white space, which reaches further than ASCII.
+fn is_space(c: u32) -> bool {
+    (c >= 9u32 && c <= 13u32) || (c >= 28u32 && c <= 32u32) || c == 0x85u32 || c == 0xA0u32 || c == 0x1680u32 ||
+        (c >= 0x2000u32 && c <= 0x200Au32) || c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32
+}
+
+fn trimmed(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let c = std.text.decode_char(s, from)
+        if !is_space(c.c) { break }
+        from += c.len
+    }
+    let to = from
+    let at = from
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        at += c.len
+        if !is_space(c.c) { to = at }
+    }
+    s[from..to].clone()
+}
+
+/// Digits with at most one point or comma, which is nearly every cell. `.None` leaves the rest to
+/// the patterns.
+fn plain_number(s: str, whole: u64) -> Option<f64> {
+    let b: [u8] = s
+    let mark = b.len()
+    for i in 0..b.len() {
+        if b[i] == '.' || b[i] == ',' { if mark < b.len() { return .None }; mark = i }
+        else if !std.text.is_ascii_digit(b[i]) { return .None }
+    }
+    if b.len() == 0 || mark == 0 || mark > whole || mark + 1 == b.len() { return .None }
+    decimal(s)
+}
+
+/// Digits of any script as ASCII ones, as Python reads them.
+fn ascii_digits(s: str) -> str {
+    if std.bytes.is_ascii(s) { return s.clone() }
+    let out = ""
+    for c in s.chars() {
+        let digit: Option<u32> = .None
+        for zero in ZEROS { if c >= zero && c < zero + 10u32 { digit = .Some(c - zero) } }
+        out.push(std.text.from_scalar(if digit is .Some(d) { d + 48u32 } else { c }))
+    }
+    out
+}
+
+fn decimal(s: str) -> Option<f64> {
+    let x: f64 = std.num.parse_f64(ascii_digits(s).replace(",", ".")) catch { _ => return .None }
+    .Some(x)
+}
+
+fn Patterns.read_number(p: Patterns, raw: str) -> Option<f64> fails { nea.db.Failure } {
+    let s = trimmed(raw)
+    if plain_number(s, 7) is .Some(x) { return .Some(x) }
+    if s.len() == 0 { return .None }
+    let .Some(g) = groups(p.number, s)? else { return .None }
+    decimal(group(g, 1))
+}
+
+/// Hours from 7h 24m, 07:24:30, 444 min or decimal hours. Broken clock times are refused.
+fn Patterns.read_hours(p: Patterns, raw: str, unit: str) -> Option<f64> fails { nea.db.Failure } {
+    let s = std.text.lower(trimmed(raw)).replace(",", ".")
+    // Python doesn't take the Turkish letters for an I here.
+    if s.len() == 0 || raw.contains("ı") || raw.contains("İ") { return .None }
+    let hours = 0.0
+    let split = groups(p.hours_minutes, s)?
+    if split is .None { split = groups(p.clock, s)? }
+    if split is .Some(g) {
+        let minutes = decimal(group(g, 2)) ?? 60.0
+        let seconds = if group(g, 3).len() > 0 { decimal(group(g, 3)) ?? 60.0 } else { 0.0 }
+        if minutes >= 60.0 || seconds >= 60.0 { return .None }
+        hours = (decimal(group(g, 1)) ?? 99.0) + minutes / 60.0 + seconds / 3600.0
+    } else {
+        let .Some(g) = groups(p.amount, s)? else { return .None }
+        let .Some(value) = decimal(group(g, 1)) else { return .None }
+        let named = group(g, 2)
+        if named.len() == 0 { named = unit.clone() }
+        hours = if named.starts_with("s") { value / 3600.0 }
+            else if named.starts_with("m") || (named.len() == 0 && value > 24.0) { value / 60.0 }
+            else { value }
+    }
+    if hours >= 0.0 && hours <= 24.0 { .Some(nea.num.round(hours, 6)) } else { .None }
+}
+
+fn whole_number(s: str, digits: u64) -> i64 {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > digits || !b.all({ c => std.text.is_ascii_digit(c) }) { return 0 }
+    std.num.parse_i64(s) ?? 0
+}
+
+fn iso_date(any_year: str, month: str, day: str) -> Option<str> {
+    let year = ascii_digits(any_year)
+    if year.len() != 4 { return .None }
+    let y = whole_number(year, 4)
+    let m = whole_number(month, 2)
+    let spaced = day.len() == 2 && day.starts_with(" ")
+    let d = if spaced { whole_number(day[1..].clone(), 1) } else { whole_number(day, 2) }
+    if y < 1 || m < 1 || m > 12 || d < 1 { return .None }
+    let lengths: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    let long = lengths[(m - 1).to_u64()]
+    if m == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { long = 29 }
+    if d > long { return .None }
+    .Some("$year-${nea.clock.two(m)}-${nea.clock.two(d)}")
+}
+
+/// A date as `YYYY-MM-DD`. The day comes before the month unless that gives no such date.
+fn read_date(raw: str) -> Option<str> {
+    let s = trimmed(raw)
+    for mark in ["-", "/", "."] {
+        let p = s.split(mark)
+        if p.len() != 3 { continue }
+        if mark != "." && ascii_digits(p[0]).len() == 4 { return iso_date(p[0], p[1], p[2]) }
+        if iso_date(p[2], p[1], p[0]) is .Some(d) { return .Some(d) }
+        return if mark == "/" { iso_date(p[2], p[0], p[1]) } else { .None }
+    }
+    .None
+}
+
+// CSV --------------------------------------------------------------------------------------------
+
+enum At { Record, Field, Plain, Quoted, QuoteInQuoted, LineEnd }
+
+/// Splits CSV text the way Python's csv module does, including what it refuses.
+struct Table { text: str, delimiter: u8, pos: u64 = 0, line: u64 = 0 }
+
+/// The next record; empty for a blank line, `.None` at the end.
+fn Table.next(mut t: Table) -> Option<Vec<str>> fails { nea.db.Failure } {
+    let b: [u8] = t.text
+    let cells: Vec<str> = []
+    let cell = std.bytes.Bytes.new()
+    let long: u64 = 0
+    let at: At = .Record
+    loop {
+        if t.pos >= b.len() {
+            if long == 0 && !(at is .Quoted) { return .None }
+            cells.push(std.text.from_utf8_lossy(cell.view_of()))
+            return .Some(cells)
+        }
+        t.line += 1
+        let end = b.find_byte(t.pos, b.len(), '\n')
+        let stop = if end < b.len() { end + 1 } else { end }
+        // One step past the line stands for its end, as in the Python module.
+        for i in t.pos..stop + 1 {
+            let over = i == stop
+            let c = if over { 0u8 } else { b[i] }
+            let ends = over || c == '\n' || c == '\r'
+            let after: At = if over { .Record } else { .LineEnd }
+            if at is .Record { if ends { at = after; continue }; at = .Field }
+            match at {
+                .Field | .Plain | .QuoteInQuoted if ends || (c == t.delimiter && !over) => {
+                    cells.push(std.text.from_utf8_lossy(cell.view_of()))
+                    cell.clear()
+                    long = 0
+                    at = if ends { after } else { .Field }
+                    continue
+                }
+                .Field if c == '"' => { at = .Quoted; continue }
+                .Quoted if over => continue
+                .Quoted if c == '"' => { at = .QuoteInQuoted; continue }
+                .QuoteInQuoted => at = if c == '"' { .Quoted } else { .Plain }
+                .Field => at = .Plain
+                .LineEnd => {
+                    if over { at = .Record; continue }
+                    if ends { continue }
+                    fail .Said { why: "new-line character seen in unquoted field - do you need to open the file with newline=''?" }
+                }
+                _ => {}
+            }
+            // Bytes 128 to 191 continue a character that is already counted.
+            if c < 128u8 || c >= 192u8 { long += 1 }
+            if long > LONGEST_CELL { fail .Said { why: "field larger than field limit ($LONGEST_CELL)" } }
+            cell.push_byte(c)
+        }
+        t.pos = stop
+        if at is .Record { return .Some(cells) }
+    }
+}
+
+/// A heading as lower-case ASCII words joined by `_`, without its unit.
+fn plain_heading(name: str, folds: std.Map<u32, str>, unit: regex.PcreMatcher) -> str fails { nea.db.Failure } {
+    let out = ""
+    let gap = false
+    for c in name.chars() {
+        let letters = if c < 128u32 { std.text.ascii_lower_str(std.text.from_scalar(c)) } else { folds.lookup(c) ?? "" }
+        let b: [u8] = letters
+        for x in b {
+            if !std.text.is_ascii_alnum(x) { gap = true; continue }
+            if gap && out.len() > 0 { out.push("_") }
+            gap = false
+            out.push_byte(x)
+        }
+    }
+    let .Some(g) = groups(unit, out)? else { return out }
+    out[..out.len() - group(g, 0).len()].clone()
+}
+
+/// `key:value` words with a hexadecimal key.
+pub fn table(words: str) -> std.Map<u32, str> {
+    let out: std.Map<u32, str> = std.Map.new()
+    for w in words.split_whitespace() {
+        let at = w.find(":") ?? 0
+        let code = std.num.parse_u64_radix(w[..at].clone(), 16) ?? 0
+        let _ = out.insert(code.to_u32(), w[at + 1..].clone())
+    }
+    out
+}
+
+/// The columns a figure may be in, best first.
+struct Column { at: Vec<u64>, per_second: Vec<bool> }
+
+struct Sheet { headings: Vec<str>, by_name: std.Map<str, u64>, patterns: Patterns }
+
+fn Sheet.column(s: Sheet, names: [str]) -> Column fails { nea.db.Failure } {
+    let c = Column { at: [], per_second: [] }
+    for n in names {
+        if s.by_name.lookup(n) is .Some(i) {
+            c.at.push(i)
+            c.per_second.push(groups(s.patterns.per_second, "${s.headings[i]} ")? is .Some(_))
+        }
+    }
+    c
+}
+
+/// The first filled-in cell and its place among the column's names.
+fn cell(c: Column, row: Vec<str>) -> Option<(str, u64)> {
+    for k in 0..c.at.len() {
+        if c.at[k] < row.len() && row[c.at[k]].len() > 0 { return .Some((trimmed(row[c.at[k]]), k)) }
+    }
+    .None
+}
+
+fn cell_text(c: Column, row: Vec<str>) -> Option<str> { if cell(c, row) is .Some((s, _)) { .Some(s) } else { .None } }
+
+/// A figure, with litres per second turned into litres per minute.
+fn Sheet.metric(s: Sheet, c: Column, row: Vec<str>) -> Option<f64> fails { nea.db.Failure } {
+    let .Some((value, k)) = cell(c, row) else { return .None }
+    let .Some(x) = s.patterns.read_number(value)? else { return .None }
+    let slow = c.per_second[k] || (value.contains("/") && groups(s.patterns.per_second, value)? is .Some(_))
+    .Some(if slow { nea.num.round(x * 60.0, 3) } else { x })
+}
+
+fn Sheet.count(s: Sheet, c: Column, row: Vec<str>) -> Option<i64> fails { nea.db.Failure } {
+    let .Some(x) = s.metric(c, row)? else { return .None }
+    if x.floor() == x { .Some(x.to_i64()) } else { .None }
+}
+
+fn times(text: str, b: u8) -> u64 {
+    let n: u64 = 0
+    let bytes: [u8] = text
+    for x in bytes { if x == b { n += 1 } }
+    n
+}
+
+fn first_line(text: str) -> str { text[..text.find("\n") ?? text.len()].clone() }
+
+/// Whole headings are matched: HI is not AHI, and a 95th percentile is not a median.
+fn read_csv(text: str) -> Found fails { nea.db.Failure } {
+    let from: u64 = 0
+    while from < text.len() {
+        let c = std.text.decode_char(text, from)
+        if !(c.c == 0xFEFFu32 || c.c == 32u32 || c.c == 13u32 || c.c == 10u32) { break }
+        from += c.len
+    }
+    let t = Table { text: text[from..].clone(), delimiter: ';' }
+    let header = first_line(t.text)
+    for d in [44u8, 9u8] { if times(header, d) > times(header, t.delimiter) { t.delimiter = d } }
+
+    let headings = t.next()? ?? []
+    if headings.len() == 0 { return Found { warnings: ["CSV file has no header row."] } }
+    let folds = if headings.all({ h => std.bytes.is_ascii(h) }) { std.Map.new() } else { table(nea.tables.PLAIN) }
+    let unit = pattern(r"_(?:cmh2o|cm_h2o|l_s|l_min|lpm|events_h|per_hour|h|hh_mm(?:_ss)?)\z")?
+    let by_name: std.Map<str, u64> = std.Map.new()
+    for h in headings {
+        if h.len() == 0 { continue }
+        let name = plain_heading(h, folds, unit)?
+        if name.contains("nea_sample_data") { return Found { warnings: [SAMPLE.clone()] } }
+        // Of two columns with one heading, the last counts.
+        let last: u64 = 0
+        for i in 0..headings.len() { if headings[i] == h { last = i } }
+        let _ = by_name.insert(name, last)
+    }
+    let s = Sheet { headings, by_name, patterns: Patterns.new()? }
+
+    let date = s.column(["sleep_date", "session_date", "date", "night", "jour", "nuit"])?
+    let usage = s.column([
+        "usage_hours", "usage", "usage_min", "usage_minutes", "usage_seconds", "duration", "duration_min", "duration_minutes",
+        "observance", "hours", "operating_time", "duree", "duree_d_utilisation", "duree_utilisation", "temps",
+    ])?
+    let units: Vec<str> = []
+    let named = pattern(r"(?:\b|_)(min(?:utes?)?|seconds?|hours?|h)\b")?
+    for i in usage.at {
+        let g = groups(named, s.headings[i])?
+        units.push(if g is .Some(found) { std.text.lower(group(found, 1)) } else { "" })
+    }
+    let ahi = s.column(["ahi", "iah", "total_ahi", "ahi_total", "apnea_hypopnea_index"])?
+    let large = s.column(["large_leak_pct", "large_leak", "leak_pct", "fuites_importantes"])?
+    let humidifier = s.column(["humidifier_level", "humidifier", "humid"])?
+    let comfort = s.column(["comfort_level_ccplus", "comfort", "cc_plus", "cc"])?
+    let rates = [
+        s.column(["oa_index", "oai", "obstructive_apnea", "oa"])?,
+        s.column(["ca_index", "cai", "central_apnea", "ca"])?,
+        s.column(["h_index", "hi", "hypopnea", "hypopnees"])?,
+        s.column(["rera_index", "rera"])?,
+        s.column(["snore_index", "snore", "ronflement"])?,
+        s.column(["fl_index", "flow_limitation", "fl_runs"])?,
+    ]
+    let pressure_min = s.column(["pressure_min", "min_pressure", "pression_min"])?
+    let pressure_median = s.column([
+        "pressure_median", "median_pressure", "avg_pressure", "average_pressure", "mean_pressure", "pression_moy", "pressure",
+    ])?
+    let pressure_p95 = s.column(["pressure_95", "pressure_p95", "p95_pressure", "pression_95", "95th_pressure"])?
+    let pressure_max = s.column(["pressure_max", "max_pressure", "pression_max"])?
+    let leak_median = s.column([
+        "leak_unintentional_median", "unintentional_leak_median", "leak_median", "median_leak", "average_leaks", "avg_leak",
+        "fuites_moy", "leak", "fuites",
+    ])?
+    let leak_p95 = s.column([
+        "leak_unintentional_p95", "unintentional_leak_95", "unintentional_leak_p95", "leak_95", "leak_p95", "fuites_95",
+    ])?
+    let mode = s.column(["mode", "therapy_mode"])?
+    let ahi_no_ch = s.column(["ahi_excluding_ch", "ahi_no_ch"])?
+    let counts = [s.column(["oa_count"])?, s.column(["ca_count"])?, s.column(["oh_count"])?, s.column(["ch_count"])?]
+    let source = s.column(["source", "source_type"])?
+    let sessions = s.column(["sessions"])?
+
+    let out = Found {}
+    let seen: std.Map<str, u64> = std.Map.new()
+    loop {
+        let .Some(row) = t.next()? else { break }
+        while row.len() == 0 {
+            let .Some(later) = t.next()? else { break }
+            row = later
+        }
+        if row.len() == 0 { break }
+        let line = t.line
+        let slept = read_date(cell_text(date, row) ?? "")
+        let hours: Option<f64> = .None
+        if cell(usage, row) is .Some((value, k)) { hours = s.patterns.read_hours(value, units[k])? }
+        let index = s.metric(ahi, row)?
+        let is_night = slept is .Some(_) && (hours ?? 0.0) > 0.0 && index is .Some(_) && row.len() <= s.headings.len()
+        if !is_night {
+            out.warnings.push("Skipped CSV line $line. Check the date, usage and AHI.")
+            continue
+        }
+        let share = s.metric(large, row)?
+        if (share ?? 0.0) > 100.0 {
+            out.warnings.push("Ignored an invalid large leak percentage on line $line.")
+            share = .None
+        }
+        let night = Night {
+            date: slept ?? "",
+            hours: hours ?? 0.0,
+            ahi: index ?? 0.0,
+            pressure_min: s.metric(pressure_min, row)?,
+            pressure_median: s.metric(pressure_median, row)?,
+            pressure_p95: s.metric(pressure_p95, row)?,
+            pressure_max: s.metric(pressure_max, row)?,
+            leak_median: s.metric(leak_median, row)?,
+            leak_p95: s.metric(leak_p95, row)?,
+            large_leak: share,
+            mode: cell_text(mode, row),
+            ahi_no_ch: s.metric(ahi_no_ch, row)?,
+            source: cell_text(source, row),
+            sessions: s.count(sessions, row)?,
+        }
+        if s.metric(humidifier, row)? is .Some(x) { night.humidifier = .Some(x.to_i64()) }
+        if s.metric(comfort, row)? is .Some(x) { night.comfort = .Some(x.to_i64()) }
+        for i in 0u64..6u64 { night.rates[i] = s.metric(rates[i], row)? ?? 0.0 }
+        for i in 0u64..4u64 { night.counts[i] = s.count(counts[i], row)? }
+        if seen.lookup(night.date) is .Some(k) {
+            out.warnings.push("Duplicate CSV date ${night.date}. Kept the last valid row.")
+            out.nights[k] = move night
+        } else {
+            let _ = seen.insert(night.date.clone(), out.nights.len())
+            out.nights.push(move night)
+        }
+    }
+    if out.nights.len() == 0 && out.warnings.len() == 0 { out.warnings.push("No dated nights found in CSV.") }
+    out
+}
+
+// Text and PDF -----------------------------------------------------------------------------------
+
+/// Where Python ends a line.
+fn is_line_end(c: u32) -> bool {
+    (c >= 10u32 && c <= 13u32) || (c >= 28u32 && c <= 30u32) || c == 0x85u32 || c == 0x2028u32 || c == 0x2029u32
+}
+
+/// A labelled figure of a period summary, with litres per second turned into litres per minute.
+fn labelled(text: str, label: str, p: Patterns, per_second: regex.PcreMatcher) -> Option<f64> fails { nea.db.Failure } {
+    // The blanks before a label stay on its own line; crossing lines finds nothing more and gets
+    // slow when a report has thousands of empty ones.
+    let shape = r"^[^\S\n]*(?:LABEL)(?:\s*\(([^)\n]*)\))?\s*[:=]?\s*(NUMBER)(?:[ \t]*(l\s*/\s*(?:s|min))\b)?(?=\s|/|$)"
+    let .Some(g) = groups(pattern(shape.replace("LABEL", label).replace("NUMBER", NUMBER))?, text)? else { return .None }
+    let .Some(x) = p.read_number(group(g, 2))? else { return .None }
+    let unit = if group(g, 3).len() > 0 { group(g, 3) } else { group(g, 1) }
+    .Some(if groups(per_second, unit)? is .Some(_) { nea.num.round(x * 60.0, 3) } else { x })
+}
+
+/// Reads a table of nights, or else the averages of a period. Averages never become a night.
+fn read_text(text: str) -> Found fails { nea.db.Failure } {
+    if groups(pattern(r"sample\s+data\W+synthetic\s+recordings|nightly\s+log\W+sample\s+data")?, text)? is .Some(_) {
+        return Found { warnings: [SAMPLE.clone()] }
+    }
+    let p = Patterns.new()?
+    let night = pattern(r"^\s*(DATE)\s+(DURATION)\s+(NUMBER)(?:\s+(NUMBER))?(?:\s+(NUMBER))?(?:\s|$)"
+        .replace("DATE", DATE).replace("DURATION", DURATION).replace("NUMBER", NUMBER))?
+    let out = Found {}
+    let seen: std.Map<str, u64> = std.Map.new()
+    let from: u64 = 0
+    let at: u64 = 0
+    while from < text.len() {
+        let end = at
+        if at < text.len() {
+            let c = std.text.decode_char(text, at)
+            at += c.len
+            if !is_line_end(c.c) { continue }
+        }
+        let line = text[from..end].clone()
+        from = if at > end { at } else { text.len() }
+        let .Some(g) = groups(night, line)? else { continue }
+        let hours = p.read_hours(group(g, 2), "")? ?? 0.0
+        let index = p.read_number(group(g, 3))?
+        if read_date(group(g, 1)) is .Some(date) && hours > 0.0 && index is .Some(_) {
+            let n = Night { date, hours, ahi: index ?? 0.0, leak_median: p.read_number(group(g, 4))?, pressure_median: p.read_number(group(g, 5))? }
+            if seen.lookup(n.date) is .Some(k) { out.nights[k] = move n }
+            else { let _ = seen.insert(n.date.clone(), out.nights.len()); out.nights.push(move n) }
+        }
+    }
+    if out.nights.len() > 0 { return out }
+
+    let per_second = pattern(r"\bl\s*/\s*s\b")?
+    let ahi = labelled(text, r"(?:total\s+)?(?:ahi|iah)|apnea[- ]hypopnea\s+index", p, per_second)?
+    let usage = groups(pattern(r"^[^\S\n]*(?:(?:average|mean|daily)\s+)?(?:usage|observance|dur[ée]e\s+moyenne)\s*[:=]?\s*(DURATION)".replace("DURATION", DURATION))?, text)?
+    let hours: Option<f64> = .None
+    if usage is .Some(g) { hours = p.read_hours(group(g, 1), "")? }
+    if ahi is .None && hours is .None {
+        return Found { warnings: ["Could not find a nightly table or labelled AHI or usage in this report."] }
+    }
+    // A print date or a birth date elsewhere in the report is not the end of the period.
+    let start: Option<str> = .None
+    let end: Option<str> = .None
+    if groups(pattern(r"(DATE)\s*(?:to|au|–|—|-)\s*(DATE)".replace("DATE", DATE))?, text)? is .Some(g) {
+        start = read_date(group(g, 1))
+        end = read_date(group(g, 2))
+        if start is .Some(a) && end is .Some(b) && a > b { start = .None; end = .None }
+    }
+    let leak = r"(?:unintentional\s+)?(?:leaks?|fuites?)"
+    let pressure = r"(?:pressure|pression)"
+    let p95 = r"(?:p\s*)?95(?:th|e|%)?\s*(?:percentile)?"
+    let typical = r"(?:(?:median|average|mean)\s+)?"
+    out.period = .Some(Period {
+        start,
+        end,
+        hours,
+        ahi,
+        pressure_median: labelled(text, r"TYPICAL(?!\s*95)".replace("TYPICAL", "$typical$pressure"), p, per_second)?,
+        pressure_p95: labelled(text, r"P95\s*KIND|KIND\s*P95".replace("P95", p95).replace("KIND", pressure), p, per_second)?,
+        leak_median: labelled(text, r"TYPICAL(?!\s*95)".replace("TYPICAL", "$typical$leak"), p, per_second)?,
+        leak_p95: labelled(text, r"P95\s*KIND|KIND\s*P95".replace("P95", p95).replace("KIND", leak), p, per_second)?,
+    })
+    out.warnings.push("Saved the period summary separately from individual nights.")
+    out
+}
+
+// Storing ----------------------------------------------------------------------------------------
+
+fn store_period(mut db: bsqlite.Database, p: Period, digest: str, mut sum: Summary) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let figures = [p.hours, p.ahi, p.pressure_median, p.pressure_p95, p.leak_median, p.leak_p95]
+    let before = nea.db.Rows.of(nea.db.query(mut db, "SELECT * FROM period_summaries WHERE checksum = ?", [nea.db.text(digest)])?)
+    if before.len() > 0 {
+        let names = ["usage_hours", "ahi", "pressure_median", "pressure_p95", "leak_unintentional_median", "leak_unintentional_p95"]
+        let same = before.cell(0, "start_date").as_str() == p.start && before.cell(0, "end_date").as_str() == p.end
+        for i in 0u64..6u64 { same = same && before.number(0, names[i]) == figures[i] }
+        if same { sum.skipped += 1; return }
+        sum.updated += 1
+    } else { sum.added += 1 }
+    let row: Vec<bsqlite.OwnedVal> = [nea.db.text(digest), nea.db.text_opt(p.start), nea.db.text_opt(p.end)]
+    for x in figures { row.push(nea.db.real_opt(x)) }
+    nea.db.run(
+        mut db,
+        r#"INSERT INTO period_summaries (
+               checksum, start_date, end_date, usage_hours, ahi, pressure_median, pressure_p95,
+               leak_unintentional_median, leak_unintentional_p95)
+           VALUES (?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(checksum) DO UPDATE SET
+               start_date = excluded.start_date, end_date = excluded.end_date,
+               usage_hours = excluded.usage_hours, ahi = excluded.ahi,
+               pressure_median = excluded.pressure_median, pressure_p95 = excluded.pressure_p95,
+               leak_unintentional_median = excluded.leak_unintentional_median,
+               leak_unintentional_p95 = excluded.leak_unintentional_p95"#,
+        row,
+    )?
+}
+
+/// Days from year 1 to the first of January of `year`.
+fn days_before(year: i64) -> i64 {
+    let y = year - 1
+    y * 365 + y / 4 - y / 100 + y / 400
+}
+
+/// A year the clock can handle, with the same weekdays and the same time zone rules as `year`.
+fn known_year(year: i64) -> i64 {
+    // The clock counts nanoseconds and only reaches from 1677 to 2262.
+    if year < 1700 { return 1700 }
+    if year <= 2200 { return year }
+    for y in 2100i64..2200i64 {
+        let same_length = days_before(y + 1) - days_before(y) == days_before(year + 1) - days_before(year)
+        if same_length && days_before(y) % 7 == days_before(year) % 7 { return y }
+    }
+    year
+}
+
+/// Ten in the evening of a night, in milliseconds. A report has no clock times; this only keeps the
+/// nights in order and must not date an event.
+fn evening(date: str) -> i64 needs { std.sys.Clock } fails { nea.db.Failure } {
+    let d = std.time.parse_date(date) catch { _ => fail .Said { why: "$date is not a date." } }
+    let year = whole_number(date[..4].clone(), 4)
+    let moved = (days_before(year) - days_before(known_year(year))) * 86400
+    (nea.clock.instant(nea.clock.civil_seconds(d, 22, 0, 0) - moved) + moved) * 1000
+}
+
+const COLUMNS: [str; 40] = [
+    "device_id", "session_key", "source_type", "sleep_date", "start_time_ms", "end_time_ms", "span_seconds", "usage_seconds",
+    "content_checksum", "ahi", "ahi_no_ch", "oa_count", "ca_count", "oh_count", "ch_count", "hypopnea_count", "rera_count",
+    "snore_count", "fl_count", "oahi", "cahi", "oa_index", "ca_index", "h_index", "rera_index", "snore_index", "fl_index",
+    "pressure_min", "pressure_median", "pressure_p95", "pressure_max", "leak_unintentional_median", "leak_unintentional_p95",
+    "large_leak_pct", "large_leak_seconds", "therapy_mode", "humidifier_level", "comfort_level", "raw_metadata_json", "updated_at",
+]
+
+/// Adds a night, or replaces every figure of the one already there.
+fn store_sql() -> str {
+    let names = ""
+    let marks = ""
+    let updates = ""
+    for c in COLUMNS {
+        if c == "updated_at" { continue }
+        if names.len() > 0 { names.push(", "); marks.push(",") }
+        names.push(c)
+        marks.push("?")
+        updates.push("$c = excluded.$c, ")
+    }
+    "INSERT INTO sessions ($names) VALUES ($marks) ON CONFLICT(device_id, session_key) DO UPDATE SET ${updates}updated_at = CURRENT_TIMESTAMP"
+}
+
+/// What an earlier import stored for a night.
+struct Known { key: str, checksum: str, notes_leak: bool }
+
+fn known_nights(mut db: bsqlite.Database, device: i64) -> std.Map<str, Known> needs { std.sys.Fs } fails { nea.db.Failure } {
+    let r = nea.db.Rows.of(nea.db.query(
+        mut db,
+        "SELECT id, sleep_date, session_key, source_type, content_checksum, raw_metadata_json FROM sessions WHERE device_id = ? AND source_type = 'access_lite' ORDER BY id",
+        [nea.db.int(device)],
+    )?)
+    let periods = nea.db.averages(mut db)?
+    let out: std.Map<str, Known> = std.Map.new()
+    for i in 0..r.len() {
+        let date = r.string(i, "sleep_date")
+        if !periods.leaves(r, i) || out.contains(date) { continue }
+        let _ = out.insert(date, Known {
+            key: r.string(i, "session_key"),
+            checksum: r.string(i, "content_checksum"),
+            notes_leak: r.string(i, "raw_metadata_json").contains("\"has_large_leak\""),
+        })
+    }
+    out
+}
+
+fn rate(n: i64, hours: f64) -> f64 { nea.num.round(n.to_f64() / hours, 3) }
+
+fn night_row(n: Night, device: i64, key: str, digest: str, file: str, format: str) -> Vec<bsqlite.OwnedVal> needs { std.sys.Clock } fails { nea.db.Failure } {
+    let start = evening(n.date)?
+    let seconds = nea.num.round(n.hours * 3600.0, 1)
+    let share = n.large_leak ?? 0.0
+
+    let index = n.rates.clone()
+    let count: [i64; 6] = [0, 0, 0, 0, 0, 0]
+    for i in 0u64..6u64 {
+        index[i] = nea.num.round(n.rates[i], 3)
+        count[i] = nea.num.round(n.rates[i] * n.hours, 0).to_i64()
+    }
+    // Measured counts replace the ones worked out from a rate. The file's own AHI still stands.
+    let oh = n.counts[2] ?? 0
+    let ch = n.counts[3] ?? 0
+    for i in 0u64..2u64 {
+        if n.counts[i] is .Some(c) { count[i] = c; index[i] = rate(c, n.hours) }
+    }
+    let oahi = 0.0
+    let cahi = 0.0
+    if n.counts[2] is .Some(_) && n.counts[3] is .Some(_) {
+        count[2] = oh + ch
+        index[2] = rate(oh + ch, n.hours)
+        if n.counts[0] is .Some(oa) && n.counts[1] is .Some(ca) {
+            oahi = rate(oa + oh, n.hours)
+            cahi = rate(ca + ch, n.hours)
+        }
+    }
+
+    let note = nea.json.Writer.new()
+    note.open()
+    note.text("report_file", file)
+    note.text("format", format)
+    note.bool("has_large_leak", n.large_leak is .Some(_))
+    note.text_opt("original_source", n.source.clone())
+    note.int_opt("original_sessions", n.sessions)
+    note.close()
+
+    let row: Vec<bsqlite.OwnedVal> = [
+        nea.db.int(device), nea.db.text(key), nea.db.text("access_lite"), nea.db.text(n.date), nea.db.int(start),
+        nea.db.int(start + nea.num.round(seconds * 1000.0, 0).to_i64()), nea.db.real(seconds), nea.db.real(seconds), nea.db.text(digest),
+        nea.db.real(nea.num.round(n.ahi, 3)), nea.db.real(nea.num.round(n.ahi_no_ch ?? n.ahi, 3)),
+        nea.db.int(count[0]), nea.db.int(count[1]), nea.db.int(oh), nea.db.int(ch),
+        nea.db.int(count[2]), nea.db.int(count[3]), nea.db.int(count[4]), nea.db.int(count[5]), nea.db.real(oahi), nea.db.real(cahi),
+    ]
+    for x in index { row.push(nea.db.real(x)) }
+    for x in [n.pressure_min, n.pressure_median, n.pressure_p95, n.pressure_max, n.leak_median, n.leak_p95] { row.push(nea.db.real_opt(x)) }
+    row.push(nea.db.real(nea.num.round(share, 2)))
+    row.push(nea.db.real(nea.num.round(share * seconds / 100.0, 1)))
+    row.push(nea.db.text_opt(n.mode.clone()))
+    row.push(nea.db.int_opt(n.humidifier))
+    row.push(nea.db.int_opt(n.comfort))
+    row.push(nea.db.text(note.to_str()))
+    row
+}
+
+fn store_all(mut db: bsqlite.Database, found: Found, path: str, digest: str, size: u64, archived: str, mut sum: Summary) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    // A report names no device, so its nights never count as an imported device's own.
+    nea.db.run(
+        mut db,
+        "INSERT INTO devices (serial) VALUES (?) ON CONFLICT(serial) DO UPDATE SET last_imported_at = CURRENT_TIMESTAMP",
+        [nea.db.text(SERIAL)],
+    )?
+    let device = nea.db.whole(nea.db.query(mut db, "SELECT id FROM devices WHERE serial = ?", [nea.db.text(SERIAL)])?.rows[0].vals[0])
+    nea.db.run(
+        mut db,
+        "INSERT OR IGNORE INTO imported_files (device_serial, relative_path, sha256, file_size, archived_path) VALUES (?, ?, ?, ?, ?)",
+        [nea.db.text(SERIAL), nea.db.text("reports/${sum.file}"), nea.db.text(digest), nea.db.int(size.to_i64()), nea.db.text(archived)],
+    )?
+    let changed: Vec<str> = []
+    if found.period is .Some(p) {
+        store_period(mut db, p, digest, mut sum)?
+        if p.end is .Some(d) { sum.dates.push(d.clone()) }
+    } else {
+        let known = known_nights(mut db, device)?
+        let sql = store_sql()
+        for n in found.nights {
+            sum.dates.push(n.date.clone())
+            let key = "access_lite:night:${n.date}"
+            if known.get_view(n.date) is .Some(k) {
+                if k.checksum == digest && k.notes_leak { sum.skipped += 1; continue }
+                key = k.key.clone()
+                sum.updated += 1
+            } else { sum.added += 1 }
+            nea.db.run(mut db, sql, night_row(n, device, key, digest, sum.file, sum.format)?)?
+            changed.push(n.date.clone())
+        }
+    }
+    std.slice.sort(mut sum.dates.view_of_mut())
+    if changed.len() > 0 { nea.db.rebuild_nights(mut db, .Some(changed))? }
+    nea.db.run(
+        mut db,
+        "INSERT INTO import_runs (source_type, source_path, sessions_added, sessions_updated, sessions_skipped, status, notes) VALUES ('access_lite', ?, ?, ?, ?, 'ok', ?)",
+        [
+            nea.db.text(path), nea.db.int(sum.added.to_i64()), nea.db.int(sum.updated.to_i64()), nea.db.int(sum.skipped.to_i64()),
+            nea.db.text("Imported ${std.text.upper(sum.format)} report"),
+        ],
+    )?
+}
+
+/// Whether a file is a report by its name.
+pub fn is_report(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    name.ends_with(".pdf") || name.ends_with(".csv") || name.ends_with(".txt")
+}
+
+fn looks_like_csv(text: str) -> bool fails { nea.db.Failure } {
+    let from: u64 = 0
+    while from < text.len() {
+        let c = std.text.decode_char(text, from)
+        if !is_space(c.c) { break }
+        from += c.len
+    }
+    let header = first_line(text[from..].clone())
+    if groups(pattern("date|night|jour|nuit")?, header)? is .None { return false }
+    times(header, ',') >= 2 || times(header, ';') >= 2 || times(header, '\t') >= 2
+}
+
+fn read(bytes: [u8], mut format: str) -> Found fails { nea.db.Failure } {
+    if format == "pdf" { return read_text(nea.pdftext.extract(bytes)?)? }
+    let start: u64 = if bytes.len() >= 3 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 { 3 } else { 0 }
+    let text = std.text.from_utf8_lossy(bytes[start..])
+    if format == "csv" || looks_like_csv(text)? { format = "csv"; return read_csv(text)? }
+    format = "txt"
+    read_text(text)?
+}
+
+/// Stores a report's nights, or its averages, and keeps a copy of the file. A file without either
+/// changes nothing and says why in its warnings.
+pub fn import_report(mut db: bsqlite.Database, path: str, raw_dir: str) -> Summary needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail .Said { why: "Could not read $path." } }
+    let sum = Summary { file: std.path.file_name(path) ?? path }
+    let name = std.text.ascii_lower_str(sum.file)
+    sum.format = name[name.len() - std.num.min(name.len(), 3)..].clone()
+    let found = read(bytes, mut sum.format)?
+    sum.warnings = found.warnings.clone()
+    if found.nights.len() == 0 && found.period is .None { return sum }
+
+    let digest = nea.session.hex(std.crypto.sha256(bytes))
+    let folder = "$raw_dir/reports"
+    let archived = "$folder/${digest[..10]}_${sum.file}"
+    try {
+        if !std.sys.Fs.exists(archived)? {
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.Fs.write_atomic(archived, bytes)?
+        }
+    } catch { _ => fail .Said { why: "Could not keep a copy of the report in $folder." } }
+    nea.db.change(mut db) { mut db => store_all(mut db, found, path, digest, bytes.len(), archived, mut sum)? }?
+    sum
+}
+
+test "dates put the day first unless only the month fits, and must exist" {
+    assert (read_date("2026-01-05") ?? "") == "2026-01-05"
+    assert (read_date("07/01/2026") ?? "") == "2026-01-07"
+    assert (read_date("01/28/2026") ?? "") == "2026-01-28"
+    assert read_date("01-28-2026") is .None
+    assert (read_date("29.02.2024") ?? "") == "2024-02-29"
+    assert read_date("29.02.2100") is .None
+}
+
+test "durations and figures follow the Python version" {
+    let p = Patterns.new()?
+    assert (p.read_hours("7h 15m", "")? ?? 0.0) == 7.25
+    assert (p.read_hours("07:30:00", "")? ?? 0.0) == 7.5
+    assert (p.read_hours("6,5", "")? ?? 0.0) == 6.5
+    assert (p.read_hours("390", "")? ?? 0.0) == 6.5
+    assert (p.read_hours("12", "min")? ?? 0.0) == 0.2
+    assert p.read_hours("05:99", "")? is .None
+    assert p.read_hours("25h", "")? is .None
+    assert (p.read_number("8,6 L/min")? ?? 0.0) == 8.6
+    assert p.read_number("-3")? is .None
+    assert p.read_number("12345678")? is .None
+}
+
+test "a table row is a night and a broken row is a warning" {
+    let found = read_csv("Date;Durée;IAH;HI;Fuites moy (L/s)\n25/11/2026;7h 15m;4,5;1;0,1\n26/11/2026;7h;;2;0\n")?
+    assert found.nights.len() == 1
+    assert found.nights[0].date == "2026-11-25"
+    assert found.nights[0].hours == 7.25
+    assert found.nights[0].ahi == 4.5
+    assert found.nights[0].rates[2] == 1.0
+    assert (found.nights[0].leak_median ?? 0.0) == 6.0
+    assert found.warnings == ["Skipped CSV line 3. Check the date, usage and AHI."]
+}
+
+test "averages stay a period and sample files are refused" {
+    let found = read_text("Period: 01/11/2026 to 27/11/2026\nAverage Usage: 6h 54m\nTotal AHI: 2.9 /h\n95th Pressure: 10.2 cmH2O")?
+    assert found.nights.len() == 0
+    let .Some(period) = found.period else { fail nea.db.Failure.Said { why: "no period" } }
+    assert (period.start ?? "") == "2026-11-01"
+    assert (period.hours ?? 0.0) == 6.9
+    assert (period.ahi ?? 0.0) == 2.9
+    assert (period.pressure_p95 ?? 0.0) == 10.2
+    assert period.pressure_median is .None
+    assert read_text("Sample data - Synthetic recordings\n2026-11-25 7h 15m 4.5")?.warnings == [SAMPLE.clone()]
+}
+
+test "far years keep their weekdays" {
+    for y in [2262i64, 2500i64, 9999i64] {
+        let near = known_year(y)
+        assert near >= 2100 && near < 2200
+        assert days_before(near) % 7 == days_before(y) % 7
+    }
+    assert known_year(2026) == 2026
+}

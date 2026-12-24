@@ -69,6 +69,11 @@ fn report(added: u64, updated: u64, skipped: u64, warnings: [str]) needs { std.s
     for w in warnings { say("  $w") }
 }
 
+fn import_report(o: Options, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { nea.db.Failure } {
+    let s = nea.db.with(o.db) { mut db => nea.access_lite.import_report(mut db, path, o.raw_dir)? }?
+    report(s.added, s.updated, s.skipped, s.warnings)
+}
+
 /// Answers the page until the program is told to stop.
 fn serve(o: Options) needs { std.sys.Host } fails { nea.db.Failure } {
     // Opening the database first brings an older one up to date, and says so now if it can't.
@@ -93,8 +98,10 @@ fn run() needs { std.sys.Host, std.tasks.Tasks } fails { nea.db.Failure } {
         "serve" => serve(o)?
         "import" => {
             if o.words.len() < 2 { fail .Said { why: "Usage: nea import CARD-FOLDER or FILE" } }
-            import(o, o.words[1])?
+            if nea.access_lite.is_report(o.words[1]) { import_report(o, o.words[1])? } else { import(o, o.words[1])? }
         }
+        // What the program reads in a PDF, for a report whose figures it doesn't find.
+        "report-text" if o.words.len() > 1 => say(nea.pdftext.extract(std.sys.Fs.read(o.words[1]) catch { _ => fail .Said { why: "Could not read ${o.words[1]}." } })?)
         _ => fail .Said { why: "Unknown command $verb." }
     }
 }

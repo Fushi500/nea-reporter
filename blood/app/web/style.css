@@ -26,8 +26,10 @@ button:disabled { opacity: .4; cursor: default; }
 /* The nights */
 .nights { background: var(--night); color: var(--pale); display: flex; flex-direction: column; min-height: 0; }
 .nights :focus-visible { outline-color: var(--moon); outline-offset: -2px; }
-.nights header { display: flex; align-items: center; gap: 8px; padding: 18px 18px 14px; }
-.nights header strong { font-size: 21px; letter-spacing: -.02em; color: white; margin-right: auto; }
+.nights header { display: flex; align-items: center; gap: 6px; padding: 18px 18px 14px; }
+.nights header :is(button, .button) { padding: 0 11px; }
+.back { font-weight: 600; color: var(--moon); margin-right: auto; text-decoration: none; white-space: nowrap; }
+.back:hover { text-decoration: underline; }
 .nights header :is(button, .button):not(.go) { background: var(--night-2); color: white; }
 .nights header :is(button, .button):not(.go):hover { background: #3a3946; }
 .sample { padding: 0 18px 12px; font-size: 13px; }

@@ -1,0 +1,51 @@
+/* The first screen: one column, big words. The nights are the dark part, the chosen one is lit. */
+.simple { display: block; height: auto; font-size: 17px; line-height: 1.5; --good: #1d7a4c; --watch: #b4510a; }
+.simple > header, .simple main { width: min(640px, 100%); margin: 0 auto; padding: 0 20px; }
+.simple > header { display: flex; align-items: center; gap: 8px; padding-block: 18px; }
+.simple > header strong { font-size: 21px; letter-spacing: -.02em; margin-right: auto; }
+.simple .button, .simple button { min-height: 38px; font-size: 15px; }
+.simple main { padding-block: 22px 48px; }
+.simple .made-up { background: #fff0cf; padding: 8px 14px; border-radius: 6px; margin-bottom: 24px; font-size: 15px; }
+.which { color: var(--soft); }
+.simple h1 { font-size: clamp(32px, 7.5vw, 46px); line-height: 1.1; letter-spacing: -.03em; margin: 4px 0 10px; text-wrap: balance; }
+.lead { font-size: 20px; line-height: 1.4; margin-bottom: 26px; max-width: 34em; text-wrap: pretty; }
+.simple ul { list-style: none; margin: 0; padding: 0; border-bottom: 1px solid var(--line); }
+.simple li { border-top: 1px solid var(--line); }
+.simple ul li { display: grid; grid-template-columns: 28px 1fr auto; gap: 2px 12px; padding: 15px 0; align-items: center; }
+.simple ul svg { width: 28px !important; height: 28px !important; padding: 5px; border-radius: 50%; background: var(--good); color: white; stroke-width: 2.2 !important; }
+.watch svg { background: var(--watch) !important; } .unknown svg { background: #77748a !important; }
+.simple li h2 { font-size: 18px; font-weight: 600; }
+.simple li strong { font-size: 18px; text-align: right; }
+.watch strong { color: var(--watch); } .unknown strong { color: var(--soft); }
+.simple li p { grid-column: 2 / 4; color: var(--soft); font-size: 16px; }
+.do { background: var(--wash); border-radius: 10px; padding: 15px 18px 17px; margin: 24px 0; }
+.do h2, .week h2 { font-size: 17px; }
+.do .button { margin-top: 12px; }
+.week { background: var(--night); color: var(--pale); border-radius: 10px; padding: 16px 18px; }
+.week h2 { color: white; font-weight: 600; }
+.week div { position: relative; display: flex; gap: 8px; height: 118px; margin-top: 26px; }
+.week i { position: absolute; left: 0; right: 0; border-top: 1px dashed #8e8ba3; font-style: normal; font-size: 12px; line-height: 1; z-index: 1; pointer-events: none; padding-top: 3px; color: white; }
+.week a { flex: 1; min-width: 0; display: flex; align-items: flex-end; }
+.week b { flex: 1; background: var(--band); border-radius: 4px 4px 0 0; position: relative; min-height: 2px; }
+.week a:hover b { background: #8b88a1; }
+.week a[aria-current] b { background: var(--moon); }
+.week em { position: absolute; bottom: 100%; left: 0; right: 0; text-align: center; font-style: normal; font-weight: 700; color: #ff9d7f; line-height: 1.4; }
+.week :focus-visible { outline-color: var(--moon); }
+.week p { display: flex; gap: 8px; font-size: 13px; line-height: 1.4; margin-top: 7px; }
+.week span { flex: 1; min-width: 0; text-align: center; overflow: hidden; }
+.week .now { color: white; font-weight: 700; }
+.simple footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 20px; margin-top: 22px; font-size: 15px; color: var(--soft); }
+.simple footer a { color: var(--ink); font-weight: 600; }
+.simple ol { list-style: none; }
+.simple ol li { display: grid; grid-template-columns: 210px 1fr; gap: 8px 18px; align-items: center; padding: 16px 0; }
+.simple ol li p { grid-column: auto; }
+@media (max-width: 520px) {
+  .simple ul li { grid-template-columns: 28px 1fr; }
+  .simple li strong { grid-column: 2; text-align: left; }
+  .simple li p { grid-column: 2; }
+  .simple ol li { grid-template-columns: 1fr; }
+  .simple > header .button, .simple > header button { padding: 0 11px; }
+  .week { margin-inline: -8px; padding-inline: 12px; }
+  .week div, .week p { gap: 5px; }
+  .week span { font-size: 11px; }
+}

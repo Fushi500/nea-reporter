@@ -203,6 +203,7 @@ fn page(req: http.Request, path: str) -> http.Response needs { std.sys.Clock, st
         if req.route_id() == 13 { let s = sheet(req)?; return html(200, nea.db.with(path) { mut db => nea.page.draw_sheet(mut db, s)? }?) }
         let v = view(req)?
         html(200, nea.db.with(path) { mut db => match req.route_id() {
+            9 => nea.page.draw_simple(mut db, v)?
             11 => nea.page.draw_night(mut db, v)?
             12 => nea.page.draw_list(mut db, v, asked(req, "before") ?? "")?
             _ => nea.page.draw(mut db, v)?
@@ -221,7 +222,8 @@ pub layer Site(move db: str, move raw_dir: str, move sample: str): http.App need
         b.add(.Get, "/api/health", 5)?
         b.add(.Get, "/api/notes", 6)?
         b.add(.Put, "/api/notes/{date}", 7)?
-        b.add(.Get, "/", 10)?
+        b.add(.Get, "/", 9)?
+        b.add(.Get, "/details", 10)?
         b.add(.Get, "/night", 11)?
         b.add(.Get, "/nights", 12)?
         b.add(.Get, "/sheet", 13)?
@@ -239,7 +241,7 @@ pub layer Site(move db: str, move raw_dir: str, move sample: str): http.App need
     fn handle(mut req: http.Request) -> http.Response {
         let answer = if stranger(req) is .Some(why) { failed(403, why) } else {
             http.unmatched_response(req) ?? match req.route_id() {
-                10 | 11 | 12 | 13 | 15 => nea.server.page(req, nea.server.chosen(req, db, sample))
+                9 | 10 | 11 | 12 | 13 | 15 => nea.server.page(req, nea.server.chosen(req, db, sample))
                 20 | 21 | 22 | 23 | 24 | 25 => nea.server.take_in(req, db, raw_dir, now)
                 16 => nea.server.about(db)
                 14 => return nea.server.file(req.param(1) ?? "").with_header("X-Content-Type-Options", "nosniff")

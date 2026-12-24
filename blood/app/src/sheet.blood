@@ -36,7 +36,7 @@ fn Sheet.query(s: Sheet) -> str {
 pub fn draw_sheet(mut db: bsqlite.Database, s: Sheet) -> str needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
     let p = covered(mut db, s)?
     let h = ""
-    head(["style.css", "sheet.css"], ["sheet.js"], "For the doctor", mut h)
+    head("en", ["style.css", "sheet.css"], ["sheet.js"], "For the doctor", mut h)
     h.push("<body class='paper'>")
     bar(p, s, mut h)
     h.push("<main><header><div><h1>${if p.nights.len() > 0 { "Therapy, ${nea.show.span(p.range.start, p.range.end)}" } else { "Therapy" }}</h1><p>")
@@ -73,7 +73,7 @@ pub fn draw_sheet(mut db: bsqlite.Database, s: Sheet) -> str needs { std.sys.Clo
 /// The choices above the sheet, which stay off the paper.
 fn bar(p: nea.report.Period, s: Sheet, mut h: str) {
     let sample = if s.is_sample { "data=sample&amp;" } else { "" }
-    h.push("<form class='bar' action='/sheet'><a class='button' href='/${if s.is_sample { "?data=sample" } else { "" }}'>Back to the nights</a>")
+    h.push("<form class='bar' action='/sheet'><a class='button' href='/details${if s.is_sample { "?data=sample" } else { "" }}'>Back to the nights</a>")
     if s.is_sample { h.push("<input type='hidden' name='data' value='sample'>") }
     if p.first is .Some(first) && p.last is .Some(last) {
         let all = (midnight(last) - midnight(first)) / 86400 + 1

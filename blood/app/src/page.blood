@@ -38,10 +38,10 @@ pub fn draw(mut db: bsqlite.Database, v: View) -> str needs { std.sys.Clock, std
     let p = nea.report.period(mut db, .None, .None, .None)?
     let h = ""
     opening(v, mut h)
-    h.push("<aside class='nights'><header><strong>Néa</strong><button class='go' data-sync>Sync</button><button data-open='add'>Add files</button>")
+    h.push("<aside class='nights'><header><a class='back' href='/${if v.is_sample { "?data=sample" } else { "" }}'>‹ Pe scurt</a><button class='go' data-sync>Sync</button><button data-open='add'>Add files</button>")
     if p.nights.len() + p.reports.len() > 0 { h.push("<a class='button' href='/sheet${if v.is_sample { "?data=sample" } else { "" }}'>For the doctor</a>") }
     h.push("</header>")
-    if v.is_sample { h.push("<p class='sample'>These nights are made up. <a href='/?data=mine' data-whole>Show mine</a></p>") }
+    if v.is_sample { h.push("<p class='sample'>These nights are made up. <a href='/details' data-whole>Show mine</a></p>") }
     if p.nights.len() > 0 {
         h.push("<div class='hours' aria-hidden='true'><span>")
         for k in [22i64, 24, 26, 28, 30, 32] { h.push("<i style='left:${across(k.to_f64())}%'>${nea.clock.two(k % 24)}</i>") }
@@ -51,7 +51,7 @@ pub fn draw(mut db: bsqlite.Database, v: View) -> str needs { std.sys.Clock, std
     list(mut db, p, v, "", mut h)?
     h.push("</nav></aside>")
     night(mut db, p, v, mut h)?
-    add_dialog(mut h)
+    add_dialog(false, mut h)
     h.push("</body></html>")
     h
 }
@@ -78,16 +78,16 @@ pub fn trouble(why: str) -> str {
     h
 }
 
-fn head(styles: [str], scripts: [str], title: str, mut h: str) {
+fn head(lang: str, styles: [str], scripts: [str], title: str, mut h: str) {
     let a = "/a/${nea.assets.VERSION}"
-    h.push("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>$title</title><link rel='icon' href='$a/nea.svg'>")
+    h.push("<!doctype html><html lang='$lang'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>$title</title><link rel='icon' href='$a/nea.svg'>")
     for s in styles { h.push("<link rel='stylesheet' href='$a/$s'>") }
     for s in scripts { h.push("<script defer src='$a/$s'></script>") }
     h.push("</head>")
 }
 
 fn opening(v: View, mut h: str) {
-    head(["style.css"], ["signals.js", "page.js"], "Néa", mut h)
+    head("en", ["style.css"], ["signals.js", "page.js"], "Néa", mut h)
     h.push("<body${if v.is_sample { " data-sample='1'" } else { "" }}>")
 }
 
@@ -130,7 +130,7 @@ fn list(mut db: bsqlite.Database, p: nea.report.Period, v: View, before: str, mu
             let i = end - 1 - step
             let date = r.string(i, "sleep_date")
             if date[..7] != month[..] { month = date[..7].clone(); month_row(r, i, mut h) }
-            h.push("<a href='${v.to("/", date, 0)}' data-night='$date'${if date == shown { " aria-current='true'" } else { "" }}><time>${nea.show.weekday(date)}</time><svg viewBox='0 0 1400 16' preserveAspectRatio='none' aria-hidden='true'>")
+            h.push("<a href='${v.to("/details", date, 0)}' data-night='$date'${if date == shown { " aria-current='true'" } else { "" }}><time>${nea.show.weekday(date)}</time><svg viewBox='0 0 1400 16' preserveAspectRatio='none' aria-hidden='true'>")
             let ticks: [str; 4] = ["", "", "", ""]
             while k > 0 && parts.string(k - 1, "sleep_date") == date {
                 k -= 1
@@ -232,7 +232,7 @@ fn step(v: View, r: nea.db.Rows, name: str, shape: str, to: Option<u64>) -> str 
     let picture = "<svg viewBox='0 0 16 16' aria-hidden='true'><path d='$shape'/></svg>"
     let .Some(i) = to else { return "<button disabled aria-label='$name'>$picture</button>" }
     let date = r.string(i, "sleep_date")
-    "<a class='button' aria-label='$name' href='${v.to("/", date, 0)}' data-night='$date'>$picture</a>"
+    "<a class='button' aria-label='$name' href='${v.to("/details", date, 0)}' data-night='$date'>$picture</a>"
 }
 
 fn ago(date: str) -> str needs { std.sys.Clock } {
@@ -292,7 +292,7 @@ fn signals(mut db: bsqlite.Database, v: View, date: str, parts: nea.db.Rows, k: 
         h.push("<div class='choice' role='group' aria-label='Parts of the night'>")
         for n in 0..parts.len() {
             let p = parts.whole(n, "id")
-            h.push("<a href='${v.to("/", date, p)}' data-night='$date'${if n == k { " aria-current='true'" } else { "" }}>${nea.show.clock(parts.whole(n, "start_time_ms"))}–${nea.show.clock(parts.whole(n, "end_time_ms"))}</a>")
+            h.push("<a href='${v.to("/details", date, p)}' data-night='$date'${if n == k { " aria-current='true'" } else { "" }}>${nea.show.clock(parts.whole(n, "start_time_ms"))}–${nea.show.clock(parts.whole(n, "end_time_ms"))}</a>")
         }
         h.push("</div>")
     }
@@ -352,14 +352,22 @@ fn first_time(p: nea.report.Period, mut h: str) {
     h.push("<main id='night' class='empty'><h1>${if p.reports.len() > 0 { "No single nights yet" } else { "Bring in your nights" }}</h1>")
     h.push("<ol><li><button class='go' data-sync>Sync over Bluetooth</button><p>Wake the Néa and turn its Bluetooth on. It is only read, never changed.</p></li>")
     h.push("<li><button data-open='add'>Add files</button><p>The SD card's folder, or a report from Access Lite. You can also drop them anywhere here.</p></li>")
-    h.push("<li><a class='button' href='/?data=sample' data-whole>Look around first</a><p>Thirty made-up nights.</p></li></ol><p class='hint'>Everything stays on this computer.</p></main>")
+    h.push("<li><a class='button' href='/details?data=sample' data-whole>Look around first</a><p>Thirty made-up nights.</p></li></ol><p class='hint'>Everything stays on this computer.</p></main>")
 }
 
-fn add_dialog(mut h: str) {
-    h.push("<dialog id='add' aria-label='Add nights'><form method='dialog'><button aria-label='Close'><svg viewBox='0 0 16 16' aria-hidden='true'><path d='m3 3 10 10M13 3 3 13'/></svg></button></form><h2>Add nights</h2><div data-status></div><fieldset>")
-    h.push("<div class='drop'><p>Drop the SD card's folder or your files here</p><button type='button' class='go' data-pick='folder'>Choose folder</button> <button type='button' data-pick='files'>Choose files</button>")
-    h.push("<small>Card files, ZIP, Access Lite PDF, CSV or TXT, saved Bluetooth JSON</small><input name='folder' type='file' multiple webkitdirectory hidden><input name='files' type='file' multiple hidden></div>")
-    h.push("<details><summary>Bluetooth options</summary><label>Device address<input name='address' placeholder='Found by itself'></label><label class='check'><input type='checkbox' name='full'>Read the older nights again</label><button type='button' data-sync>Sync</button></details>")
-    h.push("<details><summary>ez Share Wi-Fi card</summary><form data-ezshare><label>Card address<input name='url' type='url' required pattern='https?://.+' value='http://ezshare.card'></label><button>Read card</button></form></details>")
+/// The first words are for the detailed screens, the second for the plain one.
+fn add_dialog(is_plain: bool, mut h: str) {
+    let words = [
+        ("Add nights", "Adaugă nopți"), ("Close", "Închide"), ("Drop the SD card's folder or your files here", "Trage aici folderul de pe card sau fișierele"), ("Choose folder", "Alege folderul"),
+        ("Choose files", "Alege fișiere"), ("Card files, ZIP, Access Lite PDF, CSV or TXT, saved Bluetooth JSON", "Fișiere de pe card, ZIP, rapoarte Access Lite (PDF, CSV, TXT) sau citiri Bluetooth salvate (JSON)"),
+        ("Bluetooth options", "Opțiuni Bluetooth"), ("Device address", "Adresa aparatului"), ("Found by itself", "Se găsește singură"), ("Read the older nights again", "Citește din nou și nopțile vechi"), ("Sync", "Citește"),
+        ("ez Share Wi-Fi card", "Card Wi-Fi ez Share"), ("Card address", "Adresa cardului"), ("Read card", "Citește cardul"),
+    ]
+    let w = [if is_plain { x.1.clone() } else { x.0.clone() } for x in words]
+    h.push("<dialog id='add' aria-label='${w[0]}'><form method='dialog'><button aria-label='${w[1]}'><svg viewBox='0 0 16 16' aria-hidden='true'><path d='m3 3 10 10M13 3 3 13'/></svg></button></form><h2>${w[0]}</h2><div data-status></div><fieldset>")
+    h.push("<div class='drop'><p>${nea.show.esc(w[2])}</p><button type='button' class='go' data-pick='folder'>${w[3]}</button> <button type='button' data-pick='files'>${w[4]}</button>")
+    h.push("<small>${w[5]}</small><input name='folder' type='file' multiple webkitdirectory hidden><input name='files' type='file' multiple hidden></div>")
+    h.push("<details><summary>${w[6]}</summary><label>${w[7]}<input name='address' placeholder='${w[8]}'></label><label class='check'><input type='checkbox' name='full'>${w[9]}</label><button type='button' data-sync>${w[10]}</button></details>")
+    h.push("<details><summary>${w[11]}</summary><form data-ezshare><label>${w[12]}<input name='url' type='url' required pattern='https?://.+' value='http://ezshare.card'></label><button>${w[13]}</button></form></details>")
     h.push("</fieldset></dialog><button class='toast' data-open='add' hidden></button>")
 }

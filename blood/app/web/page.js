@@ -4,6 +4,9 @@
 const $ = (what, from = document) => from.querySelector(what);
 const $$ = (what, from = document) => [...from.querySelectorAll(what)];
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+// The plain screen speaks Romanian, the detailed ones English.
+const isPlain = document.documentElement.lang === "ro";
+const t = (en, ro) => (isPlain ? ro : en);
 const isSample = !!document.body.dataset.sample;
 const list = $(".nights nav");
 
@@ -18,7 +21,7 @@ async function show(href, isBack) {
     const answer = await fetch("/night" + at.search);
     text = await answer.text();
     if (!answer.ok) return location.assign(href);
-  } catch { return say("Néa is not running. Start it again."); }
+  } catch { return say(t("Néa is not running. Start it again.", "Aplicația nu mai rulează. Pornește-o din nou.")); }
   if (mine !== turn) return;
   await saveNote();
   if (!isBack) history.pushState(null, "", at);
@@ -63,11 +66,11 @@ document.addEventListener("click", (e) => {
   if (b.dataset.open) $(`#${b.dataset.open}`).showModal();
   else if ("sync" in b.dataset) sync();
   else if (b.dataset.pick) $(`#add [name="${b.dataset.pick}"]`).click();
-  else if ("done" in b.dataset) location.assign("/");
+  else if ("done" in b.dataset) location.assign(isPlain ? "/" : "/details");
 });
 // Up and down walk the nights from anywhere that doesn't use the keys itself.
 document.addEventListener("keydown", (e) => {
-  if ((e.key !== "ArrowDown" && e.key !== "ArrowUp") || e.target.closest("textarea, input, select, dialog, [role=slider]") || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (!list || (e.key !== "ArrowDown" && e.key !== "ArrowUp") || e.target.closest("textarea, input, select, dialog, [role=slider]") || e.metaKey || e.ctrlKey || e.altKey) return;
   const rows = $$("a[data-night]", list);
   const next = rows[rows.findIndex((a) => a.hasAttribute("aria-current")) + (e.key === "ArrowDown" ? 1 : -1)];
   if (!next) return;
@@ -106,9 +109,9 @@ addEventListener("pagehide", () => saveNote(true));
 
 async function ask(url, init) {
   let answer;
-  try { answer = await fetch(url, init); } catch { throw new Error("Néa is not running. Start it again."); }
+  try { answer = await fetch(url, init); } catch { throw new Error(t("Néa is not running. Start it again.", "Aplicația nu mai rulează. Pornește-o din nou.")); }
   const body = await answer.json().catch(() => ({}));
-  if (!answer.ok) throw new Error(typeof body.detail === "string" ? body.detail : `Error ${answer.status}`);
+  if (!answer.ok) throw new Error(typeof body.detail === "string" ? body.detail : `${t("Error", "Eroarea")} ${answer.status}`);
   return body;
 }
 
@@ -126,12 +129,30 @@ async function follow() {
     const r = await ask("/api/import/status");
     if (r.detail) throw new Error(r.detail);
     if (!r.state) return r;
-    if (r.state === "stopped") throw new Error("The import stopped before its end. Try again.");
+    if (r.state === "stopped") throw new Error(t("The import stopped before its end. Try again.", "Citirea s-a oprit înainte de capăt. Mai încearcă o dată."));
     const nights = r.doing.match(/\[(\d+)\] (\d{4}-\d\d-\d\d)/);
-    if (nights) line.textContent = `Reading from your Néa: ${nights[1]} nights so far`;
-    else if (/^\[BLE\] Connected/.test(r.doing)) line.textContent = "Connected. Reading your nights…";
-    else if (/files read$/.test(r.doing)) line.textContent = `Reading the card: ${r.doing}`;
+    if (nights) line.textContent = t(`Reading from your Néa: ${nights[1]} nights so far`, `Citesc din aparat: noaptea ${nights[1]}`);
+    else if (/^\[BLE\] Connected/.test(r.doing)) line.textContent = t("Connected. Reading your nights…", "Conectat. Citesc nopțile…");
+    else if (/files read$/.test(r.doing)) line.textContent = t(`Reading the card: ${r.doing}`, "Citesc cardul…");
   }
+}
+
+// What the program says of a failure, for someone who has only the device in front of them. What isn't
+// here stays as it was said: a strange message is better than none.
+function inPlainWords(why) {
+  for (const [sign, words] of [
+    [/permission denied/, "Mac-ul nu lasă aplicația să folosească Bluetooth. Deschide Configurări sistem, Intimitate și securitate, Bluetooth, și pornește Néa Reporter."],
+    [/pairing required/, "Aparatul cere împerechere. Trezește-i ecranul, apasă din nou „Adu nopțile noi” și acceptă cererea care apare pe Mac."],
+    [/Bluetooth is turned off/, "Bluetooth-ul calculatorului e oprit. Pornește-l și mai încearcă o dată."],
+    [/No SEFAM Néa Auto found/, "Nu găsesc aparatul. Trezește-i ecranul, verifică în meniul lui că Bluetooth-ul e pornit și stai aproape de el."],
+    [/runs on the Mac/, "Citirea prin Bluetooth merge doar de pe Mac."],
+    [/Another import is still running/, "Încă citesc nopțile. Așteaptă să se termine."],
+    [/Wi-Fi card|ez Share endpoint/, "Cardul Wi-Fi nu răspunde. Leagă calculatorul la rețeaua cardului și mai încearcă o dată."],
+    [/too large/, "Sunt prea multe fișiere odată. Alege mai puține nopți."],
+    [/password-protected/, "Arhiva ZIP are parolă. Dezarhiveaz-o și alege folderul."],
+    [/^(Choose a Néa|No readable records|No files found|Could not read the SD card)/, "Nu am găsit nopți în ce ai ales. Alege folderul întreg de pe card sau un raport Access Lite."],
+  ]) if (sign.test(why)) return words;
+  return `Nu am putut citi nopțile. ${why}`;
 }
 
 async function run(message, work) {
@@ -147,12 +168,16 @@ async function run(message, work) {
     await work();
     const r = await follow();
     const isNew = r.sessions_added || r.sessions_updated;
-    box.innerHTML = `<div role="status"><h3>${isNew ? "Done" : "Nothing new"}</h3><p>${r.sessions_added} added, ${r.sessions_updated} updated, ${r.sessions_skipped} already here</p>${
-      r.warnings?.length ? `<details><summary>${r.warnings.length} remark${r.warnings.length > 1 ? "s" : ""} about the files</summary><ul>${r.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></details>` : ""}<button type="button" class="go" data-done>Show the nights</button></div>`;
-    if (!dialog.open) say(isNew ? "New nights are in" : "Nothing new");
+    const title = isNew ? t("Done", "Gata") : t("Nothing new", "Nimic nou");
+    const counts = t(`${r.sessions_added} added, ${r.sessions_updated} updated, ${r.sessions_skipped} already here`,
+      `${r.sessions_added} adăugate, ${r.sessions_updated} completate, ${r.sessions_skipped} erau deja aici`);
+    const n = r.warnings?.length;
+    box.innerHTML = `<div role="status"><h3>${title}</h3><p>${counts}</p>${
+      n ? `<details><summary>${t(`${n} remark${n > 1 ? "s" : ""} about the files`, "Observații despre fișiere")}</summary><ul>${r.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></details>` : ""}<button type="button" class="go" data-done>${t("Show the nights", "Vezi noaptea")}</button></div>`;
+    if (!dialog.open) say(isNew ? t("New nights are in", "Au venit nopți noi") : title);
   } catch (e) {
-    box.innerHTML = `<p class="warning" role="alert">${esc(e.message)}</p>`;
-    if (!dialog.open) say("The nights could not be read");
+    box.innerHTML = `<p class="warning" role="alert">${esc(isPlain ? inPlainWords(e.message) : e.message)}</p>`;
+    if (!dialog.open) say(t("The nights could not be read", "Nu am putut citi nopțile"));
   }
   busy = false;
   $("fieldset", dialog).disabled = false;
@@ -161,18 +186,18 @@ async function run(message, work) {
 
 function sync() {
   const q = new URLSearchParams({ address: $("#add [name=address]").value.trim(), full: $("#add [name=full]").checked ? "1" : "" });
-  run("Looking for your Néa…", () => ask(`/api/import/ble?${q}`, { method: "POST" }));
+  run(t("Looking for your Néa…", "Caut aparatul…"), () => ask(`/api/import/ble?${q}`, { method: "POST" }));
 }
 document.addEventListener("submit", (e) => {
   if (!("ezshare" in e.target.dataset)) return;
   e.preventDefault();
-  run("Reading the Wi-Fi card…", () => ask("/api/import/ezshare?url=" + encodeURIComponent(e.target.elements.url.value.trim()), { method: "POST" }));
+  run(t("Reading the Wi-Fi card…", "Citesc cardul Wi-Fi…"), () => ask("/api/import/ezshare?url=" + encodeURIComponent(e.target.elements.url.value.trim()), { method: "POST" }));
 });
 document.addEventListener("change", (e) => {
   if (e.target.type !== "file") return;
   const items = [...e.target.files].map((file) => ({ file, path: file.webkitRelativePath || file.name }));
   e.target.value = "";
-  if (items.length) run("Reading the files…", () => upload(items));
+  if (items.length) run(t("Reading the files…", "Citesc fișierele…"), () => upload(items));
 });
 
 // One file at a time to the program, a few on the way at once: no copy of the whole card in memory.
@@ -185,7 +210,7 @@ async function upload(items) {
     while (next < items.length) {
       const { file, path } = items[next++];
       await ask(`/api/import/file?${new URLSearchParams({ batch, path })}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file });
-      line.textContent = `Reading the files: ${++sent} of ${items.length}`;
+      line.textContent = t("Reading the files: ", "Citesc fișierele: ") + `${++sent} / ${items.length}`;
     }
   }
   try { await Promise.all([lane(), lane(), lane(), lane()]); }
@@ -223,9 +248,9 @@ addEventListener("drop", (e) => {
   depth = 0;
   document.body.classList.remove("dropping");
   const files = dropped(e.dataTransfer);
-  run("Reading the files…", async () => upload(await files));
+  run(t("Reading the files…", "Citesc fișierele…"), async () => upload(await files));
 });
 
 if ($("#night") && list) { ready(); watchEnd(); }
 // An import goes on without the page: a page opened meanwhile picks it up again.
-ask("/api/import/status").then((r) => { if (r.state === "running") run("Reading your nights…", () => {}); }, () => {});
+ask("/api/import/status").then((r) => { if (r.state === "running") run(t("Reading your nights…", "Citesc nopțile…"), () => {}); }, () => {});

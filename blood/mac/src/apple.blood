@@ -1,0 +1,127 @@
+/// The few Objective-C and C calls the Bluetooth sync needs, as Apple declares them. Blood stops the
+/// program when an `Obj` turns out to be nil, so whatever Apple may leave out is an `Option`.
+namespace nea_mac
+
+@derive(Copy) @repr(transparent)
+pub struct Obj { priv raw: u64 }
+@derive(Copy) @repr(transparent)
+pub struct Class { priv raw: u64 }
+@derive(Copy) @repr(transparent)
+struct Sel { priv raw: u64 }
+
+@derive(Copy) @repr(C)
+struct Pipe { read: i32 = -1, write: i32 = -1 }
+
+@derive(Copy) @repr(C)
+struct Watched { fd: i32, wanted: i16, got: i16 = 0 }
+
+/// Only a program's `main` or a test can open this; everything else asks for it.
+pub extern service Apple {
+    fn get_class(name: std.ffi.CStr) -> Option<Class> = "objc_getClass";
+    fn new_class(parent: Class, name: std.ffi.CStr, extra: u64) -> Class = "objc_allocateClassPair";
+    fn register_class(c: Class) = "objc_registerClassPair";
+    fn selector(name: std.ffi.CStr) -> Sel = "sel_registerName";
+    fn add_method(c: Class, name: Sel, code: u64, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    fn get_protocol(name: std.ffi.CStr) -> Option<Obj> = "objc_getProtocol";
+    fn add_protocol(c: Class, p: Obj) -> u8 = "class_addProtocol";
+    fn create(c: Class, extra: u64) -> Obj = "class_createInstance";
+    fn extra(o: Obj) -> std.ffi.MutPtr<i32> = "object_getIndexedIvars";
+    fn put(to: std.ffi.MutPtr<i32>, @ptr from: [i32], bytes: u64) -> u64 = "memcpy";
+    fn retain(o: Obj) -> Obj = "objc_retain";
+    fn release(o: Obj) = "objc_release";
+    fn pool() -> u64 = "objc_autoreleasePoolPush";
+    fn end_pool(p: u64) = "objc_autoreleasePoolPop";
+
+    fn new_queue(name: std.ffi.CStr, kind: u64) -> Obj = "dispatch_queue_create";
+    fn release_queue(q: Obj) = "dispatch_release";
+    fn run_on(q: Obj, what: u64, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_sync_f";
+
+    fn pipe(mut ends: Pipe) -> i32 = "pipe";
+    fn poll(mut one: Watched, count: u32, wait_ms: i32) -> i32 = "poll";
+    fn read(fd: i32, mut into: [u8]) -> i64 = "read";
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write";
+    fn close(fd: i32) -> i32 = "close";
+
+    @objc_class("NSObject") fn object_class() -> Class;
+    @objc_class("NSArray") fn array_class() -> Class;
+    @objc_class("NSData") fn data_class() -> Class;
+    @objc_class("NSString") fn string_class() -> Class;
+    @objc_class("NSUUID") fn identifier_class() -> Class;
+    @objc_class("CBUUID") fn uuid_class() -> Class;
+    @objc_class("CBManager") fn manager_class() -> Class;
+    @objc_class("CBCentralManager") fn central_class() -> Class;
+
+    @objc("alloc") fn alloc(c: Class) -> Obj;
+    @objc("stringWithUTF8String:") fn string(c: Class, s: std.ffi.CStr) -> Obj;
+    @objc("UTF8String") fn utf8(s: Obj) -> std.ffi.CStr;
+    @objc("description") fn description(o: Obj) -> Obj;
+    @objc("isEqual:") fn equal(a: Obj, b: Obj) -> bool;
+    @objc("dataWithBytes:length:") fn data(c: Class, @ptr bytes: [u8], n: u64) -> Obj;
+    @objc("length") fn length(d: Obj) -> u64;
+    @objc("getBytes:length:") fn copy_bytes(d: Obj, @ptr mut into: [u8], n: u64);
+    @objc("arrayWithObject:") fn array(c: Class, o: Obj) -> Obj;
+    @objc("arrayByAddingObject:") fn array_with(a: Obj, o: Obj) -> Obj;
+    @objc("count") fn count(a: Obj) -> u64;
+    @objc("objectAtIndex:") fn at(a: Obj, i: u64) -> Obj;
+    @objc("containsObject:") fn holds(a: Obj, o: Obj) -> bool;
+    @objc("objectForKey:") fn get(dictionary: Obj, key: Obj) -> Option<Obj>;
+    @objc("initWithUUIDString:") fn init_identifier(o: Obj, s: Obj) -> Option<Obj>;
+    @objc("UUIDString") fn identifier_text(o: Obj) -> Obj;
+    @objc("UUIDWithString:") fn uuid(c: Class, s: Obj) -> Obj;
+
+    @objc("authorization") fn authorization(c: Class) -> i64;
+    @objc("initWithDelegate:queue:") fn init_central(o: Obj, delegate: Obj, queue: Obj) -> Obj;
+    @objc("state") fn state(o: Obj) -> i64;
+    @objc("scanForPeripheralsWithServices:options:") fn scan(central: Obj, services: Option<Obj>, options: Option<Obj>);
+    @objc("stopScan") fn stop_scan(central: Obj);
+    @objc("retrievePeripheralsWithIdentifiers:") fn retrieve(central: Obj, identifiers: Obj) -> Option<Obj>;
+    @objc("connectPeripheral:options:") fn connect(central: Obj, peripheral: Obj, options: Option<Obj>);
+    @objc("cancelPeripheralConnection:") fn cancel(central: Obj, peripheral: Obj);
+    @objc("setDelegate:") fn set_delegate(o: Obj, delegate: Option<Obj>);
+    @objc("identifier") fn identifier(peripheral: Obj) -> Obj;
+    @objc("name") fn name(peripheral: Obj) -> Option<Obj>;
+    @objc("discoverServices:") fn discover_services(peripheral: Obj, uuids: Obj);
+    @objc("services") fn services(peripheral: Obj) -> Option<Obj>;
+    @objc("discoverCharacteristics:forService:") fn discover_characteristics(peripheral: Obj, uuids: Obj, service_: Obj);
+    @objc("characteristics") fn characteristics(service_: Obj) -> Option<Obj>;
+    @objc("UUID") fn uuid_of(o: Obj) -> Obj;
+    @objc("value") fn value(characteristic: Obj) -> Option<Obj>;
+    @objc("setNotifyValue:forCharacteristic:") fn notify(peripheral: Obj, on: bool, characteristic: Obj);
+    @objc("readValueForCharacteristic:") fn read_value(peripheral: Obj, characteristic: Obj);
+    @objc("writeValue:forCharacteristic:type:") fn write_value(peripheral: Obj, data: Obj, characteristic: Obj, kind: i64);
+    @objc("maximumWriteValueLengthForType:") fn longest_write(peripheral: Obj, kind: i64) -> u64;
+
+    @c_symbol("nea_mac_nothing") fn nothing_code() -> std.ffi.CFn<fn(u64) -> ()>;
+    @c_symbol("nea_mac_state") fn state_code() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("nea_mac_found") fn found_code() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>, Option<Obj>) -> ()>;
+    @c_symbol("nea_mac_connected") fn connected_code() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj) -> ()>;
+    @c_symbol("nea_mac_failed") fn failed_code() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>;
+    @c_symbol("nea_mac_ended") fn ended_code() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>;
+    @c_symbol("nea_mac_services") fn services_code() -> std.ffi.CFn<fn(Obj, Sel, Obj, Option<Obj>) -> ()>;
+    @c_symbol("nea_mac_characteristics") fn characteristics_code() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>;
+    @c_symbol("nea_mac_subscribed") fn subscribed_code() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>;
+    @c_symbol("nea_mac_value") fn value_code() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, Option<Obj>) -> ()>;
+}
+
+fn text_object(s: str) -> Obj needs { Apple } {
+    provide { std.mem.Arena } { Apple.string(Apple.string_class(), std.ffi.CStr.from_str(s) ?? c"") }
+}
+
+fn text_of(o: Obj) -> str needs { Apple } { Apple.utf8(o).to_str() ?? "" }
+
+fn bytes_of(d: Obj) -> Vec<u8> needs { Apple } {
+    let n = Apple.length(d)
+    let out: Vec<u8> = [0u8 for _ in 0..n]
+    if n > 0 { Apple.copy_bytes(d, mut out.view_of_mut(), n) }
+    out
+}
+
+/// The first object in `list` whose UUID is `wanted`.
+fn with_uuid(list: Option<Obj>, wanted: Obj) -> Option<Obj> needs { Apple } {
+    let .Some(all) = list else { return .None }
+    for i in 0..Apple.count(all) {
+        let o = Apple.at(all, i)
+        if Apple.equal(Apple.uuid_of(o), wanted) { return .Some(o) }
+    }
+    .None
+}

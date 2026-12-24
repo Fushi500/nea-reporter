@@ -325,6 +325,7 @@ fn visit(found: Heard, known: std.Set<str>, wanted: Wanted) -> Reading needs { n
 
 /// Listens for the first Néa nearby.
 fn find() -> Heard needs { nea.Radio, std.sys.Clock } fails { nea.db.Failure } {
+    errdefer nea.Radio.close()
     try {
         nea.Radio.scan()?
         let until = std.sys.Clock.now() + SCAN_MS * 1_000_000

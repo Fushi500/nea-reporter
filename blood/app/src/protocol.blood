@@ -1,6 +1,6 @@
 /// The Néa's Bluetooth messages. The device is medical and this program only reads it, so
 /// `command` refuses every opcode outside `READ_OPCODES`. That list is the one in the Python
-/// version's `ALLOWED_READ_OPCODES`; `tests/opcodes.sh` compares the two files.
+/// version's `ALLOWED_READ_OPCODES`; `parity.py opcodes` compares the two files.
 namespace nea.protocol
 
 pub const SERVICE: str = "0000abf0-0000-1000-8000-00805f9b34fb"

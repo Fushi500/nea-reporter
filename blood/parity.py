@@ -2,11 +2,12 @@
 """Runs the Python version and the Blood version on the same generated input and compares every
 stored value and every answer. Python, because it has to call the Python version itself.
 
-    ../ingest/.venv/bin/python parity.py [ble] [sync] [card] [api] [csv]
+    ../ingest/.venv/bin/python parity.py [opcodes] [ble] [sync] [card] [api] [csv]
 """
 
 import json
 import os
+import re
 import sqlite3
 import struct
 import subprocess
@@ -123,6 +124,15 @@ def ble_archive(path, count, minutes, seed):
     path.write_text(json.dumps({"device": {"ble_name": "1265R00000001BLE", "serial": "1265R00000001", "firmware": "VER :A010600", "settings": {"status": 1, "clock_display": "22:00", "ramp_minutes": 99}}, "sessions": items}))
 
 
+def check_opcodes(tmp):
+    """The device is medical: Blood may send exactly the read commands Python may, no others."""
+    found = re.findall(r'READ_OPCODES: str = "(.*)"', (HERE / "app/src/protocol.blood").read_text())
+    python = "".join(sorted(map(chr, sefam_ble.ALLOWED_READ_OPCODES)))
+    if [sorted(x) for x in found] != [sorted(python)]:
+        problems.append(f"allowed device commands: {python!r} in Python, {found} in Blood")
+    print(f"Allowed device commands: {len(python)}")
+
+
 def check_ble(tmp):
     first, second = tmp / "a.json", tmp / "b.json"
     ble_archive(first, 12, 400, 1)
@@ -145,7 +155,7 @@ def check_sync(tmp):
     pretend_nea.check(HERE / "build" / "nea-sync-check", tmp, problems, compare)
 
 
-CHECKS = {"ble": check_ble, "sync": check_sync}
+CHECKS = {"opcodes": check_opcodes, "ble": check_ble, "sync": check_sync}
 
 if __name__ == "__main__":
     base = HERE.parent / "data" / "bench"

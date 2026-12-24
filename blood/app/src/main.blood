@@ -52,14 +52,22 @@ fn import(o: Options, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdi
     for w in s.warnings { say("  $w") }
 }
 
+fn import_report(o: Options, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { nea.db.Failure } {
+    let s = nea.db.with(o.db) { mut db => nea.access_lite.import_report(mut db, path, o.raw_dir)? }?
+    say("${s.added} added, ${s.updated} updated, ${s.skipped} skipped")
+    for w in s.warnings { say("  $w") }
+}
+
 fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { nea.db.Failure } {
     let o = read_options()?
     let verb = if o.words.len() > 0 { o.words[0].clone() } else { "open" }
     match verb {
         "import" => {
             if o.words.len() < 2 { fail .Said { why: "Usage: nea import FILE" } }
-            import(o, o.words[1])?
+            if nea.access_lite.is_report(o.words[1]) { import_report(o, o.words[1])? } else { import(o, o.words[1])? }
         }
+        // What the program reads in a PDF, for a report whose figures it doesn't find.
+        "report-text" if o.words.len() > 1 => say(nea.pdftext.extract(std.sys.Fs.read(o.words[1]) catch { _ => fail .Said { why: "Could not read ${o.words[1]}." } })?)
         _ => fail .Said { why: "Unknown command $verb." }
     }
 }

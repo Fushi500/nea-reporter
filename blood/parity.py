@@ -2,7 +2,7 @@
 """Runs the Python version and the Blood version on the same generated input and compares every
 stored value and every answer. Python, because it has to call the Python version itself.
 
-    ../ingest/.venv/bin/python parity.py [ble] [card] [api] [csv]
+    ../ingest/.venv/bin/python parity.py [ble] [reports] [card] [api] [csv]
 """
 
 import json
@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "ingest"))
 
 import numpy as np  # noqa: E402
+import parity_reports  # noqa: E402
 
 from nea_ingest import fixture_generator, schema, sefam_ble  # noqa: E402
 
@@ -134,7 +135,11 @@ def check_ble(tmp):
     same([json.loads(x.read_text()) for x in a], [json.loads(x.read_text()) for x in b], "Bluetooth archive")
 
 
-CHECKS = {"ble": check_ble}
+def check_reports(tmp):
+    parity_reports.check(tmp, NEA, same, compare_databases)
+
+
+CHECKS = {"ble": check_ble, "reports": check_reports}
 
 if __name__ == "__main__":
     base = HERE.parent / "data" / "bench"

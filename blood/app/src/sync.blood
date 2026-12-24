@@ -1,0 +1,383 @@
+/// The Bluetooth adapter, as the sync needs it. `nea.mac` provides the real one on a Mac; the
+/// tests provide a pretend Néa.
+namespace nea
+
+pub service nea.Radio {
+    /// Starts listening for devices nearby.
+    fn scan() fails { nea.db.Failure };
+    /// The next device heard within `wait_ms`.
+    fn heard(wait_ms: u64) -> Option<nea.sync.Heard> fails { nea.db.Failure };
+    /// Stops listening, connects, and finds the Néa's service. Returns the link's packet size (MTU).
+    fn connect(address: str, wait_ms: u64) -> u64 fails { nea.db.Failure };
+    fn subscribe() fails { nea.db.Failure };
+    /// Reads the notifying characteristic, which makes the computer offer to pair.
+    fn offer_pairing();
+    fn write(packet: [u8]) fails { nea.db.Failure };
+    /// The next notification, or `.None` once `wait_ms` passed without one.
+    fn next(wait_ms: u64) -> Option<Vec<u8>> fails { nea.db.Failure };
+    /// Ends the connection. Does nothing when there is none.
+    fn close();
+}
+
+/// Reads the Néa's recordings over Bluetooth: the device's answers, its ring of recordings walked
+/// from the newest back, and what to do when something goes missing on the way.
+namespace nea.sync
+
+const BLOCK: u64 = 98
+const SCAN_MS: u64 = 10000
+const CONNECT_MS: u64 = 15000
+
+const MODELS: [str; 8] = ["1265R", "1266R", "1277R", "1278R", "1279R", "1280R", "1281R", "1282R"]
+
+pub struct Heard { pub name: str, pub address: str, pub has_service: bool }
+
+pub struct Wanted {
+    pub db: str
+    /// Where the untouched bytes are kept; `.None` keeps no copy.
+    pub raw_dir: Option<str> = .None
+    pub address: str = ""
+    pub max_sessions: u64 = 100
+    /// Reads every recording again instead of stopping at the first one already stored.
+    pub full: bool = false
+}
+
+/// What one visit to the device brought back.
+pub struct Reading {
+    pub device: nea.ble.Device
+    pub sessions: Vec<nea.session.Session>
+    pub warnings: Vec<str>
+    pub stopped_early: bool
+}
+
+struct Link { joiner: nea.protocol.Joiner, block: u64 }
+
+fn broken<T>(why: str) -> T fails { nea.db.Failure } { fail .Said { why: why.clone() } }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("[BLE] $line\n") }
+
+fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+fn py_bool(b: bool) -> str { if b { "True" } else { "False" } }
+
+/// Says in the program's own words what the system's Bluetooth complained about.
+pub fn explain(why: str) -> str {
+    let low = std.text.ascii_lower_str(why)
+    if low.contains("denied") || low.contains("unauthorized") || low.contains("not authorized") {
+        return "macOS Bluetooth permission denied. Run `nea sync` directly from your Mac Terminal (not over SSH) and enable Terminal in System Settings → Privacy & Security → Bluetooth."
+    }
+    if needs_pairing(low) {
+        return "BLE pairing required (Encryption is insufficient). Wake the SEFAM Néa Auto screen, retry sync, and accept the macOS Bluetooth pairing prompt."
+    }
+    if low.contains("powered off") || low.contains("bluetooth is turned off") {
+        return "Bluetooth is turned off on this computer. Enable Bluetooth and retry."
+    }
+    why.clone()
+}
+
+fn needs_pairing(low: str) -> bool { low.contains("encryption is insufficient") || low.contains("code=15") }
+
+/// A Néa's advertised name: its model, 8 characters of serial, then `BLE`.
+pub fn is_nea_name(name: str) -> bool {
+    let b: [u8] = std.text.ascii_lower_str(name)
+    let tail: [u8] = "ble"
+    for model in MODELS {
+        let m: [u8] = std.text.ascii_lower_str(model)
+        for at in 0..b.len() {
+            if at + 16 > b.len() { break }
+            if b[at..at + 5] == m && b[at + 13..at + 16] == tail { return true }
+        }
+    }
+    false
+}
+
+/// Throws away what arrived late for an earlier question.
+fn Link.drain(mut l: Link) needs { nea.Radio } fails { nea.db.Failure } {
+    while nea.Radio.next(0)? is .Some(_) {}
+    l.joiner.reset()
+}
+
+fn Link.next_frame(mut l: Link, wait_ms: u64) -> Option<Vec<u8>> needs { nea.Radio, std.sys.Clock } fails { nea.db.Failure } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    let left = wait_ms
+    loop {
+        let .Some(packet) = nea.Radio.next(left)? else { return .None }
+        if l.joiner.feed(packet) is .Some(frame) { return .Some(frame) }
+        left = until.saturating_sub(std.sys.Clock.now()) / 1_000_000
+    }
+}
+
+/// The only place that writes to the device; the frame comes from `nea.protocol`.
+fn send(frame: [u8], gap_ms: i64) needs { nea.Radio, std.sys.Clock } fails { nea.db.Failure } {
+    let parts = nea.protocol.packets(frame)
+    for part in parts {
+        nea.Radio.write(part)?
+        if parts.len() > 1 { pause(gap_ms) }
+    }
+}
+
+fn refused(e: nea.protocol.Refused) -> str {
+    match e { .NotReadOnly { opcode } => "Refusing to build non-read-only SEFAM opcode 0x${std.text.fmt_hex_u64(opcode.to_u64(), 2)}" }
+}
+
+/// Asks one short question and returns the device's answer.
+fn Link.ask(mut l: Link, opcode: u8) -> Vec<u8> needs { nea.Radio, std.sys.Clock } fails { nea.db.Failure } {
+    let frame = nea.protocol.command(opcode, []) catch { e => fail .Said { why: refused(e) } }
+    let asked = "b'@"
+    asked.push_byte(opcode)
+    asked.push("'")
+    let why = ""
+    for attempt in 1u64..=2u64 {
+        l.drain()?
+        send(frame, 15)?
+        match l.next_frame(5000)? {
+            .None => why = "Timeout waiting for $asked (attempt $attempt)"
+            .Some(answer) => {
+                let good = nea.protocol.sum_holds(answer)
+                let bad_kind = answer.len() < 7 || answer[0] != '@' || answer[4] > 250u8
+                if good && !bad_kind { return answer }
+                why = "Device returned invalid/error frame for $asked (chk_ok=${py_bool(good)}, err=${py_bool(bad_kind)}, hex=${nea.session.hex(answer)})"
+            }
+        }
+        pause(80)
+    }
+    broken(why)?
+}
+
+/// Reads up to 98 bytes of the device's memory. The answer may take several frames, and a short
+/// one may follow to end it.
+fn Link.read_block(mut l: Link, address: u32, size: u64) -> Vec<u8> needs { nea.Radio, std.sys.Clock } fails { nea.db.Failure } {
+    let frame = nea.protocol.read_memory(address, size.to_u16()) catch { e => fail .Said { why: refused(e) } }
+    let at = nea.ble.hex32(address)
+    let why = "Failed to read ${size}B at $at"
+    for attempt in 1u64..=2u64 {
+        l.drain()?
+        send(frame, 10)?
+        let out: Vec<u8> = []
+        let is_first = true
+        let is_bad = false
+        let until = std.sys.Clock.now() + 6_000_000_000
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= until { break }
+            let left = std.num.max((until - now) / 1_000_000, 20)
+            let .Some(part) = l.next_frame(std.num.min(if out.len() >= size { 80 } else { 2500 }, left))? else {
+                if out.len() < size {
+                    why = "@U timeout at $at (${out.len()}/${size}B, attempt $attempt)"
+                    is_bad = true
+                }
+                break
+            }
+            let good = nea.protocol.sum_holds(part)
+            let bad_kind = part.len() < 7 || part[0] != '@' || part[4] > 250u8
+            if !good || bad_kind {
+                why = "@U error/checksum fail at $at (chk_ok=${py_bool(good)}, err=${py_bool(bad_kind)})"
+                is_bad = true
+                break
+            }
+            if out.len() >= size && part.len() <= 10 { break }
+            // The first frame repeats the size before the data.
+            let from: u64 = if is_first { 7 } else { 5 }
+            if part.len() > from + 2 { out.push_bytes(part[from..part.len() - 2]) }
+            is_first = false
+        }
+        if !is_bad && out.len() >= size { return out[..size].to_vec() }
+        pause(80)
+    }
+    broken(why)?
+}
+
+fn Link.read_straight(mut l: Link, from: u32, to: u64) -> Vec<u8> needs { nea.Radio, std.sys.Clock } fails { nea.db.Failure } {
+    let out: Vec<u8> = []
+    let at = from.to_u64()
+    if to <= at { return out }
+    if to - at > nea.session.MAX_BYTES {
+        fail .Said { why: "Refusing oversized QSPI read (${to - at} bytes at ${nea.ble.hex32(from)})" }
+    }
+    while at < to {
+        let n = std.num.min(l.block, to - at)
+        out.push_bytes(l.read_block(at.to_u32(), n)?)
+        at += n
+    }
+    out
+}
+
+/// Reads from `from` up to `to`, going around the end of the ring when `to` lies before `from`.
+fn Link.read_range(mut l: Link, from: u32, to: u32, r: nea.protocol.Ring) -> Vec<u8> needs { nea.Radio, std.sys.Clock } fails { nea.db.Failure } {
+    if to >= from { return l.read_straight(from, to.to_u64())? }
+    let out = l.read_straight(from, r.start.to_u64() + r.size.to_u64())?
+    out.push_bytes(l.read_straight(r.start, to.to_u64())?)
+    out
+}
+
+/// Who the device is, and the header of its newest recording.
+fn Link.identify(mut l: Link, found: Heard) -> (nea.ble.Device, nea.protocol.Ring, Vec<u8>) needs { nea.Radio, std.sys.Clock } fails { nea.db.Failure } {
+    let kind = nea.protocol.device_type(l.ask('g')?)
+    let serial = nea.protocol.serial(l.ask('&')?)
+    let firmware = nea.protocol.firmware(l.ask('i')?)
+    let hours_seconds = nea.protocol.hour_meter(l.ask('+')?)
+    let settings = if nea.protocol.settings_json(l.ask('!')?) is .Some(w) { w.to_str() } else { "{}" }
+    let layout = l.ask('Y')?
+    let .Some(ring) = nea.protocol.ring(layout) else { fail .Said { why: "Invalid @Y RamSizeAdr response (len=${layout.len()})" } }
+    let newest = l.ask('C')?
+    let header = newest[5..newest.len() - 2].to_vec()
+    let d = nea.ble.Device {
+        name: found.name.clone(),
+        address: found.address.clone(),
+        model: nea.protocol.model_name(kind),
+        model_code: if serial.len() >= 5 { serial[..5].clone() } else { "1265R" },
+        serial,
+        kind,
+        firmware,
+        hours_seconds,
+        settings,
+        ring: .Some(ring),
+    }
+    (move d, ring, move header)
+}
+
+/// Walks the ring from the newest recording back until it meets one in `known`, the oldest one, or
+/// one that can't be read. The recordings come back oldest first.
+fn Link.read_all(mut l: Link, found: Heard, known: std.Set<str>, wanted: Wanted) -> Reading needs { nea.Radio, std.sys.Clock, std.sys.Stdio } fails { nea.db.Failure } {
+    let (device, ring, newest) = l.identify(found)?
+    let out = Reading { device, sessions: [], warnings: [], stopped_early: false }
+    if !nea.session.has_header(newest) {
+        out.warnings.push("Current session struct (@C) did not contain a 0xFEA1 header")
+        return out
+    }
+    let ring_end = ring.start.to_u64() + ring.size.to_u64()
+    let start = std.bytes.load_u32_le(newest, 4)
+    let end = ring.last
+    let is_around = false
+    let visited: std.Set<u32> = std.Set.new()
+    let mode = if wanted.full || known.len() == 0 { "full" } else { "incremental" }
+    say("Connected to ${out.device.serial} (${out.device.firmware}), QSPI lastPtr=${nea.ble.hex32(end)}, walking ($mode) from ${nea.ble.hex32(start)}...")
+
+    while out.sessions.len() < wanted.max_sessions {
+        if start == end || !ring.contains(start) || visited.contains(start) { break }
+        // Once around, the walk has passed every recording when it is back before the newest.
+        if is_around && ring.last > start { break }
+        let _ = visited.insert(start)
+
+        let size = if end >= start { end.to_i64() - start.to_i64() } else { ring_end.to_i64() - start.to_i64() + end.to_i64() - ring.start.to_i64() }
+        if size < nea.session.HEADER.to_i64() || size > nea.session.MAX_BYTES.to_i64() {
+            out.warnings.push("Stopped ring walk at ${nea.ble.hex32(start)}: unexpected session size ${size}B")
+            break
+        }
+
+        let body_at = ring.advance(start, nea.session.HEADER.to_i64())
+        let header = if start.to_u64() + nea.session.HEADER <= ring_end { l.read_block(start, nea.session.HEADER)? } else { l.read_range(start, body_at, ring)? }
+        if !nea.session.has_header(header) { break }
+
+        // Everything older than a stored recording is stored too.
+        let key = "ble_qspi:${std.bytes.load_u32_le(header, 10)}"
+        if !wanted.full && known.contains(key) {
+            out.stopped_early = true
+            say("  Reached already-synced session $key; stopping early (fetched ${out.sessions.len()} new session(s)).")
+            break
+        }
+
+        let raw = header.clone()
+        if size > nea.session.HEADER.to_i64() { raw.push_bytes(l.read_range(body_at, end, ring)?) }
+        if !nea.session.checksum_holds(raw) {
+            pause(100)
+            raw = l.read_range(start, end, ring)?
+        }
+        let read = try nea.session.parse(raw, start, end)
+        let older = match move read {
+            .Err(_) => {
+                out.warnings.push("Session at ${nea.ble.hex32(start)} (${raw.len()}B) failed checksum; stopping ring walk")
+                break
+            }
+            .Ok(s) => {
+                let hours = std.text.fmt_f64_fixed_ties_even(s.useful_seconds.to_f64() / 3600.0, 2)
+                let clock = nea.clock.hhmm(s.civil.rem_floor(86400) / 60)
+                say("  [${out.sessions.len() + 1}] ${s.sleep_date()} $clock · ${hours}h · ${s.minutes.len()} min")
+                let before = s.prev_ptr
+                out.sessions.push(move s)
+                before
+            }
+        }
+        if end < start { is_around = true }
+        end = start
+        start = older
+    }
+    out.sessions.reverse()
+    out
+}
+
+/// Connects, reads and disconnects.
+fn visit(found: Heard, known: std.Set<str>, wanted: Wanted) -> Reading needs { nea.Radio, std.sys.Clock, std.sys.Stdio } fails { nea.db.Failure } {
+    say("Connecting to SEFAM Néa Auto '${found.name}' (${found.address})...")
+    defer nea.Radio.close()
+    let mtu = nea.Radio.connect(found.address, CONNECT_MS) catch { e => fail .Said { why: explain(nea.db.failure_text(e)) } }
+    let first = try nea.Radio.subscribe()
+    if first is .Err(e) {
+        let why = nea.db.failure_text(e)
+        if !needs_pairing(std.text.ascii_lower_str(why)) { fail .Said { why: explain(why) } }
+        nea.Radio.offer_pairing()
+        pause(2500)
+        nea.Radio.subscribe() catch { e2 => fail .Said { why: explain(nea.db.failure_text(e2)) } }
+    }
+    pause(50)
+    let l = Link { joiner: nea.protocol.Joiner.new(), block: std.num.min(BLOCK, std.num.max(32, mtu.saturating_sub(4) / 2)) }
+    l.read_all(found, known, wanted)?
+}
+
+/// Listens for the first Néa nearby.
+fn find() -> Heard needs { nea.Radio, std.sys.Clock } fails { nea.db.Failure } {
+    try {
+        nea.Radio.scan()?
+        let until = std.sys.Clock.now() + SCAN_MS * 1_000_000
+        let left = SCAN_MS
+        while nea.Radio.heard(left)? is .Some(h) {
+            if h.has_service || is_nea_name(h.name) { return h }
+            left = until.saturating_sub(std.sys.Clock.now()) / 1_000_000
+            if left == 0 { break }
+        }
+    } catch { e => fail .Said { why: explain(nea.db.failure_text(e)) } }
+    fail .Said { why: "No SEFAM Néa Auto found over Bluetooth. Wake the CPAP screen, confirm Bluetooth is ON in the Néa menu, and ensure your computer is within range." }
+}
+
+/// The address the last sync used and the recordings that need no second reading.
+fn remembered(path: str) -> (str, std.Set<str>) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    nea.db.with(path) { mut db =>
+        let address = ""
+        let last = nea.db.query(mut db, "SELECT ble_address FROM devices WHERE ble_address IS NOT NULL AND ble_address != '' ORDER BY last_imported_at DESC LIMIT 1", [])?
+        if last.rows.len() > 0 { address = nea.db.string(last.rows[0].vals[0]) }
+        let known: std.Set<str> = std.Set.new()
+        for r in nea.db.query(mut db, "SELECT session_key, raw_metadata_json FROM sessions WHERE source_type = 'ble'", [])?.rows {
+            if nea.ble.stats_version(nea.db.string(r.vals[1])) == nea.db.STATS_VERSION { let _ = known.insert(nea.db.string(r.vals[0])) }
+        }
+        (move address, move known)
+    }?
+}
+
+fn read(wanted: Wanted, last: str, known: std.Set<str>) -> Reading needs { nea.Radio, std.sys.Clock, std.sys.Stdio } fails { nea.db.Failure } {
+    if wanted.address.len() > 0 {
+        return visit(Heard { name: wanted.address.clone(), address: wanted.address.clone(), has_service: true }, known, wanted)?
+    }
+    if last.len() > 0 {
+        let quick = try visit(Heard { name: last.clone(), address: last.clone(), has_service: true }, known, wanted)
+        match move quick {
+            .Ok(r) => return r
+            .Err(_) => say("Cached BLE address unreachable; falling back to fast BLE scan...")
+        }
+    }
+    visit(find()?, known, wanted)?
+}
+
+/// Reads the new recordings, stores them and says what happened.
+pub fn run(wanted: Wanted) -> nea.ble.Summary needs { nea.Radio, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { nea.db.Failure } {
+    let (last, known) = remembered(wanted.db)?
+    let r = read(wanted, last, known)?
+    let sum = nea.db.with(wanted.db) { mut db =>
+        nea.ble.store(mut db, r.device, r.sessions, wanted.raw_dir.clone(), r.warnings.clone(), r.stopped_early)?
+    }?
+    let firmware = if r.device.firmware.len() > 0 { r.device.firmware.clone() } else { "n/a" }
+    let hours = std.text.fmt_f64_fixed_ties_even(r.device.hours_seconds.to_f64() / 3600.0, 1)
+    say("${r.device.model} (${r.device.serial}, fw=$firmware, hours=${hours}h): read ${sum.read}, +${sum.added} added, ~${sum.updated} updated, =${sum.skipped} skipped")
+    if sum.dates.len() > 0 { say("Sleep dates: ${sum.dates[0]} .. ${sum.dates[sum.dates.len() - 1]} (${sum.dates.len()} night(s))") }
+    if sum.archive is .Some(path) { say("Raw archive saved: $path") }
+    for i in 0..std.num.min(sum.warnings.len(), 10) { let _ = try std.sys.Stdio.write_out("  [WARN] ${sum.warnings[i]}\n") }
+    sum
+}

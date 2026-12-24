@@ -1,0 +1,78 @@
+/// The sync with a radio at the other end of a pipe, so that `parity.py` can put the same pretend
+/// Néa in front of the Python version and this one. A separate program; `nea` doesn't contain it.
+///
+///     nea-sync-check DB RAW_DIR ADDRESS MAX_SESSIONS FULL
+namespace nea.sync_check
+
+service nea.sync_check.Wire {
+    /// Sends one request and returns the answer, or fails with the message the other end gave.
+    fn ask(request: str) -> str fails { nea.db.Failure };
+}
+
+layer OnPipe(move seen: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>): nea.sync_check.Wire needs { std.sys.Stdio } {
+    fn ask(request: str) -> str fails { nea.db.Failure } {
+        let _ = try std.sys.Stdio.write_out("> $request\n")
+        let line = std.sync.Shared.with_mutex(seen) { mut b =>
+            loop {
+                let all = b.view_of()
+                let end = all.find_byte(0, all.len(), '\n')
+                if end < all.len() {
+                    let line = std.text.from_utf8_lossy(all[..end])
+                    let rest = std.bytes.Bytes.new()
+                    rest.push_bytes(all[end + 1..])
+                    b = move rest
+                    break line
+                }
+                if (std.sys.Stdio.read_in(mut b) ?? 0) == 0 { break "! the other end closed" }
+            }
+        }
+        if line.starts_with("! ") { fail .Said { why: line[2..].clone() } }
+        line
+    }
+}
+
+layer PipeRadio: nea.Radio needs { nea.sync_check.Wire } {
+    fn scan() fails { nea.db.Failure } { let _ = nea.sync_check.Wire.ask("scan")? }
+    fn heard(wait_ms: u64) -> Option<nea.sync.Heard> fails { nea.db.Failure } {
+        let line = nea.sync_check.Wire.ask("heard $wait_ms")?
+        if line == "-" { return .None }
+        let parts = line.split("\t")
+        .Some(nea.sync.Heard { name: parts[0].clone(), address: parts[1].clone(), has_service: parts[2] == "1" })
+    }
+    fn connect(address: str, wait_ms: u64) -> u64 fails { nea.db.Failure } {
+        std.num.parse_u64(nea.sync_check.Wire.ask("connect $address $wait_ms")?) ?? 0
+    }
+    fn subscribe() fails { nea.db.Failure } { let _ = nea.sync_check.Wire.ask("subscribe")? }
+    fn offer_pairing() { let _ = try nea.sync_check.Wire.ask("pair") }
+    fn write(packet: [u8]) fails { nea.db.Failure } { let _ = nea.sync_check.Wire.ask("write ${nea.session.hex(packet)}")? }
+    fn next(wait_ms: u64) -> Option<Vec<u8>> fails { nea.db.Failure } {
+        let line = nea.sync_check.Wire.ask("next $wait_ms")?
+        if line == "-" { return .None }
+        .Some(std.text.from_hex(line) ?? [])
+    }
+    fn close() { let _ = try nea.sync_check.Wire.ask("close") }
+}
+
+/// The real time and zone, without the waiting.
+layer NoWaiting: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = [std.sys.Env.arg(i) ?? "" for i in 0u64..5u64]
+        let wanted = nea.sync.Wanted {
+            db: args[0].clone(),
+            raw_dir: .Some(args[1].clone()),
+            address: args[2].clone(),
+            max_sessions: std.num.parse_u64(args[3]) ?? 100,
+            full: args[4] == "full",
+        }
+        provide { NoWaiting(), OnPipe(std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())), PipeRadio } {
+            try { let _ = nea.sync.run(wanted)?; 0 } catch { e => { std.sys.Stdio.eprintln(nea.db.failure_text(e)); 1 } }
+        }
+    }
+}

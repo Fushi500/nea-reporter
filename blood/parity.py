@@ -2,7 +2,7 @@
 """Runs the Python version and the Blood version on the same generated input and compares every
 stored value and every answer. Python, because it has to call the Python version itself.
 
-    ../ingest/.venv/bin/python parity.py [ble] [card] [api] [csv]
+    ../ingest/.venv/bin/python parity.py [ble] [sync] [card] [api] [csv]
 """
 
 import json
@@ -86,11 +86,12 @@ def blood(*args):
     return done.stdout
 
 
-def compare_databases(py, bl, what):
+def compare_databases(py, bl, what, aloud=True):
     a, b = tables(py), tables(bl)
     for name in TABLES:
         same(a[name], b[name], f"{what}: {name}")
-    print(f"{what}: " + ", ".join(f"{len(a[n])} {n}" for n in ("sessions", "daily_summaries", "respiratory_events", "waveform_chunks")))
+    if aloud:
+        print(f"{what}: " + ", ".join(f"{len(a[n])} {n}" for n in ("sessions", "daily_summaries", "respiratory_events", "waveform_chunks")))
 
 
 def ble_archive(path, count, minutes, seed):
@@ -119,7 +120,7 @@ def ble_archive(path, count, minutes, seed):
             struct.pack_into("<III", b, 26, 0, 0, 0)
         b[2] = sum(b[3:]) & 0xFF
         items.append({"raw_hex": bytes(b).hex(), "start_ptr": f"0x{start:08x}", "end_ptr": f"0x{end:08x}"})
-    path.write_text(json.dumps({"device": {"ble_name": "1265R00000001BLE", "serial": "1265R00000001", "firmware": "VER :A010600"}, "sessions": items}))
+    path.write_text(json.dumps({"device": {"ble_name": "1265R00000001BLE", "serial": "1265R00000001", "firmware": "VER :A010600", "settings": {"status": 1, "clock_display": "22:00", "ramp_minutes": 99}}, "sessions": items}))
 
 
 def check_ble(tmp):
@@ -134,7 +135,17 @@ def check_ble(tmp):
     same([json.loads(x.read_text()) for x in a], [json.loads(x.read_text()) for x in b], "Bluetooth archive")
 
 
-CHECKS = {"ble": check_ble}
+def check_sync(tmp):
+    import pretend_nea
+
+    def compare(py, bl, what):
+        compare_databases(py, bl, what, False)
+        same(*([json.loads(x.read_text()) for x in sorted((db.with_suffix("") / "ble").glob("*.json"))] for db in (py, bl)), f"{what}: archive")
+
+    pretend_nea.check(HERE / "build" / "nea-sync-check", tmp, problems, compare)
+
+
+CHECKS = {"ble": check_ble, "sync": check_sync}
 
 if __name__ == "__main__":
     base = HERE.parent / "data" / "bench"

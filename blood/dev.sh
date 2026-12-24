@@ -14,6 +14,6 @@ run() { local kind="$1"; shift; if [ -x "$HOME/fleet/bin/fleet-run" ]; then "$HO
 case "${1:-}" in
     build) mkdir -p build; run --build "$blood" build nea.main --opt 3 -o build/nea ;;
     # Quick build for trying things; small enough for the light queue.
-    quick) mkdir -p build; run --light "$blood" build nea.main --opt 0 -o build/nea ;;
+    quick) mkdir -p build; run --light "$blood" build nea.main --opt 0 -o build/nea; run --light "$blood" build nea.sync_check.main --opt 0 -o build/nea-sync-check ;;
     *) run --light "$blood" "$@" ;;
 esac

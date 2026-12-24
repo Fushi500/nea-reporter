@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import struct
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ sys.path.insert(0, str(HERE.parent / "ingest"))
 
 import numpy as np  # noqa: E402
 
-from nea_ingest import fixture_generator, schema, sefam_ble  # noqa: E402
+from nea_ingest import fixture_generator, schema, sefam_ble, sefam_parser  # noqa: E402
 
 NEA = HERE / "build" / "nea"
 VOLATILE = {"created_at", "updated_at", "imported_at", "last_imported_at", "first_seen_at", "applied_at", "captured_at", "archived_path", "archive_path", "source_path"}
@@ -134,15 +135,67 @@ def check_ble(tmp):
     same([json.loads(x.read_text()) for x in a], [json.loads(x.read_text()) for x in b], "Bluetooth archive")
 
 
-CHECKS = {"ble": check_ble}
+def import_card(tmp, card, what):
+    """One card through both versions, into the databases the previous call left."""
+    said = []
+    try:
+        got = sefam_parser.import_sefam_directory(card, db_path=tmp / "py.sqlite", raw_dir=tmp / "pyraw")
+        said = [f"{got.sessions_added} added, {got.sessions_updated} updated, {got.sessions_skipped} skipped", *("  " + w for w in got.warnings)]
+    except (ValueError, FileNotFoundError) as e:
+        said = [str(e)]
+    done = subprocess.run([str(NEA), "import", str(card), "--db", str(tmp / "bl.sqlite"), "--raw-dir", str(tmp / "blraw")], capture_output=True, text=True, timeout=60)
+    same(said, (done.stdout + done.stderr).splitlines(), f"{what}: messages")
+    compare_databases(tmp / "py.sqlite", tmp / "bl.sqlite", what)
+    a, b = ({str(f.relative_to(tmp / d)): f.read_bytes() for f in (tmp / d).rglob("*") if f.is_file()} for d in ("pyraw", "blraw"))
+    if a != b:
+        problems.append(f"{what}: copies differ: {[k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)][:5]}")
+
+
+def rewrite(path, change):
+    b = bytearray(path.read_bytes())
+    path.write_bytes(bytes(change(b) or b))
+
+
+def check_card(tmp):
+    card = tmp / "card"
+    fixture_generator.generate_synthetic_nea_card(card, nights=8, duration_scale=0.12)
+    device = card / "1265R" / "00482917"
+    f = lambda n, ext: device / f"DATA_{n:03d}" / f"DATA_{n:03d}.{ext}"  # noqa: E731
+    whole = tmp / "whole"
+    shutil.copytree(card, whole)
+    # First a card with everything that can be wrong on it, then the good one over it.
+    f(0, "LOG").unlink()  # No settings, no events: the vent is estimated.
+    rewrite(f(1, "PRE"), lambda b: b.__setitem__(71 + 53 * 200 + 3, b[71 + 53 * 200 + 3] ^ 1))  # Bad checksum.
+    rewrite(f(2, "LOG"), lambda b: b[:-10])
+    rewrite(f(3, "FLW"), lambda b: b[:-7])
+    f(4, "INI").write_text("not a manifest")
+    f(5, "DET").unlink()
+    rewrite(f(6, "LK"), lambda b: b[: 71 + 13 * 90])
+    import_card(tmp, card, "Damaged card")
+    import_card(tmp, card, "Same card again")
+    import_card(tmp, whole, "Whole card after it")
+    import_card(tmp, card, "Damaged copy of a good card")
+    # Hours a clock change skips or repeats, another pressure mode, and a missing signal.
+    third = tmp / "third"
+    fixture_generator.generate_synthetic_nea_card(third, nights=3, duration_scale=0.1, seed=9, serial_digits="00482918", base_end_date=fixture_generator.datetime(2026, 10, 26, 7))
+    import_card(tmp, third, "Second device")
+    (tmp / "empty").mkdir()
+    import_card(tmp, tmp / "empty", "Empty folder")
+
+
+CHECKS = {"ble": check_ble, "card": check_card}
+
 
 if __name__ == "__main__":
     base = HERE.parent / "data" / "bench"
     base.mkdir(parents=True, exist_ok=True)
-    for name in sys.argv[1:] or CHECKS:
-        with tempfile.TemporaryDirectory(dir=base) as folder:
-            CHECKS[name](Path(folder))
+    names = sys.argv[1:] or list(CHECKS)
+    if len(names) > 1:  # Each check has its own files, so they run side by side.
+        runs = [subprocess.Popen([sys.executable, __file__, n]) for n in names]
+        sys.exit(max(r.wait() for r in runs))
+    with tempfile.TemporaryDirectory(dir=base) as folder:
+        CHECKS[names[0]](Path(folder))
     for p in problems[:40]:
         print("DIFFERENT", p)
-    print(f"{len(problems)} differences")
+    print(f"{names[0]}: {len(problems)} differences")
     sys.exit(bool(problems))

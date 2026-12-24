@@ -40,7 +40,17 @@ fn data_folder() -> str needs { std.sys.Env } {
 
 fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
 
-fn import(o: Options, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { nea.db.Failure } {
+fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { _ => return false }
+    s.kind is .Dir
+}
+
+fn import(o: Options, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { nea.db.Failure } {
+    if is_folder(path) {
+        let s = nea.db.with(o.db) { mut db => nea.sd.import(mut db, path, if o.no_archive { .None } else { .Some(o.raw_dir.clone()) }, "sd_card")? }?
+        report(s.added, s.updated, s.skipped, s.warnings)
+        return
+    }
     let bytes = std.sys.Fs.read(path) catch { _ => fail .Said { why: "Could not read $path." } }
     let warnings: Vec<str> = []
     let (d, sessions) = nea.ble.read_archive(bytes, mut warnings)?
@@ -48,16 +58,20 @@ fn import(o: Options, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdi
     let s = nea.db.with(o.db) { mut db =>
         nea.ble.store(mut db, d, sessions, if kept || o.no_archive { .None } else { .Some(o.raw_dir.clone()) }, warnings, false)?
     }?
-    say("${s.added} added, ${s.updated} updated, ${s.skipped} skipped")
-    for w in s.warnings { say("  $w") }
+    report(s.added, s.updated, s.skipped, s.warnings)
 }
 
-fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { nea.db.Failure } {
+fn report(added: u64, updated: u64, skipped: u64, warnings: [str]) needs { std.sys.Stdio } {
+    say("$added added, $updated updated, $skipped skipped")
+    for w in warnings { say("  $w") }
+}
+
+fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { nea.db.Failure } {
     let o = read_options()?
     let verb = if o.words.len() > 0 { o.words[0].clone() } else { "open" }
     match verb {
         "import" => {
-            if o.words.len() < 2 { fail .Said { why: "Usage: nea import FILE" } }
+            if o.words.len() < 2 { fail .Said { why: "Usage: nea import CARD-FOLDER or FILE" } }
             import(o, o.words[1])?
         }
         _ => fail .Said { why: "Unknown command $verb." }
@@ -65,7 +79,7 @@ fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         try { run()?; 0 } catch { e => { std.sys.Stdio.eprintln(nea.db.failure_text(e)); 1 } }
     }
 }

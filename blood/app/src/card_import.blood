@@ -1,0 +1,464 @@
+/// Takes a whole SEFAM card in: finds the recordings, keeps a copy of their files, and stores each
+/// one's figures. A copy that lost something never replaces a better one.
+namespace nea.sd
+
+pub struct Summary {
+    pub serial: str = ""
+    pub model: str = ""
+    pub added: u64 = 0
+    pub updated: u64 = 0
+    pub skipped: u64 = 0
+    pub dates: Vec<str> = []
+    pub warnings: Vec<str> = []
+    /// Folders read without a single complaint, which a later copy need not fetch again.
+    pub verified: Vec<str> = []
+}
+
+/// A recording to store: which one, with which settings, and what it replaces.
+struct Job { at: u64, settings: nea.card.Settings, key: str, date: str, start_ms: i64, replaces: Option<i64> }
+
+fn has_digits_only(s: [u8]) -> bool { s.len() > 0 && s.all({ b => std.text.is_ascii_digit(b) }) }
+
+/// `1265R` and the like: digits and one letter.
+fn is_model(s: [u8]) -> bool { s.len() > 1 && has_digits_only(s[..s.len() - 1]) && std.text.is_ascii_alpha(s[s.len() - 1]) }
+
+fn is_data(name: str) -> bool { std.text.ascii_upper_str(name).starts_with("DATA_") }
+
+/// Names of the folders in `path`, in order.
+fn folders(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(path) ?? [] { if e.kind is .Dir { out.push(e.name.clone()) } }
+    std.slice.sort(mut out.view_of_mut())
+    out
+}
+
+fn holds_recordings(path: str) -> bool needs { std.sys.Fs } { folders(path).view_of().any({ n => is_data(n) }) }
+
+/// The device's folder on a card, from the card, the model folder or the folder itself.
+fn find_device(root: str) -> Option<str> needs { std.sys.Fs } {
+    if holds_recordings(root) { return .Some(root.clone()) }
+    for a in folders(root) {
+        if is_model(a) {
+            for b in folders("$root/$a") {
+                if has_digits_only(b) && holds_recordings("$root/$a/$b") { return .Some("$root/$a/$b") }
+            }
+        }
+        if has_digits_only(a) && holds_recordings("$root/$a") { return .Some("$root/$a") }
+    }
+    dig(root, 8)
+}
+
+fn dig(path: str, deeper: u64) -> Option<str> needs { std.sys.Fs } {
+    if holds_recordings(path) { return .Some(path.clone()) }
+    if deeper == 0 { return .None }
+    for f in folders(path) { if dig("$path/$f", deeper - 1) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+fn model_name(created_by: str, code: str) -> (str, str) {
+    let key = ""
+    let letters: [u8] = created_by
+    for b in letters { if b != '.' && b != '_' && !std.text.is_ascii_space(b) { key.push_byte(std.text.ascii_upper(b)) } }
+    if key == "NEAAUTO" || code == "1265R" { return ("Sefam", "Néa Auto") }
+    if key == "REVEAUTO" || code == "1279R" { return ("Sanrai", "Rêve Auto") }
+    if key == "SBOXAUTO" || code == "1200R" || code == "1263R" { return ("Sefam", "S.Box Auto") }
+    ("Sefam", if created_by.len() > 0 { created_by.clone() } else { code.clone() })
+}
+
+/// The recording folders by the time their manifest gives, then by number.
+fn in_order(device: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    let keyed: Vec<(i64, i64, str)> = []
+    for name in folders(device) {
+        if !is_data(name) { continue }
+        let start: i64 = 0
+        if nea.card.files_in("$device/$name").get_view("${std.text.ascii_upper_str(name)}.INI") is .Some(file) {
+            if nea.card.read_manifest(std.sys.Fs.read(file) ?? []).civil is .Some(c) { start = nea.clock.instant(c) }
+        }
+        let number = std.num.parse_i64(name[(name.rfind("_") ?? 0) + 1..]) ?? -1
+        keyed.push((start, number, name.clone()))
+    }
+    std.slice.sort(mut keyed.view_of_mut())
+    ["$device/${k.2}" for k in keyed]
+}
+
+fn first_of(xs: Vec<str>, n: u64, between: str) -> str {
+    let out = ""
+    for i in 0..std.num.min(xs.len(), n) {
+        if i > 0 { out.push(between) }
+        out.push(xs[i])
+    }
+    out
+}
+
+fn read_all(paths: [str]) -> Vec<Result<nea.card.Recording, str>> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.par_map(paths, { path => read_one(path) })
+}
+
+fn read_one(path: str) -> Result<nea.card.Recording, str> needs { std.sys.Fs } {
+    let got = try nea.card.read_folder(path)
+    match move got { .Ok(r) => .Ok(r), .Err(e) => .Err(nea.db.failure_text(e)) }
+}
+
+/// Imports the card at `path`. `source` is `sd_card` or `ezshare`; `raw_dir` is where the copy goes.
+pub fn import(mut db: bsqlite.Database, path: str, raw_dir: Option<str>, source: str) -> Summary
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { nea.db.Failure } {
+    let .Some(found) = find_device(path) else { fail .Said { why: "No SEFAM SD card layout (<model>/<serial>/DATA_nnn/) found beneath $path" } }
+    let device = std.sys.Fs.resolve(found) ?? found
+    let sum = Summary {}
+    let parsed: Vec<nea.card.Recording> = []
+    for r in move read_all(in_order(device)) {
+        match move r {
+            .Err(why) => sum.warnings.push(why)
+            .Ok(rec) => {
+                for w in rec.warnings { sum.warnings.push(w.clone()) }
+                parsed.push(move rec)
+            }
+        }
+    }
+    if parsed.len() == 0 {
+        fail .Said { why: "No readable SEFAM sessions were present. ${first_of(sum.warnings, 3, " ")}" }
+    }
+    nea.db.change(mut db) { mut db => take_in(mut db, device, parsed, raw_dir, source, mut sum)? }?
+    sum
+}
+
+fn take_in(
+    mut db: bsqlite.Database, folder: str, parsed: Vec<nea.card.Recording>, raw_dir: Option<str>, source: str, mut sum: Summary,
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { nea.db.Failure } {
+    let up = std.path.file_name(std.path.parent(folder) ?? "") ?? ""
+    let code = if is_model(up) { up } else { "1265R" }
+    let .Some(first) = parsed.get_view(0) else { return }
+    let (brand, model) = model_name(first.created_by, code)
+    let last = std.path.file_name(folder) ?? ""
+    sum.serial = if first.header.serial.len() > 0 { first.header.serial.clone() } else { "$code$last" }
+    sum.model = model.clone()
+    nea.db.run(
+        mut db,
+        r#"INSERT INTO devices (serial, brand, model, model_code, firmware, last_imported_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(serial) DO UPDATE SET
+               brand = excluded.brand, model = excluded.model, model_code = excluded.model_code,
+               firmware = COALESCE(NULLIF(excluded.firmware, ''), devices.firmware), last_imported_at = CURRENT_TIMESTAMP"#,
+        [nea.db.text(sum.serial), nea.db.text(brand), nea.db.text(model), nea.db.text(code), nea.db.text(first.firmware)],
+    )?
+    let device = nea.db.whole(nea.db.query(mut db, "SELECT id FROM devices WHERE serial = ?", [nea.db.text(sum.serial)])?.rows[0].vals[0])
+
+    let kept: Vec<str> = []
+    let jobs = plan(mut db, device, parsed, mut kept, mut sum)?
+    let made = std.tasks.par_map(jobs, { j => nea.night.figures(parsed[j.at], j.settings, j.start_ms) })
+    if raw_dir is .Some(raw) { if kept.len() > 0 { archive(mut db, folder, code, raw, sum.serial, kept)? } }
+    for i in 0..jobs.len() {
+        let .Some(j) = jobs.get_view(i) else { continue }
+        if j.replaces is .Some(id) {
+            nea.db.run(mut db, "DELETE FROM sessions WHERE id = ?", [nea.db.int(id)])?
+            sum.updated += 1
+        } else { sum.added += 1 }
+        store(mut db, device, source, parsed[j.at], j, made[i])?
+        nea.ble.note_date(mut sum.dates, j.date)
+    }
+    std.slice.sort(mut sum.dates.view_of_mut())
+    if sum.dates.len() > 0 { nea.db.rebuild_nights(mut db, .Some(sum.dates.clone()))? }
+    let notes: Option<str> = if sum.warnings.len() > 0 { .Some(first_of(sum.warnings, 10, "; ")) } else { .None }
+    nea.db.run(
+        mut db,
+        "INSERT INTO import_runs (source_type, source_path, sessions_added, sessions_updated, sessions_skipped, status, notes) VALUES (?, ?, ?, ?, ?, 'ok', ?)",
+        [
+            nea.db.text(source), nea.db.text(folder), nea.db.int(sum.added.to_i64()), nea.db.int(sum.updated.to_i64()),
+            nea.db.int(sum.skipped.to_i64()), nea.db.text_opt(notes),
+        ],
+    )?
+}
+
+/// Decides what to do with each recording. `kept` receives the folders worth copying.
+fn plan(mut db: bsqlite.Database, device: i64, parsed: Vec<nea.card.Recording>, mut kept: Vec<str>, mut sum: Summary) -> Vec<Job>
+    needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let old = nea.db.Rows.of(nea.db.query(
+        mut db,
+        r#"SELECT id, session_key, content_checksum, raw_metadata_json, span_seconds, sleep_date, epap_median,
+                  oa_count + ca_count + hypopnea_count + snore_count + fl_count AS event_count
+           FROM sessions WHERE device_id = ?"#,
+        [nea.db.int(device)],
+    )?)
+    let by_key: std.Map<str, u64> = std.Map.new()
+    for i in 0..old.len() { let _ = by_key.insert(old.string(i, "session_key"), i) }
+
+    let jobs: Vec<Job> = []
+    let settings = nea.card.Settings {}
+    for at in 0..parsed.len() {
+        let .Some(r) = parsed.get_view(at) else { continue }
+        if r.header.serial.len() > 0 && r.header.serial != sum.serial {
+            sum.warnings.push("${r.folder}: skipped a recording from another device.")
+            sum.skipped += 1
+            continue
+        }
+        let start_ms = nea.clock.instant(r.header.civil) * 1000
+        let date = nea.clock.sleep_date(r.header.civil)
+        let key = "${if r.header.epoch != 0 { r.header.epoch } else { start_ms }}"
+        let before = (try by_key.get(key)).ok()
+        let unchanged = false
+        if before is .Some(row) {
+            let told = std.json.Value.parse(old.string(row, "raw_metadata_json")) ?? std.json.Value.Null
+            unchanged = old.string(row, "content_checksum") == r.checksum
+            let had_ahi: Option<bool> = if told.get_view("has_ahi") is .Some(v) { v.as_bool() } else { .None }
+            if !unchanged {
+                if what_is_lost(mut db, old, row, told, had_ahi, r)? is .Some(problem) {
+                    let _ = try sum.warnings.insert(0, "${r.folder}: $problem. Kept the existing session.")
+                    sum.skipped += 1
+                    continue
+                }
+            } else if had_ahi is .None || (had_ahi is .Some(h) && h != r.has_ahi) {
+                // The same files, imported before it was noted whether they had an event log.
+                nea.db.run(
+                    mut db, "UPDATE sessions SET raw_metadata_json = json_set(COALESCE(raw_metadata_json, '{}'), '$$.has_ahi', json(?)) WHERE id = ?",
+                    [nea.db.text(if r.has_ahi { "true" } else { "false" }), nea.db.int(old.whole(row, "id"))],
+                )?
+                nea.ble.note_date(mut sum.dates, date)
+            }
+        }
+        kept.push(r.folder.clone())
+        if r.warnings.len() == 0 { sum.verified.push(r.folder.clone()) }
+        if r.settings.is_known { settings = r.settings }
+        if unchanged { sum.skipped += 1; continue }
+        let replaces: Option<i64> = .None
+        if before is .Some(row) {
+            nea.ble.note_date(mut sum.dates, old.string(row, "sleep_date"))
+            replaces = .Some(old.whole(row, "id"))
+        }
+        jobs.push(Job { at, settings, key, date, start_ms, replaces })
+    }
+    jobs
+}
+
+/// Samples and seconds of one signal, and how many samples hold a value.
+@derive(Copy)
+struct Coverage { samples: i64, seconds: i64, valid: Option<i64> }
+
+fn coverage(t: nea.card.Track) -> Coverage {
+    let valid: i64 = 0
+    for b in t.samples { if b != nea.card.NO_SAMPLE { valid += 1 } }
+    Coverage { samples: t.samples.len().to_i64(), seconds: (t.samples.len() / t.signal.rate).to_i64(), valid: .Some(valid) }
+}
+
+/// What a new copy of a recording lacks beside the stored one. A card can be read while the device
+/// still writes to it.
+fn what_is_lost(mut db: bsqlite.Database, old: nea.db.Rows, row: u64, told: std.json.Value, had_ahi: Option<bool>, r: nea.card.Recording) -> Option<str>
+    needs { std.sys.Fs } fails { nea.db.Failure } {
+    let span = (r.records * nea.card.RECORD_SECONDS).to_i64()
+    if span.to_f64() < (old.number(row, "span_seconds") ?? 0.0) { return .Some("shorter recording") }
+    if !r.has_ahi && (had_ahi ?? true) { return .Some("missing or invalid event log") }
+    let logged: i64 = if told.get_view("log_record_count") is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+    if r.log.len().to_i64() < logged { return .Some("shorter event log") }
+    let events: i64 = 0
+    for e in r.log {
+        let after = e.epoch - r.header.epoch
+        if e.code >= 3u8 && e.code <= 8u8 && after >= 0 && after <= span { events += 1 }
+    }
+    if old.whole(row, "event_count") > events { return .Some("fewer recorded events") }
+
+    let prior: Vec<(str, Coverage)> = []
+    if told.get_view("channel_coverage") is .Some(all) {
+        if all is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                let .Some(v) = all.get_view(keys[i]) else { continue }
+                prior.push((keys[i].clone(), Coverage { samples: count_in(v, "samples"), seconds: count_in(v, "seconds"), valid: .Some(count_in(v, "valid")) }))
+            }
+        }
+    } else {
+        // Older databases don't say what a recording had; its stored signals do.
+        let signals = nea.db.query(
+            mut db,
+            r#"SELECT channel, SUM(sample_count), (MAX(end_ms) - MIN(start_ms)) / 1000 FROM waveform_chunks
+               WHERE session_id = ? AND resolution = 'raw' GROUP BY channel"#,
+            [nea.db.int(old.whole(row, "id"))],
+        )?
+        for s in signals.rows {
+            let name = match nea.db.string(s.vals[0]) { "flow" => "FLW", "mask_pressure" => "PRE", "leak_total" => "LK", _ => continue }
+            prior.push((name, Coverage { samples: nea.db.whole(s.vals[1]), seconds: nea.db.whole(s.vals[2]), valid: .None }))
+        }
+        if old.number(row, "epap_median") is .Some(_) && r.track("DET") is .None { return .Some("missing DET channel") }
+    }
+    for p in prior {
+        let name = p.0.clone()
+        let .Some(t) = r.track(name) else { return .Some("missing $name channel") }
+        let now = coverage(t)
+        if now.samples < p.1.samples || now.seconds < p.1.seconds { return .Some("shorter $name channel") }
+        if p.1.valid is .Some(v) { if (now.valid ?? 0) < v { return .Some("fewer valid $name samples") } }
+    }
+    .None
+}
+
+fn count_in(v: std.json.Value, name: str) -> i64 { if v.get_view(name) is .Some(n) { n.as_i64() ?? 0 } else { 0 } }
+
+struct Kept { rel: str, digest: str, size: u64, path: str }
+
+fn files_under(root: str, rel: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("$root/$rel") ?? [] {
+        if e.kind is .Dir { for f in move files_under(root, "$rel/${e.name}") { out.push(move f) } }
+        else { out.push("$rel/${e.name}") }
+    }
+    std.slice.sort(mut out.view_of_mut())
+    out
+}
+
+/// Copies the device's files and the accepted folders under `raw`. A folder that changed since the
+/// last copy goes whole into `.versions`, so every state of the card can be read again.
+fn archive(mut db: bsqlite.Database, folder: str, code: str, raw: str, serial: str, kept: Vec<str>)
+    needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { nea.db.Failure } {
+    let last = std.path.file_name(folder) ?? ""
+    let suffix = if serial.starts_with(code) { serial[code.len()..].clone() } else { serial.clone() }
+    let to = "$raw/$code/${if has_digits_only(suffix) { suffix } else { last }}"
+    if (std.sys.Fs.resolve(to) ?? "") == folder { return }
+    let groups: Vec<Vec<str>> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.kind is .Dir { if kept.contains(e.name) { groups.push(files_under(folder, e.name)) } }
+        else { groups.push([e.name.clone()]) }
+    }
+    let copied = std.tasks.par_map(groups, { g => copy_group(folder, to, g) })
+    for c in copied {
+        match c {
+            .Err(why) => fail .Said { why: why.clone() }
+            .Ok(files) => for f in files {
+                nea.db.run(
+                    mut db, "INSERT OR IGNORE INTO imported_files (device_serial, relative_path, sha256, file_size, archived_path) VALUES (?, ?, ?, ?, ?)",
+                    [nea.db.text(serial), nea.db.text(f.rel), nea.db.text(f.digest), nea.db.int(f.size.to_i64()), nea.db.text(f.path)],
+                )?
+            }
+        }
+    }
+}
+
+fn copy_group(from: str, to: str, names: [str]) -> Result<Vec<Kept>, str> needs { std.sys.Fs } {
+    let datas: Vec<Vec<u8>> = []
+    let digests: Vec<str> = []
+    let changed = false
+    for rel in names {
+        let data = std.sys.Fs.read("$from/$rel") catch { _ => return .Err("Could not read $rel.") }
+        digests.push(nea.session.hex(std.crypto.sha256(data)))
+        if !changed && holds_other("$to/$rel", data) { changed = true }
+        datas.push(move data)
+    }
+    let base = to.clone()
+    if changed {
+        let list = "["
+        for i in 0..names.len() {
+            if i > 0 { list.push(", ") }
+            let name = nea.json.Writer.new()
+            name.add_text(names[i])
+            list.push("[${name.to_str()}, \"${digests[i]}\"]")
+        }
+        list.push("]")
+        base = "$to/.versions/${nea.session.hex(std.crypto.sha256(list))}"
+    }
+    let out: Vec<Kept> = []
+    for i in 0..names.len() {
+        let path = "$base/${names[i]}"
+        if !(std.sys.Fs.exists(path) ?? false) {
+            try {
+                std.sys.Fs.make_dir_all(std.path.parent(path) ?? base)?
+                std.sys.Fs.write_atomic(path, datas[i])?
+            } catch { _ => return .Err("Could not keep a copy of ${names[i]}.") }
+        } else if changed && holds_other(path, datas[i]) { return .Err("Archive conflict for ${names[i]}. Existing files were kept.") }
+        out.push(Kept { rel: names[i].clone(), digest: digests[i].clone(), size: datas[i].len(), path })
+    }
+    .Ok(out)
+}
+
+/// Whether a file exists with different bytes.
+fn holds_other(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { _ => return false }
+    s.len != data.len() || (std.sys.Fs.read(path) ?? []).view_of() != data
+}
+
+fn two(x: Option<nea.num.Spread>, pick: str) -> bsqlite.OwnedVal {
+    let .Some(s) = x else { return .Null }
+    nea.db.real(nea.num.round(match pick { "min" => s.min, "median" => s.median, "avg" => s.mean, "p95" => s.p95, _ => s.max }, 2))
+}
+
+fn metadata(r: nea.card.Recording, s: nea.card.Settings) -> str {
+    let w = nea.json.Writer.new()
+    w.open()
+    w.int("format_version", r.header.version)
+    w.text("created_by", r.created_by)
+    w.text("firmware", r.firmware)
+    w.int("record_count", r.records.to_i64())
+    w.key("channel_coverage")
+    w.open()
+    for t in r.tracks {
+        let c = coverage(t)
+        w.key(t.signal.name)
+        w.open()
+        w.int("samples", c.samples)
+        w.int("seconds", c.seconds)
+        w.int("valid", c.valid ?? 0)
+        w.close()
+    }
+    w.close()
+    w.int("log_record_count", r.log.len().to_i64())
+    w.bool("has_ahi", r.has_ahi)
+    w.real_opt("apnea_response_pressure", s.apnea_pressure)
+    w.int_opt("candidate_heated_tube", s.heated_tube)
+    w.close()
+    w.to_str()
+}
+
+fn store(mut db: bsqlite.Database, device: i64, source: str, r: nea.card.Recording, j: Job, f: nea.night.Figures)
+    needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let n: [i64; 9] = [0; 9]
+    for e in f.events { n[e.code.to_u64()] += 1 }
+    let hypopneas = n[5] + n[6]
+    let hours = f.usage / 3600.0
+    let span = (r.records * nea.card.RECORD_SECONDS).to_i64()
+    let row: Vec<bsqlite.OwnedVal> = [
+        nea.db.int(device), nea.db.text(j.key), nea.db.text(source), nea.db.text(r.folder), nea.db.text(j.date),
+        nea.db.int(j.start_ms), nea.db.int(j.start_ms + span * 1000), if r.header.epoch != 0 { nea.db.int(r.header.epoch) } else { .Null },
+        nea.db.real(span.to_f64()), nea.db.real(f.usage), bsqlite.OwnedVal.bool(f.has_waveforms), nea.db.text(r.checksum),
+        nea.db.int(n[3]), nea.db.int(n[4]), nea.db.int(n[5]), nea.db.int(n[6]), nea.db.int(hypopneas), nea.db.int(n[7]), nea.db.int(n[8]),
+    ]
+    for c in [n[3] + n[4] + hypopneas, n[3] + n[4] + n[5], n[3] + n[5], n[4] + n[6], n[3], n[4], hypopneas, n[7], n[8]] {
+        row.push(nea.db.real(if hours > 0.0 { nea.num.round(c.to_f64() / hours, 3) } else { 0.0 }))
+    }
+    for p in ["min", "median", "avg", "p95", "max"] { row.push(two(f.pressure, p)) }
+    for p in ["median", "p95"] { row.push(two(f.breathing_out, p)) }
+    for p in ["median", "p95"] { row.push(two(f.breathing_in, p)) }
+    for p in ["median", "p95", "max"] { row.push(two(f.leak_total, p)) }
+    for p in ["median", "p95", "max"] { row.push(two(f.leak, p)) }
+    row.push(nea.db.real(nea.num.round(f.large_leak_seconds, 1)))
+    row.push(nea.db.real(nea.num.round(f.large_leak_pct, 2)))
+    if f.breaths is .Some(b) { for x in [b.rate, b.volume, b.minute_volume] { row.push(nea.db.real(x)) } }
+    else { for _ in 0..3 { row.push(.Null) } }
+    let s = j.settings
+    row.push(if s.is_known { nea.db.text(if s.pressure is .Some(_) { "CPAP" } else { "APAP" }) } else { .Null })
+    for x in [s.pressure, s.min_pressure, s.max_pressure] { row.push(nea.db.real_opt(x)) }
+    row.push(nea.db.int_opt(s.ramp_minutes))
+    row.push(nea.db.real_opt(s.ramp_pressure))
+    row.push(if s.is_known { nea.db.text(if s.is_smart_ramp { "I.Ramp" } else { "T.Ramp" }) } else { .Null })
+    for x in [s.comfort_level, s.humidifier, s.mask_leak, s.circuit_mm] { row.push(nea.db.int_opt(x)) }
+    row.push(nea.db.text(metadata(r, s)))
+    nea.db.run(
+        mut db,
+        r#"INSERT INTO sessions (
+               device_id, session_key, source_type, dir_name, sleep_date, start_time_ms, end_time_ms, utc_epoch,
+               span_seconds, usage_seconds, has_waveforms, content_checksum,
+               oa_count, ca_count, oh_count, ch_count, hypopnea_count, snore_count, fl_count, rera_count, rera_index,
+               ahi, ahi_no_ch, oahi, cahi, oa_index, ca_index, h_index, snore_index, fl_index,
+               pressure_min, pressure_median, pressure_avg, pressure_p95, pressure_max,
+               epap_median, epap_p95, ipap_median, ipap_p95,
+               leak_total_median, leak_total_p95, leak_total_max,
+               leak_unintentional_median, leak_unintentional_p95, leak_unintentional_max,
+               large_leak_seconds, large_leak_pct, resp_rate_median, tidal_volume_median, minute_vent_median,
+               therapy_mode, prescribed_pressure, min_pressure, max_pressure, ramp_minutes, ramp_pressure, ramp_mode,
+               comfort_level, humidifier_level, mask_leak_setting, patient_circuit_mm, raw_metadata_json)
+           VALUES (?,?,?,?,?,?,?,?, ?,?,?,?, ?,?,?,?,?,?,?,0,0.0, ?,?,?,?,?,?,?,?,?, ?,?,?,?,?, ?,?,?,?,
+                   ?,?,?, ?,?,?, ?,?,?,?,?, ?,?,?,?,?,?,?, ?,?,?,?,?)"#,
+        row,
+    )?
+    let id = db.last_insert_rowid()
+    for x in f.slices {
+        nea.db.run(
+            mut db, "INSERT INTO session_slices (session_id, start_ms, end_ms, status) VALUES (?, ?, ?, ?)",
+            [nea.db.int(id), nea.db.int(x.start_ms), nea.db.int(x.end_ms), bsqlite.OwnedVal.bool(x.is_on)],
+        )?
+    }
+    nea.wave.store_events(mut db, id, f.events)?
+    nea.wave.store_chunks(mut db, id, f.chunks)?
+}

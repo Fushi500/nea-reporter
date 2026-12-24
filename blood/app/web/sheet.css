@@ -58,6 +58,7 @@ thead small { display: block; font-size: inherit; }
 tr.x, tfoot td { color: var(--soft); }
 tfoot td { text-align: left; padding-left: 0; }
 .remarks div { min-height: 76px; border: 1px solid #a5a2b3; border-radius: 4px; padding: 8px 11px; white-space: pre-wrap; }
+.month th { white-space: nowrap; }
 .month > * { font-weight: 700; border-top-color: var(--ink); padding-top: 12px; }
 .month td:nth-child(2) { font-weight: 400; color: var(--soft); }
 .noted > * { border: 0; padding-top: 0; }

@@ -50,7 +50,7 @@ pub fn run(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs
 
 /// Opens the database for reading and writing, creating it or bringing an older one up to date.
 pub fn open(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
-    if (try std.path.parent(path)) is .Ok(folder) && !(std.sys.Fs.exists(folder) ?? false) {
+    if (try std.path.parent(path)) is .Ok(folder) && folder.len() > 0 && !(std.sys.Fs.exists(folder) ?? false) {
         std.sys.Fs.make_dir_all(folder) catch { _ => fail .Said { why: "Could not create the folder $folder." } }
     }
     let db = bsqlite.Database.open_rw_trusted(path) catch { e => fail broke(e) }

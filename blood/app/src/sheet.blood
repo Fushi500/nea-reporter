@@ -56,13 +56,13 @@ pub fn draw_sheet(mut db: bsqlite.Database, s: Sheet) -> str needs { std.sys.Clo
         settings(p, mut h)
         h.push("</div>")
         remarks(mut h)
-        reports_table(p, mut h)
         let notes: std.Map<str, str> = std.Map.new()
         if s.has_notes && !s.is_sample {
             let r = nea.db.query(mut db, "SELECT sleep_date, note FROM night_notes WHERE sleep_date BETWEEN ? AND ? AND note != ''", [nea.db.text_opt(p.range.start), nea.db.text_opt(p.range.end)])?
             for n in r.rows { let _ = notes.insert(nea.db.string(n.vals[0]), nea.db.string(n.vals[1])) }
         }
         nights_table(p.nights, parts, notes, mut h)
+        reports_table(p, mut h)
         h.push("<footer>All figures are the device's own estimates. AHI counts apneas and hypopneas for each hour of use. The 95% level of leak and pressure is the one the night stayed at or below for 95% of the time; for several nights it is their average, weighed by hours of use. A dash means it was not recorded.</footer>")
     } else if p.reports.len() > 0 { reports_table(p, mut h); remarks(mut h) }
     else { h.push("<p>No nights in this period.</p>") }

@@ -38,7 +38,9 @@ pub fn draw(mut db: bsqlite.Database, v: View) -> str needs { std.sys.Clock, std
     let p = nea.report.period(mut db, .None, .None, .None)?
     let h = ""
     opening(v, mut h)
-    h.push("<aside class='nights'><header><strong>Néa</strong><button class='go' data-sync>Sync</button><button data-open='add'>Add files</button></header>")
+    h.push("<aside class='nights'><header><strong>Néa</strong><button class='go' data-sync>Sync</button><button data-open='add'>Add files</button>")
+    if p.nights.len() + p.reports.len() > 0 { h.push("<a class='button' href='/sheet${if v.is_sample { "?data=sample" } else { "" }}'>For the doctor</a>") }
+    h.push("</header>")
     if v.is_sample { h.push("<p class='sample'>These nights are made up. <a href='/?data=mine' data-whole>Show mine</a></p>") }
     if p.nights.len() > 0 {
         h.push("<div class='hours' aria-hidden='true'><span>")
@@ -76,10 +78,16 @@ pub fn trouble(why: str) -> str {
     h
 }
 
-fn opening(v: View, mut h: str) {
+fn head(styles: [str], scripts: [str], title: str, mut h: str) {
     let a = "/a/${nea.assets.VERSION}"
-    h.push("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Néa</title>")
-    h.push("<link rel='icon' href='$a/nea.svg'><link rel='stylesheet' href='$a/style.css'><script defer src='$a/signals.js'></script><script defer src='$a/page.js'></script></head>")
+    h.push("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>$title</title><link rel='icon' href='$a/nea.svg'>")
+    for s in styles { h.push("<link rel='stylesheet' href='$a/$s'>") }
+    for s in scripts { h.push("<script defer src='$a/$s'></script>") }
+    h.push("</head>")
+}
+
+fn opening(v: View, mut h: str) {
+    head(["style.css"], ["signals.js", "page.js"], "Néa", mut h)
     h.push("<body${if v.is_sample { " data-sample='1'" } else { "" }}>")
 }
 
@@ -153,8 +161,8 @@ fn list(mut db: bsqlite.Database, p: nea.report.Period, v: View, before: str, mu
     }
 }
 
-/// The month that starts at night `last` and goes back, with its averages.
-fn month_row(r: nea.db.Rows, last: u64, mut h: str) {
+/// The hours of use and the AHI of the month that ends at night `last`.
+fn month_of(r: nea.db.Rows, last: u64) -> (f64, Option<f64>) {
     let date = r.string(last, "sleep_date")
     let hours = 0.0
     let events = 0.0
@@ -168,7 +176,12 @@ fn month_row(r: nea.db.Rows, last: u64, mut h: str) {
         hours += used
         if r.whole(i, "has_ahi") != 0 { events += (r.number(i, "ahi") ?? 0.0) * used; measured += used }
     }
-    h.push("<h2><span>${nea.show.month(date)}</span><em>average</em><b>${nea.show.short_hours(hours / n.to_f64())}</b><b>${if measured > 0.0 { nea.show.num(.Some(events / measured), 1) } else { "–" }}</b></h2>")
+    (hours / n.to_f64(), if measured > 0.0 { .Some(events / measured) } else { .None })
+}
+
+fn month_row(r: nea.db.Rows, last: u64, mut h: str) {
+    let (hours, ahi) = month_of(r, last)
+    h.push("<h2><span>${nea.show.month(r.string(last, "sleep_date"))}</span><em>average</em><b>${nea.show.short_hours(hours)}</b><b>${dash(ahi, 1)}</b></h2>")
 }
 
 /// Obstructive apnea, obstructive hypopnea, central apnea, central hypopnea, then what isn't counted.

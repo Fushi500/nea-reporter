@@ -99,7 +99,7 @@ pub fn Writer.value(mut w: Writer, name: str, value: bsqlite.OwnedVal) {
 }
 
 /// The shortest decimal that reads back as `x`; JSON has no word for infinity or not-a-number.
-fn push_real(mut out: std.bytes.Bytes, x: f64) {
+pub fn push_real(mut out: std.bytes.Bytes, x: f64) {
     if !(x > -1.0e308 && x < 1.0e308) { out.push_str("null"); return }
     let whole = x.floor()
     if whole == x && x > -1.0e15 && x < 1.0e15 { out.push_i64(x.to_i64()); out.push_str(".0"); return }

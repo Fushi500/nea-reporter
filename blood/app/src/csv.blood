@@ -1,0 +1,247 @@
+/// The recordings as tables for other programs: the nights of a sheet, and the three files of a
+/// full export (recordings, Bluetooth minutes, events).
+namespace nea.csv
+
+/// One line under way; commas go in by themselves.
+struct Table { out: std.bytes.Bytes, end: str, is_first: bool }
+
+fn Table.new(end: str, columns: str) -> Table {
+    let t = Table { out: .with_capacity(65536), end: end.clone(), is_first: true }
+    t.out.push_str(columns)
+    t.out.push_str(end)
+    t
+}
+
+fn Table.none(mut t: Table) { if t.is_first { t.is_first = false } else { t.out.push_byte(',') } }
+
+fn Table.text(mut t: Table, s: str) {
+    t.none()
+    if !(s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")) { t.out.push_str(s); return }
+    t.out.push_str("\"${s.replace("\"", "\"\"")}\"")
+}
+
+fn Table.int(mut t: Table, n: i64) { t.none(); t.out.push_i64(n) }
+
+fn Table.flag(mut t: Table, is_on: bool) { t.none(); t.out.push_byte(if is_on { '1' } else { '0' }) }
+
+fn Table.real(mut t: Table, x: f64) { t.none(); nea.json.push_real(mut t.out, x) }
+
+fn Table.value(mut t: Table, v: bsqlite.OwnedVal) {
+    match v { .Int(n) => t.int(n), .Real(x) => t.real(x), .Text(s) => t.text(std.text.from_utf8_lossy(s)), _ => t.none() }
+}
+
+fn Table.done(mut t: Table) { t.out.push_str(t.end); t.is_first = true }
+
+/// A figure as the page's own numbers are written: whole ones without a decimal.
+fn plain(x: Option<f64>) -> str { if x is .Some(v) { nea.show.plain_full(v) } else { "" } }
+
+/// The nights as a table, without names, serial numbers or notes. The first column of made-up
+/// nights keeps them from being taken in as real ones.
+pub fn nights(p: nea.report.Period, is_sample: bool) -> str {
+    let r = p.nights
+    let out = "${if is_sample { "nea_sample_data," } else { "" }}Date,Source,Sessions,Usage hours,AHI,AHI excluding CH,OA count,CA count,OH count,CH count,Pressure median (cmH2O),Pressure 95 (cmH2O),Unintentional leak median (L/min),Unintentional leak 95 (L/min),Large leak (%)\r\n"
+    for i in 0..r.len() {
+        let has_ahi = r.whole(i, "has_ahi") != 0
+        let detailed = has_ahi && r.whole(i, "has_waveforms") != 0
+        if is_sample { out.push("synthetic,") }
+        out.push("${r.string(i, "sleep_date")},${nea.show.source(r.string(i, "primary_source"))},${r.whole(i, "session_count")},${plain(.Some(nea.num.round(r.number(i, "usage_hours") ?? 0.0, 4)))}")
+        out.push(",${if has_ahi { plain(r.number(i, "ahi")) } else { "" }},${if detailed { plain(r.number(i, "ahi_no_ch")) } else { "" }}")
+        for e in ["oa", "ca", "oh", "ch"] { out.push(",${if detailed { "${r.whole(i, "${e}_count")}" } else { "" }}") }
+        for name in ["pressure_median", "pressure_p95", "leak_unintentional_median", "leak_unintentional_p95"] { out.push(",${plain(r.number(i, name))}") }
+        out.push(",${if r.whole(i, "has_large_leak") != 0 { plain(r.number(i, "large_leak_pct")) } else { "" }}\r\n")
+    }
+    out
+}
+
+pub struct Export { pub nights: u64, pub minutes: u64, pub events: u64 }
+
+const RECORDINGS: str = "sleep_date,source_type,start_time,end_time,usage_hours,span_hours,ahi,oahi,cahi,oa_count,ca_count,oh_count,ch_count,hypopnea_count,oa_index,ca_index,h_index,snore_count,snore_index,pressure_min,pressure_median,pressure_avg,pressure_p95,pressure_max,leak_total_median,leak_total_p95,leak_total_max,leak_unintentional_median,leak_unintentional_p95,leak_unintentional_max,large_leak_minutes,large_leak_pct,therapy_mode,min_pressure_setting,max_pressure_setting,cpap_pressure_setting,ramp_minutes,comfort_level_ccplus,humidifier_level,mask_leak_setting_lpm"
+const MINUTES: str = "sleep_date,timestamp_local,minute_index,pressure_cmh2o,leak_total_lpm,leak_unintentional_lpm,obstructive_apneas,central_apneas,obstructive_hypopneas,central_hypopneas,snore_count,upper_airway_tendency,cheyne_stokes_rcs,ramp_active,mask_off,no_breathing,settings_changed,run_number,useful_minute"
+const EVENTS: str = "sleep_date,minute_local,event_type,count_in_minute,pressure_cmh2o,leak_unintentional_lpm,start_local,end_local,duration_sec,counts_for_ahi,source_type"
+
+/// Writes the three files into `folder`, from the same recordings the page shows.
+pub fn export(mut db: bsqlite.Database, folder: str, raw_dir: str) -> Export needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail .Said { why: "Could not create the folder $folder." } }
+    let r = nea.db.Rows.of(nea.db.query(
+        mut db,
+        r#"SELECT s.*, d.serial AS device_serial FROM daily_session_links l JOIN sessions s ON s.id = l.session_id JOIN devices d ON d.id = s.device_id
+           ORDER BY s.start_time_ms, s.id"#,
+        [],
+    )?)
+    let (kept, at) = originals(r, raw_dir)
+    save("$folder/nea_nightly_summary.csv", recordings(r, kept, at))?
+    let minutes = minute_table(kept)
+    let n: u64 = 0
+    for s in kept { n += s.minutes.len() }
+    save("$folder/nea_minute_by_minute.csv", minutes)?
+    let (events, counted) = event_table(mut db, kept, at)?
+    save("$folder/nea_events.csv", events)?
+    Export { nights: r.len(), minutes: n, events: counted }
+}
+
+fn save(path: str, t: Table) needs { std.sys.Fs } fails { nea.db.Failure } {
+    std.sys.Fs.write_atomic(path, t.out.view_of()) catch { _ => fail .Said { why: "Could not write $path. Is the disk full?" } }
+}
+
+/// The Bluetooth recordings read again from the kept archives, by their start, and where each
+/// database row's one is. The database keeps the signals but not every flag of a minute.
+fn originals(r: nea.db.Rows, raw_dir: str) -> (Vec<nea.session.Session>, std.Map<i64, u64>) needs { std.sys.Clock, std.sys.Fs } {
+    let wanted: std.Map<str, i64> = std.Map.new()
+    let serials: std.Set<str> = std.Set.new()
+    for i in 0..r.len() {
+        if r.string(i, "source_type") != "ble" || r.whole(i, "has_waveforms") == 0 { continue }
+        let serial = r.string(i, "device_serial")
+        let _ = wanted.insert("$serial ${r.string(i, "session_key")} ${r.string(i, "content_checksum")}", r.whole(i, "id"))
+        let _ = serials.insert(serial)
+    }
+    let found: Vec<nea.session.Session> = []
+    let ids: Vec<i64> = []
+    let names = [e.name.clone() for e in std.sys.Fs.list("$raw_dir/ble") ?? [] if e.name.starts_with("ble_sync_") && e.name.ends_with(".json")]
+    std.slice.sort(mut names.view_of_mut())
+    for k in 0..names.len() {
+        if wanted.len() == 0 { break }
+        let bytes = std.sys.Fs.read("$raw_dir/ble/${names[names.len() - 1 - k]}") catch { _ => continue }
+        let parsed = std.json.Value.parse_bytes(bytes) ?? std.json.Value.Null
+        let .Some(d) = parsed.get_view("device") else { continue }
+        let serial = nea.ble.member(d, "serial")
+        if serial.len() == 0 { serial = nea.ble.member(d, "ble_name").replace("BLE", "") }
+        if serial.len() == 0 { serial = "1265R_BLE" }
+        if !serials.contains(serial) { continue }
+        let .Some(items) = parsed.get_view("sessions") else { continue }
+        if !items.is_array() { continue }
+        for i in 0..items.len() {
+            let .Some(item) = items.at_view(i) else { continue }
+            let s = nea.ble.read_item(item) catch { _ => continue }
+            let key = "$serial ${s.key()} ${s.checksum}"
+            if (try wanted.get(key)) is .Ok(id) {
+                let _ = wanted.remove(key)
+                ids.push(id)
+                found.push(move s)
+            }
+        }
+    }
+    let order = [(found[i].epoch.to_i64(), i) for i in 0..found.len()]
+    std.slice.sort(mut order.view_of_mut())
+    let at: std.Map<i64, u64> = std.Map.new()
+    for i in 0..order.len() { let _ = at.insert(ids[order[i].1], i) }
+    found.sort_by_key({ s => s.epoch })
+    (move found, move at)
+}
+
+fn stamp_of(ms: i64) -> str needs { std.sys.Clock } { nea.clock.stamp(nea.clock.civil_of(ms.div_floor(1000))) }
+
+fn recordings(r: nea.db.Rows, kept: Vec<nea.session.Session>, at: std.Map<i64, u64>) -> Table needs { std.sys.Clock } {
+    let t = Table.new("\r\n", RECORDINGS)
+    for i in 0..r.len() {
+        let trust = r.trust(i)
+        let is_detailed = r.whole(i, "has_waveforms") != 0
+        t.text(r.string(i, "sleep_date"))
+        t.text(r.string(i, "source_type"))
+        if !is_detailed { t.none(); t.none() }
+        else if (try at.get(r.whole(i, "id"))) is .Ok(k) {
+            t.text(nea.clock.stamp(kept[k].civil))
+            t.text(nea.clock.stamp(kept[k].civil + (r.number(i, "span_seconds") ?? 0.0).floor().to_i64()))
+        } else {
+            t.text(stamp_of(r.whole(i, "start_time_ms")))
+            t.text(stamp_of(r.whole(i, "end_time_ms")))
+        }
+        t.real(nea.num.round((r.number(i, "usage_seconds") ?? 0.0) / 3600.0, 3))
+        t.real(nea.num.round((r.number(i, "span_seconds") ?? 0.0) / 3600.0, 3))
+        if trust.has_ahi { t.value(r.cell(i, "ahi")) } else { t.none() }
+        for name in ["oahi", "cahi", "oa_count", "ca_count", "oh_count", "ch_count", "hypopnea_count", "oa_index", "ca_index", "h_index", "snore_count", "snore_index"] {
+            if is_detailed && trust.has_ahi { t.value(r.cell(i, name)) } else { t.none() }
+        }
+        for name in ["pressure_min", "pressure_median", "pressure_avg", "pressure_p95", "pressure_max"] { t.value(r.cell(i, name)) }
+        for name in ["leak_total_median", "leak_total_p95", "leak_total_max", "leak_unintentional_median", "leak_unintentional_p95", "leak_unintentional_max"] {
+            if trust.needs_ble_refresh { t.none() } else { t.value(r.cell(i, name)) }
+        }
+        if trust.has_large_leak { t.real(nea.num.round((r.number(i, "large_leak_seconds") ?? 0.0) / 60.0, 2)); t.value(r.cell(i, "large_leak_pct")) } else { t.none(); t.none() }
+        for name in ["therapy_mode", "min_pressure", "max_pressure", "prescribed_pressure", "ramp_minutes", "comfort_level", "humidifier_level", "mask_leak_setting"] { t.value(r.cell(i, name)) }
+        t.done()
+    }
+    t
+}
+
+fn hundredths(x: f32) -> f64 { nea.num.round(x.to_f64(), 2) }
+
+fn pressure_of(m: nea.session.Minute) -> f64 { nea.num.round(m.pressure_tenths.to_f64() * 0.1, 1) }
+
+fn minute_table(kept: Vec<nea.session.Session>) -> Table {
+    let t = Table.new("\n", MINUTES)
+    for s in kept {
+        let date = s.sleep_date()
+        for i in 0..s.minutes.len() {
+            let m = s.minutes[i]
+            t.text(date)
+            t.text(nea.clock.stamp(s.civil + i.to_i64() * 60)[..16].clone())
+            t.int(i.to_i64())
+            t.real(pressure_of(m))
+            if m.leak_known() { t.real(hundredths(m.leak_total())); t.real(hundredths(m.leak_unintended)) } else { t.none(); t.none() }
+            for n in [m.oa, m.ca, m.oh, m.ch, m.snores, m.airway, m.periodic] { t.int(n.to_i64()) }
+            for b in [m.ramp, m.mask_off, m.no_breathing, m.settings_changed] { t.flag(b) }
+            t.int(m.run.to_i64())
+            t.flag(m.useful)
+            t.done()
+        }
+    }
+    t
+}
+
+/// The events. Bluetooth only counts them by the minute, so those get no time or length of their own.
+fn event_table(mut db: bsqlite.Database, kept: Vec<nea.session.Session>, at: std.Map<i64, u64>) -> (Table, u64) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let e = nea.db.query(
+        mut db,
+        r#"SELECT s.id, s.sleep_date, s.source_type, s.start_time_ms, e.event_type, e.start_ms, e.end_ms, e.duration_sec, e.counts_for_ahi
+           FROM respiratory_events e JOIN daily_session_links l ON l.session_id = e.session_id JOIN sessions s ON s.id = e.session_id
+           WHERE s.source_type != 'ble' OR e.counts_for_ahi = 1 ORDER BY e.end_ms, e.id"#,
+        [],
+    )?
+    let counts: std.Map<str, i64> = std.Map.new()
+    for x in e.rows {
+        if nea.db.string(x.vals[2]) != "ble" { continue }
+        let key = minute_key(x.vals)
+        let n = counts.get(key) ?? 0
+        let _ = counts.insert(key, n + 1)
+    }
+    let t = Table.new("\r\n", EVENTS)
+    for x in e.rows {
+        let is_ble = nea.db.string(x.vals[2]) == "ble"
+        if is_ble {
+            let key = minute_key(x.vals)
+            let n = counts.get(key) ?? 0
+            if n == 0 { continue }
+            let _ = counts.insert(key, 0)
+            let i = minute_of(x.vals)
+            let from: Option<u64> = (try at.get(nea.db.whole(x.vals[0]))).ok()
+            let civil = if from is .Some(k) { kept[k].civil } else { nea.clock.civil_of(nea.db.whole(x.vals[3]).div_floor(1000)) }
+            t.value(x.vals[1])
+            t.text(nea.clock.stamp(civil + i * 60)[..16].clone())
+            t.value(x.vals[4])
+            t.int(n)
+            let m: Option<nea.session.Minute> = if from is .Some(k) && i >= 0 && i < kept[k].minutes.len().to_i64() { .Some(kept[k].minutes[i.to_u64()]) } else { .None }
+            if m is .Some(v) { t.real(pressure_of(v)) } else { t.none() }
+            if m is .Some(v) && v.leak_known() { t.real(hundredths(v.leak_unintended)) } else { t.none() }
+            t.none()
+            t.none()
+            t.none()
+        } else {
+            t.value(x.vals[1])
+            t.none()
+            t.value(x.vals[4])
+            t.none()
+            t.none()
+            t.none()
+            t.text(stamp_of(nea.db.whole(x.vals[5])))
+            t.text(stamp_of(nea.db.whole(x.vals[6])))
+            t.value(x.vals[7])
+        }
+        t.value(x.vals[8])
+        t.value(x.vals[2])
+        t.done()
+    }
+    (move t, e.rows.len())
+}
+
+fn minute_of(v: [bsqlite.OwnedVal]) -> i64 { (nea.db.whole(v[5]) - nea.db.whole(v[3])).div_floor(60000) }
+
+fn minute_key(v: [bsqlite.OwnedVal]) -> str { "${nea.db.whole(v[0])} ${minute_of(v)} ${nea.db.string(v[4])}" }

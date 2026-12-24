@@ -2,7 +2,7 @@
 """Runs the Python version and the Blood version on the same generated input and compares every
 stored value and every answer. Python, because it has to call the Python version itself.
 
-    ../ingest/.venv/bin/python parity.py [opcodes] [ble] [sync] [card] [api] [reports] [upload] [ezshare]
+    ../ingest/.venv/bin/python parity.py [opcodes] [ble] [sync] [card] [api] [reports] [upload] [ezshare] [csv]
 """
 
 import http.server
@@ -33,7 +33,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 import parity_reports  # noqa: E402
 
 from nea_ingest.api import create_app  # noqa: E402
-from nea_ingest import fixture_generator, schema, sefam_ble, sefam_parser  # noqa: E402
+from nea_ingest import access_lite_importer, fixture_generator, schema, sefam_ble, sefam_parser  # noqa: E402
 
 NEA = HERE / "build" / "nea"
 VOLATILE = {"created_at", "updated_at", "imported_at", "last_imported_at", "first_seen_at", "applied_at", "captured_at", "archived_path", "archive_path", "source_path"}
@@ -455,7 +455,53 @@ def check_ezshare(tmp):
     server.shutdown()
 
 
-CHECKS = {"upload": check_upload, "ezshare": check_ezshare, "opcodes": check_opcodes, "ble": check_ble, "sync": check_sync, "card": check_card, "api": check_api, "reports": check_reports}
+def check_csv(tmp):
+    db, raw = tmp / "py.sqlite", tmp / "raw"
+
+    def compare(what):
+        python = sefam_ble.export_csv_bundle(tmp / "a", db_path=db, raw_dir=raw)
+        said = blood("csv", tmp / "b", "--db", db, "--raw-dir", raw)
+        same("{sessions_exported} recordings, {minutes_exported} minutes, {events_exported} events".format(**python), said.split(" in ")[0], f"{what}: counts")
+        for f in sorted((tmp / "a").iterdir()):
+            a, b = f.read_bytes().split(b"\n"), (tmp / "b" / f.name).read_bytes().split(b"\n")
+            same([x.decode() for x in a], [x.decode() for x in b], f"{what}: {f.name}")
+        # The page's own table, against the answer the Python page makes it from.
+        client = TestClient(create_app(db, raw), base_url="http://127.0.0.1")
+        with Server(db, raw) as ours:
+            for days, asked in (("0", {}), ("7", {"days": 7})):
+                daily = client.get("/api/report", params=asked).json()["daily"]
+                rows = [line.split(",") for line in ours.ask("GET", f"/nights.csv?days={days}")[1].split("\r\n")[1:-1]]
+                wanted = []
+                for d in daily:
+                    detailed = d["has_ahi"] and d["has_waveforms"]
+                    wanted.append([d["sleep_date"], {"sd_card": "SD card", "ble": "Bluetooth", "access_lite": "Access Lite"}[d["primary_source"]], d["session_count"], d["usage_hours"],
+                        d["ahi"] if d["has_ahi"] else None, *(d[k] if detailed else None for k in ("ahi_no_ch", "oa_count", "ca_count", "oh_count", "ch_count")),
+                        *(d[k] for k in ("pressure_median", "pressure_p95", "leak_unintentional_median", "leak_unintentional_p95")), d["large_leak_pct"] if d["has_large_leak"] else None])
+                same([[x if x is None or isinstance(x, str) else float(x) for x in w] for w in wanted],
+                     [[*r[:2], *(float(x) if x else None for x in r[2:])] for r in rows], f"{what}: nights of {days} days")
+        print(f"{what}: {said.strip().split(' in ')[0]}")
+
+    schema.init_db(db)
+    fixture_generator.generate_synthetic_nea_card(tmp / "card", nights=9, duration_scale=0.1)
+    (tmp / "card/1265R/00482917/DATA_002/DATA_002.LOG").unlink()
+    sefam_parser.import_sefam_directory(tmp / "card", db_path=db, archive_raw=False)
+    for seed, minutes in ((3, 300), (4, 320)):  # The second replaces the first; both archives stay.
+        ble_archive(tmp / f"{seed}.json", 40, minutes, seed)
+        sefam_ble.import_ble_dump(tmp / f"{seed}.json", db_path=db, raw_dir=raw)
+    (raw / "ble/ble_sync_zz_bad.json").write_text("{")
+    (tmp / "r.csv").write_text("Date,Usage,AHI,Large Leak %\n2026-01-01,3,7,0\n2026-01-02,6.5,,2.5\n")
+    access_lite_importer.import_access_lite_report(tmp / "r.csv", db, raw)
+    conn = schema.get_connection(db)
+    conn.execute("UPDATE sessions SET raw_metadata_json = '{}' WHERE source_type = 'ble' AND id % 5 = 0")
+    schema.rebuild_daily_summaries(conn)
+    conn.commit()
+    conn.close()
+    compare("all sources")
+    shutil.rmtree(raw / "ble")
+    compare("without the archives")
+
+
+CHECKS = {"csv": check_csv, "upload": check_upload, "ezshare": check_ezshare, "opcodes": check_opcodes, "ble": check_ble, "sync": check_sync, "card": check_card, "api": check_api, "reports": check_reports}
 
 if __name__ == "__main__":
     base = HERE.parent / "data" / "bench"

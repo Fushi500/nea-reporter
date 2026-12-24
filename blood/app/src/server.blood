@@ -155,9 +155,52 @@ fn bring(req: http.Request, db: str, raw_dir: str, now: std.sync.Mutex<Incoming>
     reply(200, move w)
 }
 
+fn sheet(req: http.Request) -> nea.page.Sheet fails { nea.db.Failure } {
+    nea.page.Sheet {
+        is_sample: is_sample(req), days: number(req, "days", 0, 3650)? ?? 30, start: asked(req, "start"), end: asked(req, "end"), has_notes: asked(req, "notes") is .Some(_),
+    }
+}
+
+/// The nights of a sheet as a file to save.
+fn table(req: http.Request, path: str) -> http.Response needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let s = sheet(req)?
+    let p = nea.db.with(path) { mut db => nea.page.covered(mut db, s)? }?
+    let name = "nea-nights-${p.range.start ?? ""}-${p.range.end ?? ""}${if s.is_sample { "-made-up" } else { "" }}.csv"
+    http.Response { status: 200, content_type: "text/csv; charset=utf-8", headers: "", body: .Bytes(std.bytes.of_str(nea.csv.nights(p, s.is_sample))) }
+        .with_header("Content-Disposition", "attachment; filename=\"$name\"")
+}
+
+/// Which program answers here, for one that wants to open the page or to end this one.
+fn about(db: str) -> http.Response needs { std.sys.Process } {
+    let w = nea.json.Writer.new()
+    w.open()
+    w.text("app", "nea-reporter")
+    w.text("version", nea.assets.VERSION)
+    w.int("pid", std.sys.Process.pid().to_i64())
+    w.text("db", db)
+    w.close()
+    reply(200, move w)
+}
+
+/// The database a request is about. The made-up nights are made when they are first asked for, by a
+/// program of their own that takes its memory with it.
+fn chosen(req: http.Request, db: str, sample: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !is_sample(req) { return db.clone() }
+    if !(std.sys.Fs.exists(sample) ?? false) {
+        try {
+            let c = std.sys.command(std.sys.Process.self_path()?)
+            c.args = ["sample", "--sample", sample.clone()]
+            let _ = std.sys.Process.run(c)?
+        } catch { _ => () }
+    }
+    sample.clone()
+}
+
 /// The page, or the part of it that changes. `path` is the database it shows.
 fn page(req: http.Request, path: str) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
     try {
+        if req.route_id() == 15 { return table(req, path)? }
+        if req.route_id() == 13 { let s = sheet(req)?; return html(200, nea.db.with(path) { mut db => nea.page.draw_sheet(mut db, s)? }?) }
         let v = view(req)?
         html(200, nea.db.with(path) { mut db => match req.route_id() {
             11 => nea.page.draw_night(mut db, v)?
@@ -181,6 +224,9 @@ pub layer Site(move db: str, move raw_dir: str, move sample: str): http.App need
         b.add(.Get, "/", 10)?
         b.add(.Get, "/night", 11)?
         b.add(.Get, "/nights", 12)?
+        b.add(.Get, "/sheet", 13)?
+        b.add(.Get, "/nights.csv", 15)?
+        b.add(.Get, "/about", 16)?
         b.add(.Get, "/a/{version}/{file}", 14)?
         b.add(.Post, "/api/import/start", 20)?
         b.add(.Post, "/api/import/file", 21)?
@@ -193,10 +239,11 @@ pub layer Site(move db: str, move raw_dir: str, move sample: str): http.App need
     fn handle(mut req: http.Request) -> http.Response {
         let answer = if stranger(req) is .Some(why) { failed(403, why) } else {
             http.unmatched_response(req) ?? match req.route_id() {
-                10 | 11 | 12 => nea.server.page(req, if is_sample(req) { sample } else { db })
+                10 | 11 | 12 | 13 | 15 => nea.server.page(req, nea.server.chosen(req, db, sample))
                 20 | 21 | 22 | 23 | 24 | 25 => nea.server.take_in(req, db, raw_dir, now)
+                16 => nea.server.about(db)
                 14 => return nea.server.file(req.param(1) ?? "").with_header("X-Content-Type-Options", "nosniff")
-                _ => nea.server.answer(req, if is_sample(req) { sample } else { db })
+                _ => nea.server.answer(req, nea.server.chosen(req, db, sample))
             }
         }
         answer.with_header("X-Frame-Options", "DENY").with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-store")

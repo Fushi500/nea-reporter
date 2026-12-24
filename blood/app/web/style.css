@@ -28,8 +28,8 @@ button:disabled { opacity: .4; cursor: default; }
 .nights :focus-visible { outline-color: var(--moon); outline-offset: -2px; }
 .nights header { display: flex; align-items: center; gap: 8px; padding: 18px 18px 14px; }
 .nights header strong { font-size: 21px; letter-spacing: -.02em; color: white; margin-right: auto; }
-.nights header button:not(.go) { background: var(--night-2); color: white; }
-.nights header button:not(.go):hover { background: #3a3946; }
+.nights header :is(button, .button):not(.go) { background: var(--night-2); color: white; }
+.nights header :is(button, .button):not(.go):hover { background: #3a3946; }
 .sample { padding: 0 18px 12px; font-size: 13px; }
 .sample a { color: var(--moon); }
 .nights nav { overflow-y: auto; flex: 1; scrollbar-width: thin; scrollbar-color: #4b495a transparent; padding-bottom: 18px; }
@@ -164,9 +164,9 @@ summary { font-weight: 600; cursor: pointer; }
   .lane, .track, .note { grid-template-columns: minmax(0, 1fr); }
   .events .lane { height: auto; margin-bottom: 5px; }
   .axis > span { display: none; }
-  .track > div { padding: 0; }
-  .track output { display: inline-block; margin-right: 8px; }
-  .track p { display: inline; }
+  .track > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 0 0 4px; }
+  .track output:empty { display: none; }
+  .track button { margin: 0 0 0 auto; }
   .found { margin-left: 0; }
 }
 @media (prefers-reduced-motion: no-preference) { .busy::after { content: ""; display: block; height: 3px; margin-top: 10px; background: linear-gradient(90deg, var(--wash), var(--moon), var(--wash)) 0 0 / 200% 100%; animation: flow 1.4s linear infinite; } @keyframes flow { to { background-position: -200% 0; } } }

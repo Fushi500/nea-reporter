@@ -68,6 +68,93 @@ fn html(status: u16, text: str) -> http.Response {
         .with_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 }
 
+// ---- bringing nights in ----
+
+/// What the page is sending, one import at a time.
+struct Incoming { batch: str = "", files: u64 = 0, bytes: u64 = 0 }
+
+/// The folder of the import under way, beside the database.
+fn desk(db: str) -> str { "$db.incoming" }
+
+/// Whether the program started for an import still runs.
+fn is_running(db: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if std.sys.Fs.exists("${desk(db)}/done.json") ?? false { return false }
+    let pid = std.num.parse_u64(std.sys.Fs.read_text("${desk(db)}/pid") ?? "") catch { _ => return false }
+    try { std.sys.Process.kill(pid, 0)?; true } catch { _ => false }
+}
+
+fn clear(db: str) needs { std.sys.Fs, std.sys.Process } fails { nea.db.Failure } {
+    if is_running(db) { fail .Refused { status: 409, why: "Another import is still running." } }
+    let _ = try std.sys.Fs.remove_tree(desk(db))
+    std.sys.Fs.make_dir_all("${desk(db)}/files") catch { _ => fail .Refused { status: 507, why: "Could not make a folder for the import." } }
+}
+
+/// Starts this same program on the import and comes back at once. `/api/import/status` follows it.
+fn start(db: str, raw_dir: str, words: [str]) needs { std.sys.Process } fails { nea.db.Failure } {
+    try {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", "out=$$1; shift; \"$$@\" </dev/null >\"$$out/log\" 2>&1 & printf %s $$! >\"$$out/pid\"", "sh", desk(db), std.sys.Process.self_path()?, "take", "--job", desk(db), "--db", db.clone(), "--raw-dir", raw_dir.clone()]
+        for w in words { c.args.push(w.clone()) }
+        let _ = std.sys.Process.run(c)?
+        return
+    } catch { _ => () }
+    fail .Refused { status: 500, why: "Could not start the import." }
+}
+
+fn take_in(req: http.Request, db: str, raw_dir: str, now: std.sync.Mutex<Incoming>) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    try { bring(req, db, raw_dir, now)? } catch { e => failed(match e { .Refused { status, .. } => status, _ => 500u16 }, nea.db.failure_text(e)) }
+}
+
+fn bring(req: http.Request, db: str, raw_dir: str, now: std.sync.Mutex<Incoming>) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { nea.db.Failure } {
+    let w = nea.json.Writer.new()
+    w.open()
+    let asked_for = asked(req, "batch") ?? ""
+    let (batch, count, bytes) = now.with { mut x => (x.batch.clone(), x.files, x.bytes) }
+    if req.route_id() == 21 || req.route_id() == 22 { if batch.len() == 0 || asked_for != batch { fail .Refused { status: 409, why: "Another import was started. Try again." } } }
+    match req.route_id() {
+        20 => {
+            clear(db)?
+            let id = try { nea.session.hex(std.sys.Random.bytes(8)?) } catch { _ => fail .Refused { status: 500, why: "Could not start the import." } }
+            now.with { mut x => x = Incoming { batch: id.clone() } }
+            w.text("batch", id)
+        }
+        21 => {
+            let body = req.body_bytes()
+            if count >= nea.take.MAX_FILES || bytes + body.len() > nea.take.MAX_BYTES { fail .Refused { status: 413, why: "Import too large. Select fewer nights at a time." } }
+            if nea.take.place(asked(req, "path") ?? "")? is .Some(at) {
+                nea.take.keep("${desk(db)}/files", at, body.to_vec())?
+                now.with { mut x => { x.files += 1; x.bytes += body.len() } }
+            }
+        }
+        22 => {
+            now.with { mut x => x.batch = "" }
+            start(db, raw_dir, ["files"])?
+        }
+        23 => {
+            clear(db)?
+            let words: Vec<str> = ["ble", "--max-sessions", "500"]
+            if asked(req, "address") is .Some(a) { words.push("--address"); words.push(a) }
+            if asked(req, "full") is .Some(_) { words.push("--full") }
+            start(db, raw_dir, words)?
+        }
+        24 => {
+            clear(db)?
+            start(db, raw_dir, ["ezshare", asked(req, "url") ?? "http://ezshare.card"])?
+        }
+        _ => {
+            let done = std.sys.Fs.read_text("${desk(db)}/done.json") ?? ""
+            if done.len() > 0 { return http.Response { status: 200, content_type: JSON, headers: "", body: .Bytes(std.bytes.of_str(done)) } }
+            w.text("state", if is_running(db) { "running" } else { "stopped" })
+            let doing = ""
+            let log = std.sys.Fs.read_text("${desk(db)}/log") ?? ""
+            for line in log.split("\n") { if line.len() > 0 { doing = line.clone() } }
+            w.text("doing", doing)
+        }
+    }
+    w.close()
+    reply(200, move w)
+}
+
 /// The page, or the part of it that changes. `path` is the database it shows.
 fn page(req: http.Request, path: str) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
     try {
@@ -80,7 +167,9 @@ fn page(req: http.Request, path: str) -> http.Response needs { std.sys.Clock, st
     } catch { e => html(match e { .Refused { status, .. } => status, _ => 500u16 }, nea.page.trouble(nea.db.failure_text(e))) }
 }
 
-pub layer Site(move db: str, move raw_dir: str, move sample: str): http.App needs { std.sys.Clock, std.sys.Fs } {
+pub layer Site(move db: str, move raw_dir: str, move sample: str): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let now: std.sync.Mutex<Incoming> = std.sync.Mutex.new<Incoming>(Incoming {})
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/report", 1)?
         b.add(.Get, "/api/sessions", 2)?
@@ -93,12 +182,19 @@ pub layer Site(move db: str, move raw_dir: str, move sample: str): http.App need
         b.add(.Get, "/night", 11)?
         b.add(.Get, "/nights", 12)?
         b.add(.Get, "/a/{version}/{file}", 14)?
+        b.add(.Post, "/api/import/start", 20)?
+        b.add(.Post, "/api/import/file", 21)?
+        b.add(.Post, "/api/import/finish", 22)?
+        b.add(.Post, "/api/import/ble", 23)?
+        b.add(.Post, "/api/import/ezshare", 24)?
+        b.add(.Get, "/api/import/status", 25)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let answer = if stranger(req) is .Some(why) { failed(403, why) } else {
             http.unmatched_response(req) ?? match req.route_id() {
                 10 | 11 | 12 => nea.server.page(req, if is_sample(req) { sample } else { db })
+                20 | 21 | 22 | 23 | 24 | 25 => nea.server.take_in(req, db, raw_dir, now)
                 14 => return nea.server.file(req.param(1) ?? "").with_header("X-Content-Type-Options", "nosniff")
                 _ => nea.server.answer(req, if is_sample(req) { sample } else { db })
             }

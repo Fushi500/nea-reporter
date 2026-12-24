@@ -1,0 +1,196 @@
+/// Takes in whatever was brought: files from the page, the device over Bluetooth, or a Wi-Fi card.
+/// The page's server starts this as a program of its own, so that a long import neither holds up
+/// the page nor leaves its memory behind.
+namespace nea.take
+
+/// The most one import may bring.
+pub const MAX_FILES: u64 = 20000
+pub const MAX_BYTES: u64 = 2147483648
+
+pub struct Result {
+    /// `sd_card`, `ble_dump`, `access_lite`, `ezshare` or `ble_sync`.
+    pub kind: str = ""
+    pub serial: str = ""
+    pub model: str = ""
+    pub added: u64 = 0
+    pub updated: u64 = 0
+    pub skipped: u64 = 0
+    pub dates: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+pub fn Result.to_json(r: Result) -> nea.json.Writer {
+    let w = nea.json.Writer.new()
+    w.open()
+    w.text("kind", r.kind)
+    w.text("device_serial", r.serial)
+    w.text("model", r.model)
+    w.int("sessions_added", r.added.to_i64())
+    w.int("sessions_updated", r.updated.to_i64())
+    w.int("sessions_skipped", r.skipped.to_i64())
+    w.key("sleep_dates")
+    w.open_list()
+    for d in r.dates { w.add_text(d) }
+    w.close_list()
+    w.key("warnings")
+    w.open_list()
+    for i in 0..std.num.min(r.warnings.len(), 10) { w.add_text(r.warnings[i]) }
+    w.close_list()
+    w.close()
+    w
+}
+
+fn refuse(status: u16, why: str) -> nea.db.Failure { nea.db.Failure.Refused { status, why: why.clone() } }
+
+/// Where a file brought under `name` goes, below the import's folder. `.None` for what a computer
+/// adds by itself, like `.DS_Store`.
+pub fn place(name: str) -> Option<str> fails { nea.db.Failure } {
+    if name.contains("\0") { fail refuse(422, "Invalid file path. Select the SD folder again.") }
+    let out = ""
+    let is_hidden = false
+    for part in name.replace("\\", "/").split("/") {
+        if part.len() == 0 || part == "." { continue }
+        if part == ".." { fail refuse(422, "Invalid file path. Select the SD folder again.") }
+        if part.starts_with(".") || part == "__MACOSX" { is_hidden = true }
+        if out.len() > 0 { out.push("/") }
+        out.push(part)
+    }
+    if out.len() == 0 { fail refuse(422, "Invalid file path. Select the SD folder again.") }
+    if is_hidden { .None } else { .Some(out) }
+}
+
+/// Puts one file in its place; two of the same name can't both go there.
+pub fn keep(root: str, rel: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { nea.db.Failure } {
+    let path = "$root/$rel"
+    if std.sys.Fs.exists(path) ?? false { fail refuse(422, "Two files share the name ${std.path.file_name(path) ?? rel}. Import them separately.") }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root) catch { _ => fail refuse(422, "Invalid upload paths. Select one folder at a time.") }
+    std.sys.Fs.write(path, bytes) catch { _ => fail refuse(507, "Could not keep the files. Is the disk full?") }
+}
+
+fn unzip(root: str, rel: str, mut left: u64, mut names: Vec<str>) needs { std.sys.Fs } fails { nea.db.Failure } {
+    let bytes = std.sys.Fs.read("$root/$rel") catch { _ => fail refuse(422, "Unreadable ZIP. Extract the archive and select its folder.") }
+    let limits = zip.Options { max_entries: MAX_FILES + 1, max_archive_bytes: MAX_BYTES, max_entry_bytes: MAX_BYTES, max_inflated_bytes: MAX_BYTES, max_inflate_bytes: MAX_BYTES }
+    let archive = zip.Archive.from_bytes_with(bytes, limits) catch { e => fail unreadable(e) }
+    for i in 0..archive.entries().len() {
+        let name = archive.entries()[i].path.clone()
+        if name.ends_with("/") { continue }
+        let .Some(at) = place("_archive_${std.path.file_name(rel) ?? rel}/$name")? else { continue }
+        let size = archive.entries()[i].uncompressed_size
+        if names.len() >= MAX_FILES || size > left { fail refuse(413, "Import too large. Select fewer nights at a time.") }
+        left -= size
+        keep(root, at, archive.bytes_at(i, limits) catch { e => fail unreadable(e) })?
+        names.push(at)
+    }
+}
+
+fn unreadable(e: zip.Error) -> nea.db.Failure {
+    match e {
+        .Unsupported { feature: .Encrypted } => refuse(422, "Extract the password-protected ZIP before importing.")
+        .TooManyEntries { .. } | .ArchiveTooLarge { .. } | .EntryTooLarge { .. } | .AggregateTooLarge { .. } => refuse(413, "Import too large. Select fewer nights at a time.")
+        _ => refuse(422, "Unreadable ZIP. Extract the archive and select its folder.")
+    }
+}
+
+fn parent(rel: str) -> str { rel[..rel.rfind("/") ?? 0].clone() }
+
+fn name_of(rel: str) -> str { if rel.contains("/") { rel[(rel.rfind("/") ?? 0) + 1..].clone() } else { rel.clone() } }
+
+/// `DATA_012` of `DATA_012.PRE`, `.None` for other files.
+fn recording_of(name: str) -> Option<str> {
+    let stem = std.text.ascii_upper_str(name[..name.rfind(".") ?? name.len()].clone())
+    if !stem.starts_with("DATA_") { return .None }
+    let digits: [u8] = stem[5..]
+    if digits.len() == 0 || !digits.all({ b => std.text.is_ascii_digit(b) }) { return .None }
+    .Some(stem)
+}
+
+/// The folder that holds the recordings, in the shape the card has them.
+fn card_root(root: str, names: [str], headers: [str]) -> str needs { std.sys.Fs } fails { nea.db.Failure } {
+    let found: Option<str> = .None
+    for h in headers {
+        let folder = parent(h)
+        let top = if std.text.ascii_upper_str(name_of(folder)) == (recording_of(name_of(h)) ?? "") { parent(folder) } else { folder }
+        if found is .Some(f) { if f != top { fail refuse(422, "Select a single SD card or device folder at a time.") } }
+        found = .Some(top)
+    }
+    let top = found ?? ""
+    // A browser drops the DATA_nnn folders when their files are picked one by one.
+    for n in names {
+        if parent(n) != top { continue }
+        let .Some(stem) = recording_of(name_of(n)) else { continue }
+        let to = "$root/$top/$stem/${std.text.ascii_upper_str(name_of(n))}"
+        if std.sys.Fs.exists(to) ?? false { fail refuse(422, "Duplicate SD data. Import each folder separately.") }
+        std.sys.Fs.make_dir_all("$root/$top/$stem") catch { _ => fail refuse(422, "Invalid upload paths. Select one folder at a time.") }
+        std.sys.Fs.rename("$root/$n", to) catch { _ => fail refuse(422, "Invalid upload paths. Select one folder at a time.") }
+    }
+    if top.len() > 0 { "$root/$top" } else { root.clone() }
+}
+
+fn has_end(name: str, ends: [str]) -> bool { let low = std.text.ascii_lower_str(name); ends.any({ e => low.ends_with(e) }) }
+
+/// Takes in the files kept under `root`: a card, reports, or saved Bluetooth archives.
+pub fn files(root: str, db_path: str, raw_dir: str) -> Result needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { nea.db.Failure } {
+    let names = nea.sd.files_below(root)
+    let left = MAX_BYTES
+    for i in 0..names.len() { if has_end(names[i], [".zip"]) { unzip(root, names[i].clone(), mut left, mut names)? } }
+
+    let headers = [n.clone() for n in names if has_end(n, [".ini"]) && recording_of(name_of(n)) is .Some(_)]
+    if headers.len() > 0 {
+        let top = card_root(root, names, headers)?
+        let s = try nea.db.with(db_path) { mut db => nea.sd.import(mut db, top, .Some(raw_dir.clone()), "sd_card")? }
+        return match move s {
+            .Ok(s) => Result { kind: "sd_card", serial: s.serial, model: s.model, added: s.added, updated: s.updated, skipped: s.skipped, dates: s.dates, warnings: s.warnings }
+            .Err(e) => fail refuse(422, "Could not read the SD card. ${nea.db.failure_text(e)}")
+        }
+    }
+
+    let reports = [n.clone() for n in names if has_end(n, [".pdf", ".csv", ".txt"])]
+    let saved = [n.clone() for n in names if has_end(n, [".json"])]
+    if reports.len() == 0 && saved.len() == 0 { fail refuse(422, "Choose a Néa SD folder, ZIP, Access Lite report or Bluetooth JSON.") }
+    if reports.len() > 0 && saved.len() > 0 { fail refuse(422, "Import Bluetooth archives separately from Access Lite reports.") }
+    let r = Result { kind: if saved.len() > 0 { "ble_dump" } else { "access_lite" }, model: "Néa Auto" }
+    for n in if saved.len() > 0 { saved } else { reports } {
+        // One bad file doesn't undo the good ones before it.
+        try { if saved.len() > 0 { archive("$root/$n", db_path, raw_dir, mut r)? } else { report("$root/$n", db_path, raw_dir, mut r)? } }
+        catch { e => r.warnings.push("Could not read ${name_of(n)}. ${nea.db.failure_text(e)}") }
+    }
+    if r.added + r.updated + r.skipped == 0 { fail refuse(422, if r.warnings.len() > 0 { r.warnings[0].clone() } else { "No readable records found in the selected files." }) }
+    std.slice.sort(mut r.dates.view_of_mut())
+    r
+}
+
+/// Takes in one saved Bluetooth archive.
+fn archive(path: str, db_path: str, raw_dir: str, mut r: Result) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail .Said { why: "Could not read $path." } }
+    let warnings: Vec<str> = []
+    let (d, sessions) = nea.ble.read_archive(bytes, mut warnings)?
+    let s = nea.db.with(db_path) { mut db => nea.ble.store(mut db, d, sessions, .Some(raw_dir.clone()), warnings, false)? }?
+    add(mut r, s.added, s.updated, s.skipped, s.dates)
+    for w in s.warnings { r.warnings.push(w.clone()) }
+    if d.serial.len() > 0 { r.serial = d.serial.clone() }
+}
+
+fn report(path: str, db_path: str, raw_dir: str, mut r: Result) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let s = nea.db.with(db_path) { mut db => nea.access_lite.import_report(mut db, path, raw_dir)? }?
+    add(mut r, s.added, s.updated, s.skipped, s.dates)
+    for w in s.warnings { r.warnings.push("${s.file} · $w") }
+}
+
+fn add(mut r: Result, added: u64, updated: u64, skipped: u64, dates: [str]) {
+    r.added += added
+    r.updated += updated
+    r.skipped += skipped
+    for d in dates { nea.ble.note_date(mut r.dates, d) }
+}
+
+test "files keep their folders, but never leave the import's own" {
+    assert (place("card/1265R\\0001/DATA_001/DATA_001.INI") ?? .None) is .Some(p) && p == "card/1265R/0001/DATA_001/DATA_001.INI"
+    assert (place("./card/.DS_Store") ?? .Some("x")) is .None
+    assert (place("__MACOSX/card/DATA_001.INI") ?? .Some("x")) is .None
+    let refused = false
+    let _ = place("card/../../x") catch { _ => { refused = true; .None } }
+    assert refused
+    refused = false
+    let _ = place("//") catch { _ => { refused = true; .None } }
+    assert refused
+}

@@ -118,6 +118,22 @@ let busy = false;
 const dialog = $("#add");
 function say(text) { const t = $(".toast"); t.textContent = text; t.hidden = false; }
 
+// The program does the import on its own; ask how far it is until it ends.
+async function follow() {
+  const line = $("[data-status] .busy");
+  for (let wait = 60; ; wait = Math.min(wait * 1.5, 700)) {
+    await new Promise((go) => setTimeout(go, wait));
+    const r = await ask("/api/import/status");
+    if (r.detail) throw new Error(r.detail);
+    if (!r.state) return r;
+    if (r.state === "stopped") throw new Error("The import stopped before its end. Try again.");
+    const nights = r.doing.match(/\[(\d+)\] (\d{4}-\d\d-\d\d)/);
+    if (nights) line.textContent = `Reading from your Néa: ${nights[1]} nights so far`;
+    else if (/^\[BLE\] Connected/.test(r.doing)) line.textContent = "Connected. Reading your nights…";
+    else if (/files read$/.test(r.doing)) line.textContent = `Reading the card: ${r.doing}`;
+  }
+}
+
 async function run(message, work) {
   if (busy) return;
   busy = true;
@@ -128,10 +144,11 @@ async function run(message, work) {
   const box = $("[data-status]");
   box.innerHTML = `<p class="busy" role="status">${esc(message)}</p>`;
   try {
-    const r = await work();
+    await work();
+    const r = await follow();
     const isNew = r.sessions_added || r.sessions_updated;
     box.innerHTML = `<div role="status"><h3>${isNew ? "Done" : "Nothing new"}</h3><p>${r.sessions_added} added, ${r.sessions_updated} updated, ${r.sessions_skipped} already here</p>${
-      (r.warnings ?? []).map((w) => `<p class="warning">${esc(w)}</p>`).join("")}<button type="button" class="go" data-done>Show the nights</button></div>`;
+      r.warnings?.length ? `<details><summary>${r.warnings.length} remark${r.warnings.length > 1 ? "s" : ""} about the files</summary><ul>${r.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></details>` : ""}<button type="button" class="go" data-done>Show the nights</button></div>`;
     if (!dialog.open) say(isNew ? "New nights are in" : "Nothing new");
   } catch (e) {
     box.innerHTML = `<p class="warning" role="alert">${esc(e.message)}</p>`;
@@ -161,17 +178,19 @@ document.addEventListener("change", (e) => {
 // One file at a time to the program, a few on the way at once: no copy of the whole card in memory.
 async function upload(items) {
   if (!items.length) throw new Error("No files found. Use Choose folder for an SD card.");
-  const { batch } = await ask("/api/import/start?files=" + items.length, { method: "POST" });
-  let next = 0;
+  const { batch } = await ask("/api/import/start", { method: "POST" });
+  const line = $("[data-status] .busy");
+  let next = 0, sent = 0;
   async function lane() {
     while (next < items.length) {
       const { file, path } = items[next++];
       await ask(`/api/import/file?${new URLSearchParams({ batch, path })}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file });
+      line.textContent = `Reading the files: ${++sent} of ${items.length}`;
     }
   }
   try { await Promise.all([lane(), lane(), lane(), lane()]); }
-  catch (e) { next = items.length; fetch(`/api/import/cancel?batch=${batch}`, { method: "POST" }).catch(() => {}); throw e; }
-  return ask(`/api/import/finish?batch=${batch}`, { method: "POST" });
+  catch (e) { next = items.length; throw e; }
+  await ask(`/api/import/finish?batch=${batch}`, { method: "POST" });
 }
 
 async function dropped(transfer) {
@@ -208,3 +227,5 @@ addEventListener("drop", (e) => {
 });
 
 if ($("#night") && list) { ready(); watchEnd(); }
+// An import goes on without the page: a page opened meanwhile picks it up again.
+ask("/api/import/status").then((r) => { if (r.state === "running") run("Reading your nights…", () => {}); }, () => {});

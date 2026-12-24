@@ -290,6 +290,16 @@ fn count_in(v: std.json.Value, name: str) -> i64 { if v.get_view(name) is .Some(
 
 struct Kept { rel: str, digest: str, size: u64, path: str }
 
+/// Every file below `root`, by its path from there.
+pub fn files_below(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(root) ?? [] {
+        if e.kind is .Dir { for f in move files_under(root, e.name) { out.push(move f) } } else { out.push(e.name.clone()) }
+    }
+    std.slice.sort(mut out.view_of_mut())
+    out
+}
+
 fn files_under(root: str, rel: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for e in std.sys.Fs.list("$root/$rel") ?? [] {

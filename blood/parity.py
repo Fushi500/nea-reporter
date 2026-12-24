@@ -10,6 +10,7 @@ import os
 import sqlite3
 import struct
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,8 +20,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "ingest"))
 
+import httpx  # noqa: E402
 import numpy as np  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
+from nea_ingest.api import create_app  # noqa: E402
 from nea_ingest import fixture_generator, schema, sefam_ble, sefam_parser  # noqa: E402
 
 NEA = HERE / "build" / "nea"
@@ -183,7 +187,83 @@ def check_card(tmp):
     import_card(tmp, tmp / "empty", "Empty folder")
 
 
-CHECKS = {"ble": check_ble, "card": check_card}
+class Server:
+    """The Blood version answering on a port of its own."""
+
+    def __init__(self, db, raw):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.run = subprocess.Popen([str(NEA), "serve", "--db", str(db), "--raw-dir", str(raw), "--port", str(self.port)], stdout=subprocess.PIPE, text=True)
+        self.run.stdout.readline()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.run.terminate()
+        if self.run.wait(10):
+            problems.append(f"the server ended with {self.run.returncode}")
+
+    def ask(self, method, path, body=None, headers=None):
+        r = httpx.request(method, self.base + path, content=body, headers=headers, timeout=20)
+        return r.status_code, r.json() if r.headers.get("content-type", "").startswith("application/json") else r.text
+
+
+def check_api(tmp):
+    db = tmp / "py.sqlite"
+    fixture_generator.generate_synthetic_nea_card(tmp / "card", nights=12, duration_scale=0.08)
+    fixture_generator.generate_synthetic_nea_card(tmp / "long", nights=2, seed=5, base_end_date=fixture_generator.datetime(2026, 12, 11, 7))
+    for card in ("card", "long"):
+        sefam_parser.import_sefam_directory(tmp / card, db_path=db, archive_raw=False)
+    ble_archive(tmp / "ble.json", 40, 300, 3)
+    sefam_ble.import_ble_dump(tmp / "ble.json", db_path=db, raw_dir=tmp / "raw")
+    conn = schema.get_connection(db)  # What older versions left behind.
+    conn.execute("UPDATE sessions SET raw_metadata_json = '{}' WHERE source_type = 'ble' AND id % 5 = 0")
+    conn.execute("UPDATE sessions SET raw_metadata_json = json_remove(raw_metadata_json, '$.has_ahi'), ahi = 0, oa_count = 0, ca_count = 0, hypopnea_count = 0 WHERE dir_name = 'DATA_004'")
+    ids = [r[0] for r in conn.execute("SELECT id FROM sessions ORDER BY id")]
+    long, ble = (conn.execute(f"SELECT id, start_time_ms, end_time_ms FROM sessions WHERE {w} ORDER BY span_seconds DESC").fetchone() for w in ("source_type = 'sd_card'", "source_type = 'ble'"))
+    schema.rebuild_daily_summaries(conn)
+    conn.commit()
+    conn.close()
+    empty = tmp / "empty.sqlite"
+    schema.init_db(empty)
+
+    paths = ["/api/report" + q for q in ("", "?days=7", "?days=30", "?start=2026-12-01", "?end=2026-11-20", "?start=2026-12-02&end=2026-12-09", "?days=10&end=2026-12-05",
+             "?start=2030-01-01", "?end=2001-01-01", "?start=2026-12-09&end=2026-12-02", "?start=2026-02-30", "?days=0", "?days=3651", "?days=90&end=0001-01-20")]
+    paths += ["/api/sessions" + q for q in ("", "?limit=5&offset=3", "?primary_only=true", "?start=2026-12-01&end=2026-12-05", "?limit=0")]
+    paths += [f"/api/sessions/{i}" for i in (*ids[::4], long[0], ble[0], 999999)]
+    for i, start, end in (long, ble):
+        paths += [f"/api/sessions/{i}/waveforms" + q for q in ("", "?max_points=200", "?max_points=12000", f"?start_ms={start + 600123}&end_ms={start + 660777}",
+                  f"?channels=flow,nothing&start_ms={start - 5000}&end_ms={start + 90000}", f"?start_ms={start + 1000}&end_ms={end - 7777}&max_points=700",
+                  f"?start_ms={end + 100000}&end_ms={end + 200000}", f"?start_ms={end}&end_ms={start}", "?max_points=5")]
+    paths += ["/api/health", "/api/notes?start=2026-01-01&end=2027-01-01", "/api/ble/status", "/api/ble-logs?limit=3"]
+    for which, asked in ((db, paths), (empty, ["/api/report", "/api/sessions", "/api/health", "/api/ble/status"])):
+        client = TestClient(create_app(which, tmp / "raw"), base_url="http://127.0.0.1")
+        with Server(which, tmp / "raw") as ours:
+            if which == db:
+                for date, note in (("2026-12-05", "  a „note” <b>\n2 "), ("2026-12-06", "x" * 2001), ("2001-01-01", "no night"), ("2026-13-01", "no date")):
+                    a = client.put(f"/api/notes/{date}", json={"note": note})
+                    code, b = ours.ask("PUT", f"/api/notes/{date}", json.dumps({"note": note}))
+                    same(a.status_code, code, f"note {date}: status")
+                    if code == 200:
+                        same(a.json(), b, f"note {date}")
+            for path in asked:
+                a = client.get(path)
+                code, b = ours.ask("GET", path)
+                same(a.status_code, code, f"{path}: status")
+                if a.status_code == code and (code == 200 or isinstance(a.json()["detail"], str)):
+                    same(a.json(), b, path)
+            # Another website, or another name for this machine, gets nothing.
+            for headers in ({"host": "nea.example"}, {"origin": "http://evil.example"}, {"sec-fetch-site": "cross-site"}, {"origin": ours.base}):
+                a = client.get("/api/health", headers={k: v.replace(ours.base, "http://127.0.0.1") for k, v in headers.items()})
+                code, _ = ours.ask("GET", "/api/health", headers=headers)
+                same(a.status_code, code, f"{headers}: status")
+    print(f"answers: {len(paths)} addresses compared")
+
+
+CHECKS = {"ble": check_ble, "card": check_card, "api": check_api}
 
 
 if __name__ == "__main__":

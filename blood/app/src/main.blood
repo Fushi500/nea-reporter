@@ -66,10 +66,28 @@ fn report(added: u64, updated: u64, skipped: u64, warnings: [str]) needs { std.s
     for w in warnings { say("  $w") }
 }
 
-fn run() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { nea.db.Failure } {
+/// Answers the page until the program is told to stop.
+fn serve(o: Options) needs { std.sys.Host } fails { nea.db.Failure } {
+    // Opening the database first brings an older one up to date, and says so now if it can't.
+    nea.db.with(o.db) { mut db => let _ = db }?
+    let at = "http://127.0.0.1:${o.port}"
+    try {
+        provide { nea.server.Site(o.db.clone(), o.raw_dir.clone()) } {
+            let listener = http.listen(o.port)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            say("Néa Reporter: $at")
+            http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        }
+    } catch { _ => fail .Said { why: "Could not open $at. Is Néa Reporter already running?" } }
+}
+
+fn run() needs { std.sys.Host, std.tasks.Tasks } fails { nea.db.Failure } {
     let o = read_options()?
     let verb = if o.words.len() > 0 { o.words[0].clone() } else { "open" }
     match verb {
+        "serve" => serve(o)?
         "import" => {
             if o.words.len() < 2 { fail .Said { why: "Usage: nea import CARD-FOLDER or FILE" } }
             import(o, o.words[1])?

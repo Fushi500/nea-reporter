@@ -5,9 +5,16 @@ namespace nea.db
 /// Statistics that leave out disconnected minutes carry this version in their metadata.
 pub const STATS_VERSION: i64 = 2
 
-pub enum Failure { Database { why: str }, Said { why: str } }
+pub enum Failure {
+    Database { why: str }
+    Said { why: str }
+    /// Something was asked for that can't be answered; `status` is the HTTP code that says so.
+    Refused { status: u16, why: str }
+}
 
-pub fn failure_text(f: Failure) -> str { match f { .Database { why } => why.clone(), .Said { why } => why.clone() } }
+pub fn failure_text(f: Failure) -> str {
+    match f { .Database { why } => why.clone(), .Said { why } => why.clone(), .Refused { why, .. } => why.clone() }
+}
 
 fn broke(e: bsqlite.Error) -> Failure { Failure.Database { why: "Database: ${bsqlite.error_text(e)}" } }
 
@@ -43,7 +50,7 @@ pub fn run(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs
 
 /// Opens the database for reading and writing, creating it or bringing an older one up to date.
 pub fn open(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
-    if (try std.path.parent(path)) is .Ok(folder) {
+    if (try std.path.parent(path)) is .Ok(folder) && !(std.sys.Fs.exists(folder) ?? false) {
         std.sys.Fs.make_dir_all(folder) catch { _ => fail .Said { why: "Could not create the folder $folder." } }
     }
     let db = bsqlite.Database.open_rw_trusted(path) catch { e => fail broke(e) }

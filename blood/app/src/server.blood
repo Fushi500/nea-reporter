@@ -1,0 +1,103 @@
+/// The local page and the answers behind it. Only this machine's own page may ask: the recordings
+/// are health data, and any website open in the same browser could otherwise read them.
+namespace nea.server
+
+const JSON: str = "application/json"
+
+/// The value of `name` in the address, `.None` when it is absent or empty.
+fn asked(req: http.Request, name: str) -> Option<str> {
+    let found = std.url.query_param(std.text.from_utf8_lossy(req.query()), name) catch { _ => return .None }
+    if found.len() == 0 { .None } else { .Some(found) }
+}
+
+/// A whole number from the address, within the bounds its use allows.
+fn number(req: http.Request, name: str, low: i64, high: i64) -> Option<i64> fails { nea.db.Failure } {
+    let .Some(text) = asked(req, name) else { return .None }
+    let n = std.num.parse_i64(text) catch { _ => fail .Refused { status: 422, why: "$name must be a whole number." } }
+    if n < low || n > high { fail .Refused { status: 422, why: "$name must be between $low and $high." } }
+    .Some(n)
+}
+
+fn identity(req: http.Request) -> i64 fails { nea.db.Failure } {
+    std.num.parse_i64(req.param(0) ?? "") catch { _ => fail .Refused { status: 422, why: "Session numbers are whole numbers." } }
+}
+
+/// Why a request may not be answered, by who sent it.
+fn stranger(req: http.Request) -> Option<str> {
+    let host = req.header("host") ?? ""
+    let name = if host.starts_with("[") { host[..(host.find("]") ?? 0) + 1].clone() } else { host[..host.find(":") ?? host.len()].clone() }
+    if name != "localhost" && name != "127.0.0.1" && name != "[::1]" { return .Some("Open Néa Reporter on localhost.") }
+    if req.header("origin") is .Some(origin) {
+        if origin != "http://$host" { return .Some("Only the local dashboard may access this API.") }
+    } else if (req.header("sec-fetch-site") ?? "") == "cross-site" && std.text.from_utf8_lossy(req.path()).starts_with("/api/") {
+        return .Some("Cross-site access is disabled.")
+    }
+    .None
+}
+
+fn reply(status: u16, move w: nea.json.Writer) -> http.Response {
+    http.Response { status, content_type: JSON, headers: "", body: .Bytes(w.into_bytes().into_vec()) }
+}
+
+fn failed(status: u16, why: str) -> http.Response {
+    let w = nea.json.Writer.new()
+    w.open()
+    w.text("detail", why)
+    w.close()
+    reply(status, move w)
+}
+
+pub layer Site(move db: str, move raw_dir: str): http.App needs { std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/report", 1)?
+        b.add(.Get, "/api/sessions", 2)?
+        b.add(.Get, "/api/sessions/{id}", 3)?
+        b.add(.Get, "/api/sessions/{id}/waveforms", 4)?
+        b.add(.Get, "/api/health", 5)?
+        b.add(.Get, "/api/notes", 6)?
+        b.add(.Put, "/api/notes/{date}", 7)?
+        b.add(.Get, "/api/ble/status", 8)?
+        b.add(.Get, "/api/ble-logs", 9)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let answer = if stranger(req) is .Some(why) { failed(403, why) } else {
+            http.unmatched_response(req) ?? nea.server.answer(req, db)
+        }
+        answer.with_header("X-Frame-Options", "DENY").with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-store")
+    }
+}
+
+fn answer(req: http.Request, path: str) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        let w = nea.db.with(path) { mut db => look_up(mut db, req, path)? }?
+        reply(200, move w)
+    } catch {
+        e => failed(match e { .Refused { status, .. } => status, _ => 500u16 }, nea.db.failure_text(e))
+    }
+}
+
+fn look_up(mut db: bsqlite.Database, req: http.Request, path: str) -> nea.json.Writer needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    match req.route_id() {
+        1 => nea.report.period(mut db, number(req, "days", 1, 3650)?, asked(req, "start"), asked(req, "end"))?
+        2 => {
+            let limit = number(req, "limit", 1, 1000)? ?? 120
+            let offset = number(req, "offset", 0, 9223372036854775807)? ?? 0
+            nea.report.sessions(mut db, asked(req, "start"), asked(req, "end"), limit.to_u64(), offset.to_u64(), (asked(req, "primary_only") ?? "") == "true")?
+        }
+        3 => nea.report.session(mut db, identity(req)?)?
+        4 => {
+            let far: i64 = 4000000000000000
+            let from = number(req, "start_ms", -far, far)?
+            let to = number(req, "end_ms", -far, far)?
+            let points = number(req, "max_points", 200, 12000)? ?? 2000
+            let channels = asked(req, "channels") ?? "flow,mask_pressure,therapy_pressure,leak_total,leak_unintentional"
+            nea.report.signals(mut db, identity(req)?, channels, from, to, points.to_u64())?
+        }
+        5 => nea.report.health(mut db, path)?
+        6 => nea.report.notes(mut db, asked(req, "start") ?? "", asked(req, "end") ?? "")?
+        7 => nea.report.write_note(mut db, req.param(0) ?? "", req.body_bytes())?
+        8 => nea.report.ble_status(mut db)?
+        _ => nea.report.ble_logs(mut db, number(req, "limit", 1, 500)? ?? 50)?
+    }
+}

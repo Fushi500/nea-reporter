@@ -47,7 +47,40 @@ fn failed(status: u16, why: str) -> http.Response {
     reply(status, move w)
 }
 
-pub layer Site(move db: str, move raw_dir: str): http.App needs { std.sys.Clock, std.sys.Fs } {
+/// A file of the page. Its address changes with its content, so a browser keeps it for good.
+fn file(name: str) -> http.Response {
+    let kind = if name.ends_with(".css") { "text/css; charset=utf-8" } else if name.ends_with(".js") { "text/javascript; charset=utf-8" }
+        else if name.ends_with(".svg") { "image/svg+xml" } else if name.ends_with(".webp") { "image/webp" } else { "font/woff2" }
+    let bytes = std.enc.base64_decode_vec(nea.assets.find(name), .Standard) catch { _ => return failed(404, "No such file.") }
+    if bytes.len() == 0 { return failed(404, "No such file.") }
+    http.Response { status: 200, content_type: kind, headers: "", body: .Bytes(bytes) }.with_header("Cache-Control", "public, max-age=31536000, immutable")
+}
+
+fn view(req: http.Request) -> nea.page.View fails { nea.db.Failure } {
+    nea.page.View { is_sample: is_sample(req), night: asked(req, "night") ?? "", part: number(req, "part", 0, 9223372036854775807)? ?? 0 }
+}
+
+fn is_sample(req: http.Request) -> bool { (asked(req, "data") ?? "") == "sample" }
+
+fn html(status: u16, text: str) -> http.Response {
+    let bytes: [u8] = text
+    http.Response { status, content_type: "text/html; charset=utf-8", headers: "", body: .Bytes(bytes.to_vec()) }
+        .with_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+}
+
+/// The page, or the part of it that changes. `path` is the database it shows.
+fn page(req: http.Request, path: str) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        let v = view(req)?
+        html(200, nea.db.with(path) { mut db => match req.route_id() {
+            11 => nea.page.draw_night(mut db, v)?
+            12 => nea.page.draw_list(mut db, v, asked(req, "before") ?? "")?
+            _ => nea.page.draw(mut db, v)?
+        } }?)
+    } catch { e => html(match e { .Refused { status, .. } => status, _ => 500u16 }, nea.page.trouble(nea.db.failure_text(e))) }
+}
+
+pub layer Site(move db: str, move raw_dir: str, move sample: str): http.App needs { std.sys.Clock, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/report", 1)?
         b.add(.Get, "/api/sessions", 2)?
@@ -56,13 +89,19 @@ pub layer Site(move db: str, move raw_dir: str): http.App needs { std.sys.Clock,
         b.add(.Get, "/api/health", 5)?
         b.add(.Get, "/api/notes", 6)?
         b.add(.Put, "/api/notes/{date}", 7)?
-        b.add(.Get, "/api/ble/status", 8)?
-        b.add(.Get, "/api/ble-logs", 9)?
+        b.add(.Get, "/", 10)?
+        b.add(.Get, "/night", 11)?
+        b.add(.Get, "/nights", 12)?
+        b.add(.Get, "/a/{version}/{file}", 14)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let answer = if stranger(req) is .Some(why) { failed(403, why) } else {
-            http.unmatched_response(req) ?? nea.server.answer(req, db)
+            http.unmatched_response(req) ?? match req.route_id() {
+                10 | 11 | 12 => nea.server.page(req, if is_sample(req) { sample } else { db })
+                14 => return nea.server.file(req.param(1) ?? "").with_header("X-Content-Type-Options", "nosniff")
+                _ => nea.server.answer(req, if is_sample(req) { sample } else { db })
+            }
         }
         answer.with_header("X-Frame-Options", "DENY").with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-store")
     }
@@ -79,7 +118,7 @@ fn answer(req: http.Request, path: str) -> http.Response needs { std.sys.Clock, 
 
 fn look_up(mut db: bsqlite.Database, req: http.Request, path: str) -> nea.json.Writer needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
     match req.route_id() {
-        1 => nea.report.period(mut db, number(req, "days", 1, 3650)?, asked(req, "start"), asked(req, "end"))?
+        1 => nea.report.period(mut db, number(req, "days", 1, 3650)?, asked(req, "start"), asked(req, "end"))?.to_json()
         2 => {
             let limit = number(req, "limit", 1, 1000)? ?? 120
             let offset = number(req, "offset", 0, 9223372036854775807)? ?? 0
@@ -96,8 +135,6 @@ fn look_up(mut db: bsqlite.Database, req: http.Request, path: str) -> nea.json.W
         }
         5 => nea.report.health(mut db, path)?
         6 => nea.report.notes(mut db, asked(req, "start") ?? "", asked(req, "end") ?? "")?
-        7 => nea.report.write_note(mut db, req.param(0) ?? "", req.body_bytes())?
-        8 => nea.report.ble_status(mut db)?
-        _ => nea.report.ble_logs(mut db, number(req, "limit", 1, 500)? ?? 50)?
+        _ => nea.report.write_note(mut db, req.param(0) ?? "", req.body_bytes())?
     }
 }

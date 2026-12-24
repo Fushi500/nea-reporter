@@ -6,10 +6,13 @@
 
 > "direct c , nu imi pasa de react , nu imi pasa sa fie neaparat o aplicatie, e important doar sa fie cat mai rapida si eficienta."
 
+> "a da si tot ui ul e garbage , poti sa il regandesti tu complet, fara nicio limitare si daca exista chestii care sunt gen trebuie sa faci neaparat x sau neaparat asa uita de ele"
+
 "C" was the offer he picked: everything in Blood, including the SD card, the reports and printing, without a smaller Mac-only version first.
 
 - **What decides between two ways of doing something: which one is faster and uses less.** Measure both, don't argue.
 - React can go. The form is free: a window or a page.
+- The old look is gone too: layout, navigation, fonts, photo and wording. `DESIGN.md`, `PRODUCT.md` and `.impeccable` describe the React version and bind nothing here. Start from what someone wants to know in the morning.
 - The Python version keeps working until he says otherwise. It is also the reference for every number.
 
 ## Rules that don't move

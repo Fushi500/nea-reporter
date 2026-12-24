@@ -6,6 +6,8 @@ pub struct Options {
     words: Vec<str> = []
     db: str = ""
     raw_dir: str = ""
+    /// The generated recordings behind "Explore sample data".
+    sample: str = ""
     port: u16 = 8765
     no_archive: bool = false
 }
@@ -22,6 +24,7 @@ fn read_options() -> Options needs { std.sys.Env } fails { nea.db.Failure } {
         match word {
             "--db" => o.db = value
             "--raw-dir" => o.raw_dir = value
+            "--sample" => o.sample = value
             "--port" => o.port = std.num.parse_u16(value) catch { _ => fail .Said { why: "--port needs a number." } }
             _ => fail .Said { why: "Unknown option $word." }
         }
@@ -72,7 +75,7 @@ fn serve(o: Options) needs { std.sys.Host } fails { nea.db.Failure } {
     nea.db.with(o.db) { mut db => let _ = db }?
     let at = "http://127.0.0.1:${o.port}"
     try {
-        provide { nea.server.Site(o.db.clone(), o.raw_dir.clone()) } {
+        provide { nea.server.Site(o.db.clone(), o.raw_dir.clone(), o.sample.clone()) } {
             let listener = http.listen(o.port)?
             defer { std.sys.Net.close(move listener) ?? () }
             let signals = std.sys.Signals.open([.Int, .Term])?

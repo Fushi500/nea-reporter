@@ -10,6 +10,25 @@ if [ -z "${BLOOD_CC:-}" ] && ! command -v clang >/dev/null; then
 fi
 # Compiler scratch files stay beside the project: a full /tmp must not stop a build.
 export TMPDIR="$PWD/.blood/tmp"; mkdir -p "$TMPDIR"
+# Blood can't read a file into a program, so the page's files go in as text it can.
+assets() {
+    local out=app/src/assets.blood version
+    version=$(cat app/web/* | sha256sum | cut -c1-12)
+    if grep -qs "\"$version\"" "$out"; then return; fi
+    {
+        echo '/// Made by dev.sh from the files in app/web. Do not edit.'
+        echo 'namespace nea.assets'
+        echo "pub const VERSION: str = \"$version\""
+        echo '/// A file of the page in base64, "" when there is none by that name.'
+        echo 'pub fn find(name: str) -> str {'
+        echo '    match name {'
+        for f in app/web/*; do echo "        \"${f##*/}\" => \"$(base64 -w0 "$f")\""; done
+        echo '        _ => ""'
+        echo '    }'
+        echo '}'
+    } > "$out"
+}
+assets
 run() { local kind="$1"; shift; if [ -x "$HOME/fleet/bin/fleet-run" ]; then "$HOME/fleet/bin/fleet-run" "$kind" -- "$@"; else "$@"; fi; }
 case "${1:-}" in
     build) mkdir -p build; run --build "$blood" build nea.main --opt 3 -o build/nea ;;

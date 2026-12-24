@@ -238,8 +238,8 @@ def check_api(tmp):
         paths += [f"/api/sessions/{i}/waveforms" + q for q in ("", "?max_points=200", "?max_points=12000", f"?start_ms={start + 600123}&end_ms={start + 660777}",
                   f"?channels=flow,nothing&start_ms={start - 5000}&end_ms={start + 90000}", f"?start_ms={start + 1000}&end_ms={end - 7777}&max_points=700",
                   f"?start_ms={end + 100000}&end_ms={end + 200000}", f"?start_ms={end}&end_ms={start}", "?max_points=5")]
-    paths += ["/api/health", "/api/notes?start=2026-01-01&end=2027-01-01", "/api/ble/status", "/api/ble-logs?limit=3"]
-    for which, asked in ((db, paths), (empty, ["/api/report", "/api/sessions", "/api/health", "/api/ble/status"])):
+    paths += ["/api/health", "/api/notes?start=2026-01-01&end=2027-01-01"]
+    for which, asked in ((db, paths), (empty, ["/api/report", "/api/sessions", "/api/health"])):
         client = TestClient(create_app(which, tmp / "raw"), base_url="http://127.0.0.1")
         with Server(which, tmp / "raw") as ours:
             if which == db:

@@ -1,0 +1,352 @@
+/// The page. One screen: every night on the left, drawn at the hours it was slept, and the chosen
+/// night on the right, against what is usual, with its signals below. It arrives drawn; the browser
+/// only follows the hand.
+namespace nea.page
+
+/// What the address says the reader is looking at.
+pub struct View {
+    pub is_sample: bool = false
+    /// The night shown; the last one when empty.
+    pub night: str = ""
+    /// The recording shown, for a night in several parts.
+    pub part: i64 = 0
+}
+
+fn View.to(v: View, path: str, night: str, part: i64) -> str {
+    let out = path.clone()
+    let mark = "?"
+    if v.is_sample { out.push("?data=sample"); mark = "&amp;" }
+    if night.len() > 0 { out.push("${mark}night=${nea.show.esc(night)}"); mark = "&amp;" }
+    if part > 0 { out.push("${mark}part=$part") }
+    out
+}
+
+/// How many nights the list starts with, and adds each time it is scrolled to its end.
+const LIST: u64 = 60
+
+/// The hours the list spans, evening to morning, counted from the midnight that starts the date: a
+/// night has the date of its evening.
+const DUSK: f64 = 20.0
+const DAWN: f64 = 34.0
+
+/// How many nights say what is usual.
+const USUAL: u64 = 30
+
+// ---- the whole page ----
+
+pub fn draw(mut db: bsqlite.Database, v: View) -> str needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let p = nea.report.period(mut db, .None, .None, .None)?
+    let h = ""
+    opening(v, mut h)
+    h.push("<aside class='nights'><header><strong>Néa</strong><button class='go' data-sync>Sync</button><button data-open='add'>Add files</button></header>")
+    if v.is_sample { h.push("<p class='sample'>These nights are made up. <a href='/?data=mine' data-whole>Show mine</a></p>") }
+    if p.nights.len() > 0 {
+        h.push("<div class='hours' aria-hidden='true'><span>")
+        for k in [22i64, 24, 26, 28, 30, 32] { h.push("<i style='left:${across(k.to_f64())}%'>${nea.clock.two(k % 24)}</i>") }
+        h.push("</span><b>hours</b><b>AHI</b></div>")
+    }
+    h.push("<nav aria-label='Nights'>")
+    list(mut db, p, v, "", mut h)?
+    h.push("</nav></aside>")
+    night(mut db, p, v, mut h)?
+    add_dialog(mut h)
+    h.push("</body></html>")
+    h
+}
+
+/// Only the chosen night, for a page that already has the list.
+pub fn draw_night(mut db: bsqlite.Database, v: View) -> str needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let h = ""
+    night(mut db, nea.report.period(mut db, .None, .None, .None)?, v, mut h)?
+    h
+}
+
+/// The nights of the list before `before`.
+pub fn draw_list(mut db: bsqlite.Database, v: View, before: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let h = ""
+    list(mut db, nea.report.period(mut db, .None, .None, .None)?, v, before, mut h)?
+    h
+}
+
+/// What stands in place of the page when the recordings can't be read.
+pub fn trouble(why: str) -> str {
+    let h = ""
+    opening(View {}, mut h)
+    h.push("<main id='night' class='empty'><h1>The recordings can't be opened</h1><p role='alert'>${nea.show.esc(why)}</p><p><a class='button' href='/' data-whole>Try again</a></p></main></body></html>")
+    h
+}
+
+fn opening(v: View, mut h: str) {
+    let a = "/a/${nea.assets.VERSION}"
+    h.push("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Néa</title>")
+    h.push("<link rel='icon' href='$a/nea.svg'><link rel='stylesheet' href='$a/style.css'><script defer src='$a/signals.js'></script><script defer src='$a/page.js'></script></head>")
+    h.push("<body${if v.is_sample { " data-sample='1'" } else { "" }}>")
+}
+
+// ---- the list ----
+
+fn across(hour: f64) -> f64 { nea.num.round((hour - DUSK) * 100.0 / (DAWN - DUSK), 2) }
+
+/// One recording of the list.
+@derive(Copy)
+struct Slept { id: i64, from: i64, to: i64, row: u64 }
+
+fn midnight(date: str) -> i64 { std.time.days_from_civil(std.time.parse_date(date) ?? std.time.civil_from_days(0)) * 86400 }
+
+fn list(mut db: bsqlite.Database, p: nea.report.Period, v: View, before: str, mut h: str) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let r = p.nights
+    let end = r.len()
+    if before.len() > 0 { while end > 0 && r.string(end - 1, "sleep_date") >= before { end -= 1 } }
+    let start = if end > LIST { end - LIST } else { 0 }
+    if end > 0 {
+        let dates = [nea.db.text(r.string(start, "sleep_date")), nea.db.text(r.string(end - 1, "sleep_date"))]
+        let parts = nea.db.Rows.of(nea.db.query(
+            mut db,
+            r#"SELECT s.id, l.sleep_date, s.start_time_ms, s.end_time_ms FROM daily_session_links l JOIN sessions s ON s.id = l.session_id
+               WHERE l.sleep_date BETWEEN ? AND ? AND s.has_waveforms != 0 ORDER BY l.sleep_date, s.start_time_ms"#,
+            dates,
+        )?)
+        let marks = nea.db.query(
+            mut db,
+            r#"SELECT e.session_id, e.event_type, e.start_ms FROM daily_session_links l JOIN sessions s ON s.id = l.session_id
+               JOIN respiratory_events e ON e.session_id = s.id
+               WHERE l.sleep_date BETWEEN ? AND ? AND e.counts_for_ahi = 1 ORDER BY l.sleep_date, s.start_time_ms, e.start_ms"#,
+            dates,
+        )?
+        let shown = if v.night.len() > 0 { v.night.clone() } else { r.string(r.len() - 1, "sleep_date") }
+        // Parts and marks come in the order of the nights: each is walked once, from the end.
+        let k = parts.len()
+        let m = marks.rows.len()
+        let month = ""
+        for step in 0..end - start {
+            let i = end - 1 - step
+            let date = r.string(i, "sleep_date")
+            if date[..7] != month[..] { month = date[..7].clone(); month_row(r, i, mut h) }
+            h.push("<a href='${v.to("/", date, 0)}' data-night='$date'${if date == shown { " aria-current='true'" } else { "" }}><time>${nea.show.weekday(date)}</time><svg viewBox='0 0 1400 16' preserveAspectRatio='none' aria-hidden='true'>")
+            let ticks: [str; 4] = ["", "", "", ""]
+            while k > 0 && parts.string(k - 1, "sleep_date") == date {
+                k -= 1
+                let from = parts.whole(k, "start_time_ms")
+                let zero = nea.clock.civil_of(from.div_floor(1000)) - midnight(date) - (DUSK * 3600.0).to_i64()
+                let x = zero.to_f64() / 36.0
+                h.push("<rect x='${nea.num.round(x, 1)}' width='${nea.num.round((parts.whole(k, "end_time_ms") - from).to_f64() / 36000.0, 1)}' height='16'/>")
+                while m > 0 && nea.db.whole(marks.rows[m - 1].vals[0]) == parts.whole(k, "id") {
+                    m -= 1
+                    let kind = kind_of(nea.db.string(marks.rows[m].vals[1]))
+                    if kind > 3 { continue }
+                    let at = x + (nea.db.whole(marks.rows[m].vals[2]) - from).to_f64() / 36000.0
+                    ticks[kind].push("M${nea.num.round(at, 1)} ${if kind % 2 == 0 { "0v16" } else { "8v8" }}")
+                }
+            }
+            for t in 0u64..4u64 { if ticks[t].len() > 0 { h.push("<path class='${if t < 2 { "o" } else { "c" }}' d='${ticks[t]}'/>") } }
+            h.push("</svg><b>${nea.show.short_hours(r.number(i, "usage_hours") ?? 0.0)}</b><b>${if r.whole(i, "has_ahi") != 0 { nea.show.num(r.number(i, "ahi"), 1) } else { "–" }}</b></a>")
+        }
+        if start > 0 { h.push("<a class='more' href='/nights?before=${r.string(start, "sleep_date")}${if v.is_sample { "&amp;data=sample" } else { "" }}' data-more>Earlier nights</a>"); return }
+    }
+    if p.reports.len() > 0 {
+        h.push("<h2>Whole periods</h2>")
+        for i in 0..p.reports.len() {
+            let q = p.reports
+            h.push("<p class='period'><span>${nea.show.span(q.cell(i, "start_date").as_str(), q.cell(i, "end_date").as_str())}</span><b>${if q.number(i, "usage_hours") is .Some(x) { nea.show.short_hours(x) } else { "–" }}</b><b>${nea.show.num(q.number(i, "ahi"), 1)}</b></p>")
+        }
+        h.push("<p class='hint'>Averages from Access Lite reports. They have no single nights.</p>")
+    }
+}
+
+/// The month that starts at night `last` and goes back, with its averages.
+fn month_row(r: nea.db.Rows, last: u64, mut h: str) {
+    let date = r.string(last, "sleep_date")
+    let hours = 0.0
+    let events = 0.0
+    let measured = 0.0
+    let n: u64 = 0
+    let i = last + 1
+    while i > 0 && r.string(i - 1, "sleep_date")[..7] == date[..7] {
+        i -= 1
+        n += 1
+        let used = r.number(i, "usage_hours") ?? 0.0
+        hours += used
+        if r.whole(i, "has_ahi") != 0 { events += (r.number(i, "ahi") ?? 0.0) * used; measured += used }
+    }
+    h.push("<h2><span>${nea.show.month(date)}</span><em>average</em><b>${nea.show.short_hours(hours / n.to_f64())}</b><b>${if measured > 0.0 { nea.show.num(.Some(events / measured), 1) } else { "–" }}</b></h2>")
+}
+
+/// Obstructive apnea, obstructive hypopnea, central apnea, central hypopnea, then what isn't counted.
+const KINDS: [str; 7] = ["OA", "OH", "CA", "CH", "RERA", "FL", "SNORE"]
+const KIND_NAMES: [str; 7] = ["Obstructive apnea", "Obstructive hypopnea", "Central apnea", "Central hypopnea", "Effort arousal", "Flow limitation", "Snoring"]
+
+fn kind_of(name: str) -> u64 {
+    for i in 0..KINDS.len() { if KINDS[i] == name { return i } }
+    KINDS.len()
+}
+
+// ---- the night ----
+
+fn night(mut db: bsqlite.Database, p: nea.report.Period, v: View, mut h: str) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let r = p.nights
+    if r.len() == 0 { first_time(p, mut h); return }
+    let i = r.len() - 1
+    if v.night.len() > 0 { while i > 0 && r.string(i, "sleep_date") > v.night { i -= 1 } }
+    let date = r.string(i, "sleep_date")
+    let parts = nea.db.Rows.of(nea.db.query(
+        mut db,
+        r#"SELECT s.* FROM daily_session_links l JOIN sessions s ON s.id = l.session_id WHERE l.sleep_date = ? AND s.has_waveforms != 0 ORDER BY s.start_time_ms"#,
+        [nea.db.text(date)],
+    )?)
+    h.push("<main id='night' data-night='$date'>")
+    for w in p.warnings { h.push("<p class='warning' role='alert'>${nea.show.esc(w)}</p>") }
+    h.push("<header><div class='steps'>${step(v, r, "Night before", "M10 3 5 8l5 5", if i > 0 { .Some(i - 1) } else { .None })}${step(v, r, "Night after", "m6 3 5 5-5 5", if i + 1 < r.len() { .Some(i + 1) } else { .None })}</div>")
+    h.push("<h1>${nea.show.date_long(date)}</h1><p>${ago(date)}")
+    if parts.len() > 0 { h.push("<span>${nea.show.clock(parts.whole(0, "start_time_ms"))} to ${nea.show.clock(parts.whole(parts.len() - 1, "end_time_ms"))}</span>") }
+    h.push("<span>${nea.show.esc(nea.show.source(r.string(i, "primary_source")))}</span></p></header>")
+    figures(r, i, mut h)
+    if parts.len() == 0 { h.push("<p class='hint'>Only the night's totals are known. Bluetooth and SD card nights also bring the signals.</p>") }
+    else {
+        let k = longest(parts)
+        for n in 0..parts.len() { if parts.whole(n, "id") == v.part { k = n } }
+        signals(mut db, v, date, parts, k, mut h)?
+        others(parts, r, k, i, mut h)
+    }
+    if !v.is_sample {
+        let kept = nea.db.query(mut db, "SELECT note FROM night_notes WHERE sleep_date = ?", [nea.db.text(date)])?
+        let note = if kept.rows.len() > 0 { nea.db.string(kept.rows[0].vals[0]) } else { "" }
+        h.push("<label class='note'><span>Note<small role='status'></small></span><textarea rows='2' maxlength='2000' data-note='$date' placeholder='New mask, woke up at 3, felt rested…'>\n${nea.show.esc(note)}</textarea></label>")
+    }
+    h.push("</main>")
+}
+
+fn step(v: View, r: nea.db.Rows, name: str, shape: str, to: Option<u64>) -> str {
+    let picture = "<svg viewBox='0 0 16 16' aria-hidden='true'><path d='$shape'/></svg>"
+    let .Some(i) = to else { return "<button disabled aria-label='$name'>$picture</button>" }
+    let date = r.string(i, "sleep_date")
+    "<a class='button' aria-label='$name' href='${v.to("/", date, 0)}' data-night='$date'>$picture</a>"
+}
+
+fn ago(date: str) -> str needs { std.sys.Clock } {
+    let days = nea.clock.civil_of(std.sys.Clock.wall().ns.div_floor(1000000000)).div_floor(86400) - midnight(date) / 86400
+    if days < 0 { "" } else if days == 0 { "Tonight" } else if days == 1 { "Last night" } else { "$days nights ago" }
+}
+
+fn longest(parts: nea.db.Rows) -> u64 {
+    let best: u64 = 0
+    for k in 1..parts.len() { if (parts.number(k, "usage_seconds") ?? 0.0) > (parts.number(best, "usage_seconds") ?? 0.0) { best = k } }
+    best
+}
+
+/// The four figures of a night, each on a line with the nights before it.
+fn figures(r: nea.db.Rows, i: u64, mut h: str) {
+    let first = if i + 1 > USUAL { i + 1 - USUAL } else { 0 }
+    h.push("<dl class='figures'>")
+    for f in [("usage_hours", "Mask on", "", 0u64), ("ahi", "Breathing events", "an hour (AHI)", 1), ("leak_unintentional_p95", "Leak", "L/min or less, 95% of the night", 1), ("pressure_p95", "Pressure", "cmH₂O or less, 95% of the night", 1)] {
+        let xs: Vec<f64> = []
+        for k in first..i + 1 { if f.0 == "ahi" && r.whole(k, "has_ahi") == 0 { continue }; if r.number(k, f.0) is .Some(x) { xs.push(x) } }
+        let mine: Option<f64> = if f.0 == "ahi" && r.whole(i, "has_ahi") == 0 { .None } else { r.number(i, f.0) }
+        let is_time = f.0 == "usage_hours"
+        h.push("<div><dt>${f.1}</dt><dd><strong>")
+        if mine is .Some(x) { h.push(if is_time { nea.show.hours_marked(x) } else { nea.show.num(.Some(x), f.3) }) } else { h.push("–") }
+        h.push("</strong><small>${if mine is .None { "not recorded" } else { f.2 }}</small>")
+        if mine is .Some(x) && xs.len() > 2 { strip(xs, x, is_time, mut h) }
+        h.push("</dd></div>")
+    }
+    h.push("</dl>")
+    if i - first > 1 { h.push("<p class='hint'>Each line is one of the last ${i + 1 - first} nights. The tall one is this night.</p>") }
+}
+
+fn strip(xs: [f64], mine: f64, is_time: bool, mut h: str) {
+    let sorted = xs.to_vec()
+    std.slice.sort_f64(mut sorted.view_of_mut())
+    let n = sorted.len()
+    let low = sorted[0]
+    let high = sorted[n - 1]
+    let usual = if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0 }
+    let wide = if high > low { high - low } else { 1.0 }
+    h.push("<svg class='strip' viewBox='0 0 1000 24' preserveAspectRatio='none' aria-hidden='true'><path d='")
+    for x in sorted { h.push("M${nea.num.round(6.0 + (x - low) * 988.0 / wide, 0).to_i64()} 9v15") }
+    h.push("'/><path class='now' d='M${nea.num.round(6.0 + (mine - low) * 988.0 / wide, 0).to_i64()} 0v24'/></svg>")
+    h.push("<p><span>${said(low, is_time)}</span><span>usually ${said(usual, is_time)}</span><span>${said(high, is_time)}</span></p>")
+}
+
+fn said(x: f64, is_time: bool) -> str { if is_time { nea.show.hours(x) } else { nea.show.num(.Some(x), 1) } }
+
+/// The night along its hours: the events drawn here, the signals by the browser below them.
+fn signals(mut db: bsqlite.Database, v: View, date: str, parts: nea.db.Rows, k: u64, mut h: str) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let id = parts.whole(k, "id")
+    let from = parts.whole(k, "start_time_ms")
+    let to = parts.whole(k, "end_time_ms")
+    let is_ble = parts.string(k, "source_type") == "ble"
+    h.push("<section class='signals' id='signals' aria-label='The night hour by hour'><div class='tools'>")
+    if parts.len() > 1 {
+        h.push("<div class='choice' role='group' aria-label='Parts of the night'>")
+        for n in 0..parts.len() {
+            let p = parts.whole(n, "id")
+            h.push("<a href='${v.to("/", date, p)}' data-night='$date'${if n == k { " aria-current='true'" } else { "" }}>${nea.show.clock(parts.whole(n, "start_time_ms"))}–${nea.show.clock(parts.whole(n, "end_time_ms"))}</a>")
+        }
+        h.push("</div>")
+    }
+    h.push("<div class='choice' role='group' aria-label='Zoom' data-zooms></div><div class='found' data-found></div></div>")
+
+    let events = nea.db.query(mut db, "SELECT event_type, start_ms, counts_for_ahi FROM respiratory_events WHERE session_id = ? ORDER BY start_ms", [nea.db.int(id)])?
+    let paths: Vec<str> = []
+    let counts: Vec<u64> = []
+    for _ in KINDS { paths.push(""); counts.push(0) }
+    let wide = std.num.max(to - from, 1).to_f64()
+    for e in events.rows {
+        let kind = kind_of(nea.db.string(e.vals[0]))
+        if kind >= KINDS.len() { continue }
+        counts[kind] += 1
+        paths[kind].push("M${nea.num.round((nea.db.whole(e.vals[1]) - from).to_f64() * 4000.0 / wide, 1)} 0v10")
+    }
+    let has_ahi = parts.trust(k).has_ahi
+    h.push("<div class='events' data-events>")
+    for n in 0..KINDS.len() {
+        if counts[n] == 0 && n > 3 { continue }
+        let class = if n < 2 { "o" } else if n < 4 { "c" } else { "x" }
+        h.push("<div class='lane $class'><span>${KIND_NAMES[n]}<b>${if n < 4 && !has_ahi { "–" } else { "${counts[n]}" }}</b></span><svg viewBox='0 0 4000 10' preserveAspectRatio='none' aria-hidden='true'><path d='${paths[n]}'/></svg></div>")
+    }
+    h.push("<div class='window' data-window tabindex='0' role='slider' aria-label='Part of the night shown below'></div></div><div class='lane axis'><span></span><div data-axis>")
+    // The full hours along the night.
+    let first = nea.clock.civil_of(from.div_floor(1000))
+    let hours = wide / 3600000.0
+    let gap: i64 = if hours > 5.0 { 3600 } else if hours > 1.5 { 1800 } else { 600 }
+    let t = (first + gap - 1).div_floor(gap) * gap
+    while (t - first).to_f64() < wide / 1000.0 {
+        h.push("<i style='left:${nea.num.round((t - first).to_f64() * 100000.0 / wide, 2)}%'>${nea.clock.hhmm(t.rem_floor(86400) / 60)}</i>")
+        t += gap
+    }
+    h.push("</div></div><div data-tracks></div>")
+    if is_ble { h.push("<p class='hint'>Bluetooth brings one reading a minute. The breath-by-breath airflow is only on the SD card.</p>") }
+    h.push("<script type='application/json' id='recording'>${nea.report.session(mut db, id)?.to_str()}</script></section>")
+}
+
+/// The figures few look at.
+fn others(parts: nea.db.Rows, r: nea.db.Rows, k: u64, i: u64, mut h: str) {
+    h.push("<dl class='others'>")
+    other("Middle pressure", r.number(i, "pressure_median"), 1, " cmH₂O", mut h)
+    other("Middle leak", r.number(i, "leak_unintentional_median"), 1, " L/min", mut h)
+    other("Large leak", if r.whole(i, "has_large_leak") != 0 { r.number(i, "large_leak_pct") } else { .None }, 1, "% of the night", mut h)
+    other("Breaths", parts.number(k, "resp_rate_median"), 1, " a minute", mut h)
+    other("Air per breath", parts.number(k, "tidal_volume_median"), 0, " mL", mut h)
+    other("Air per minute", parts.number(k, "minute_vent_median"), 1, " L", mut h)
+    h.push("</dl>")
+}
+
+fn other(name: str, x: Option<f64>, digits: u64, unit: str, mut h: str) {
+    if x is .Some(_) { h.push("<div><dt>$name</dt><dd>${nea.show.num(x, digits)}$unit</dd></div>") }
+}
+
+/// What stands on the right before any night is in.
+fn first_time(p: nea.report.Period, mut h: str) {
+    h.push("<main id='night' class='empty'><h1>${if p.reports.len() > 0 { "No single nights yet" } else { "Bring in your nights" }}</h1>")
+    h.push("<ol><li><button class='go' data-sync>Sync over Bluetooth</button><p>Wake the Néa and turn its Bluetooth on. It is only read, never changed.</p></li>")
+    h.push("<li><button data-open='add'>Add files</button><p>The SD card's folder, or a report from Access Lite. You can also drop them anywhere here.</p></li>")
+    h.push("<li><a class='button' href='/?data=sample' data-whole>Look around first</a><p>Thirty made-up nights.</p></li></ol><p class='hint'>Everything stays on this computer.</p></main>")
+}
+
+fn add_dialog(mut h: str) {
+    h.push("<dialog id='add' aria-label='Add nights'><form method='dialog'><button aria-label='Close'><svg viewBox='0 0 16 16' aria-hidden='true'><path d='m3 3 10 10M13 3 3 13'/></svg></button></form><h2>Add nights</h2><div data-status></div><fieldset>")
+    h.push("<div class='drop'><p>Drop the SD card's folder or your files here</p><button type='button' class='go' data-pick='folder'>Choose folder</button> <button type='button' data-pick='files'>Choose files</button>")
+    h.push("<small>Card files, ZIP, Access Lite PDF, CSV or TXT, saved Bluetooth JSON</small><input name='folder' type='file' multiple webkitdirectory hidden><input name='files' type='file' multiple hidden></div>")
+    h.push("<details><summary>Bluetooth options</summary><label>Device address<input name='address' placeholder='Found by itself'></label><label class='check'><input type='checkbox' name='full'>Read the older nights again</label><button type='button' data-sync>Sync</button></details>")
+    h.push("<details><summary>ez Share Wi-Fi card</summary><form data-ezshare><label>Card address<input name='url' type='url' required pattern='https?://.+' value='http://ezshare.card'></label><button>Read card</button></form></details>")
+    h.push("</fieldset></dialog><button class='toast' data-open='add' hidden></button>")
+}

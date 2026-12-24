@@ -12,6 +12,11 @@ fn day_of(field: str, date: str) -> i64 fails { nea.db.Failure } {
     std.time.days_from_civil(parsed)
 }
 
+/// Whether there is nothing to show: no nights and no reports of whole periods.
+pub fn is_empty(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { nea.db.Failure } {
+    nea.db.query(mut db, "SELECT 1 FROM daily_summaries LIMIT 1", [])?.rows.len() == 0 && nea.db.query(mut db, "SELECT 1 FROM period_summaries LIMIT 1", [])?.rows.len() == 0
+}
+
 pub fn check_dates(start: Option<str>, end: Option<str>) fails { nea.db.Failure } {
     if start is .Some(s) { let _ = day_of("start", s)? }
     if end is .Some(e) { let _ = day_of("end", e)? }
@@ -28,9 +33,13 @@ fn weighted(xs: [Option<f64>], hours: [f64]) -> Option<f64> {
     if weight > 0.0 { .Some(nea.num.round(sum / weight, 2)) } else { .None }
 }
 
-/// Exact counts from detailed nights, reported totals from the nights that only have a summary.
-fn write_events(r: nea.db.Rows, mut w: nea.json.Writer) {
-    let names = ["oa", "ca", "oh", "ch", "hypopnea", "rera", "snore", "fl"]
+pub const EVENTS: [str; 8] = ["oa", "ca", "oh", "ch", "hypopnea", "rera", "snore", "fl"]
+
+/// Events per hour: exact counts from detailed nights, reported totals from the nights that only
+/// have a summary.
+pub struct Events { pub total: f64, pub hours: f64, pub counts: [i64; 8] }
+
+fn events_of(r: nea.db.Rows) -> Events {
     let n: [i64; 8] = [0; 8]
     let detail = 0.0
     let all = 0.0
@@ -40,28 +49,42 @@ fn write_events(r: nea.db.Rows, mut w: nea.json.Writer) {
         let hours = r.number(i, "usage_hours") ?? 0.0
         if r.whole(i, "has_waveforms") == 0 { reported += (r.number(i, "ahi") ?? 0.0) * hours; all += hours; continue }
         detail += hours
-        for k in 0u64..8u64 { n[k] += r.whole(i, "${names[k]}_count") }
+        for k in 0u64..8u64 { n[k] += r.whole(i, "${EVENTS[k]}_count") }
     }
     all += detail
-    let events = n[0] + n[1] + n[4]
+    let known = (n[0] + n[1] + n[4]).to_f64() + reported
+    Events { total: if all > 0.0 { nea.num.round(known / all, 2) } else { 0.0 }, hours: detail, counts: n }
+}
+
+/// A rate per hour of detailed nights.
+pub fn Events.rate(e: Events, n: i64) -> f64 { if e.hours > 0.0 { nea.num.round(n.to_f64() / e.hours, 2) } else { 0.0 } }
+
+pub fn Events.without_ch(e: Events) -> f64 { e.rate(e.counts[0] + e.counts[1] + e.counts[4] - e.counts[3]) }
+
+pub fn Events.obstructive(e: Events) -> f64 { e.rate(e.counts[0] + e.counts[2]) }
+
+pub fn Events.central(e: Events) -> f64 { e.rate(e.counts[1] + e.counts[3]) }
+
+fn Events.write(e: Events, mut w: nea.json.Writer) {
+    let n = e.counts
     w.key("ahi_breakdown")
     w.open()
-    w.real("total_ahi", if all > 0.0 { nea.num.round((events.to_f64() + reported) / all, 2) } else { 0.0 })
-    w.real("detailed_usage_hours", nea.num.round(detail, 2))
-    let rates = [
-        ("ahi_no_ch", events - n[3]), ("oahi", n[0] + n[2]), ("cahi", n[1] + n[3]), ("oa_index", n[0]), ("ca_index", n[1]), ("oh_index", n[2]),
-        ("ch_index", n[3]), ("h_index", n[4]), ("rera_index", n[5]), ("snore_index", n[6]), ("fl_index", n[7]),
-    ]
-    for x in rates { w.real(x.0, if detail > 0.0 { nea.num.round(x.1.to_f64() / detail, 2) } else { 0.0 }) }
+    w.real("total_ahi", e.total)
+    w.real("detailed_usage_hours", nea.num.round(e.hours, 2))
+    w.real("ahi_no_ch", e.without_ch())
+    w.real("oahi", e.obstructive())
+    w.real("cahi", e.central())
+    let names = ["oa_index", "ca_index", "oh_index", "ch_index", "h_index", "rera_index", "snore_index", "fl_index"]
+    for k in 0u64..8u64 { w.real(names[k], e.rate(n[k])) }
     w.key("counts")
     w.open()
-    for k in 0u64..8u64 { w.int(names[k], n[k]) }
+    for k in 0u64..8u64 { w.int(EVENTS[k], n[k]) }
     w.close()
     w.close()
 }
 
 /// The days a report covers: what was asked, filled in from what the database holds.
-struct Range { start: Option<str>, end: Option<str>, days: i64 }
+pub struct Range { pub start: Option<str>, pub end: Option<str>, pub days: i64 }
 
 fn range(first: Option<str>, last: Option<str>, days: Option<i64>, start: Option<str>, end: Option<str>) -> Range fails { nea.db.Failure } {
     let to = if end is .Some(_) { end.clone() } else { last.clone() }
@@ -77,13 +100,52 @@ fn range(first: Option<str>, last: Option<str>, days: Option<i64>, start: Option
     Range { start: from, end: to, days: count }
 }
 
-const MEASURED: [str; 12] = [
+/// What each recording measured, averaged over a period by hours of use.
+const MEASURED: [str; 11] = [
     "pressure_median", "pressure_p95", "epap_median", "ipap_median", "epap_p95", "ipap_p95",
-    "leak_total_median", "leak_total_p95", "leak_unintentional_median", "leak_unintentional_p95", "large_leak_pct", "usage_seconds",
+    "leak_total_median", "leak_total_p95", "leak_unintentional_median", "leak_unintentional_p95", "large_leak_pct",
 ]
 
-pub fn period(mut db: bsqlite.Database, days: Option<i64>, start: Option<str>, end: Option<str>) -> nea.json.Writer
-    needs { std.sys.Fs } fails { nea.db.Failure } {
+/// Hours of use over a period's nights.
+@derive(Copy)
+pub struct Usage {
+    pub total: f64 = 0.0
+    pub mean: f64 = 0.0
+    pub mean_calendar: f64 = 0.0
+    pub median: f64 = 0.0
+    /// Nights of four hours or more, and their share of the recorded and of all nights.
+    pub long: i64 = 0
+    pub long_recorded_pct: f64 = 0.0
+    pub long_calendar_pct: f64 = 0.0
+}
+
+/// Everything a report says about a period.
+pub struct Period {
+    pub range: Range
+    /// The first and last night the database holds, whatever the period.
+    pub first: Option<str>
+    pub last: Option<str>
+    pub nights: nea.db.Rows
+    pub reports: nea.db.Rows
+    pub nights_with_ahi: i64 = 0
+    pub nights_detailed: i64 = 0
+    pub warnings: Vec<str> = []
+    pub device: Option<nea.db.Rows> = .None
+    pub latest: Option<nea.db.Rows> = .None
+    pub usage: Usage = Usage {}
+    pub events: Events
+    pub pressure_min: Option<f64> = .None
+    pub pressure_max: Option<f64> = .None
+    /// Usage-weighted means, in the order of `MEASURED`.
+    pub measured: Vec<Option<f64>> = []
+}
+
+pub fn Period.mean(p: Period, name: str) -> Option<f64> {
+    for i in 0..p.measured.len() { if MEASURED[i] == name { return p.measured[i] } }
+    .None
+}
+
+pub fn period(mut db: bsqlite.Database, days: Option<i64>, start: Option<str>, end: Option<str>) -> Period needs { std.sys.Fs } fails { nea.db.Failure } {
     check_dates(start, end)?
     let bounds = nea.db.query(mut db, "SELECT MIN(sleep_date), MAX(sleep_date) FROM daily_summaries", [])?
     let first = bounds.rows[0].vals[0].as_str()
@@ -104,61 +166,27 @@ pub fn period(mut db: bsqlite.Database, days: Option<i64>, start: Option<str>, e
            FROM period_summaries ORDER BY end_date DESC, start_date DESC, rowid DESC"#,
         [],
     )?)
-    let with_ahi: i64 = 0
-    let detailed: i64 = 0
-    for i in 0..nights.len() {
-        if nights.whole(i, "has_ahi") == 0 { continue }
-        with_ahi += 1
-        if nights.whole(i, "has_waveforms") != 0 { detailed += 1 }
+    let p = Period { range: span, first, last, events: events_of(nights), nights, reports }
+    for i in 0..p.nights.len() {
+        if p.nights.whole(i, "has_ahi") == 0 { continue }
+        p.nights_with_ahi += 1
+        if p.nights.whole(i, "has_waveforms") != 0 { p.nights_detailed += 1 }
     }
+    if p.nights.len() > 0 { fill(mut db, mut p, dates)? }
+    p
+}
 
-    let w = nea.json.Writer.with_capacity(4000 + nights.len() * 1200)
-    w.open()
-    w.bool("empty", nights.len() == 0)
-    w.key("range")
-    w.open()
-    w.text_opt("start_date", span.start.clone())
-    w.text_opt("end_date", span.end.clone())
-    w.int("calendar_days", span.days)
-    w.int("nights_with_data", nights.len().to_i64())
-    w.text_opt("data_min_date", first)
-    w.text_opt("data_max_date", last)
-    w.int("ahi_nights", with_ahi)
-    w.int("detailed_nights", detailed)
-    w.close()
-    w.key("period_summaries")
-    write_list(reports, mut w)
-    w.key("daily")
-    w.open_list()
-    for i in 0..nights.len() {
-        w.open()
-        for k in 0..nights.set.columns.len() {
-            let name = nights.set.columns[k].name.clone()
-            match name {
-                "usage_hours" => w.real(name, nea.num.round(nights.number(i, name) ?? 0.0, 4))
-                "has_ahi" | "has_large_leak" => w.bool(name, nights.whole(i, name) != 0)
-                _ => w.value(name, nights.set.rows[i].vals[k])
-            }
-        }
-        w.close()
-    }
-    w.close_list()
-    if nights.len() == 0 {
-        w.null("device")
-        w.close()
-        return w
-    }
-
+/// Adds what only a period with nights has.
+fn fill(mut db: bsqlite.Database, mut p: Period, dates: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { nea.db.Failure } {
     // A night in two parts can have a reading in only one of them, so each reading weighs as many
     // hours as it covers.
     let parts = nea.db.Rows.of(nea.db.query(
         mut db, "SELECT s.* FROM daily_session_links l JOIN sessions s ON s.id = l.session_id WHERE l.sleep_date BETWEEN ? AND ?", dates,
     )?)
     let hours: Vec<f64> = []
+    let trust: Vec<nea.db.Trust> = []
     let refresh = false
     let unverified = false
-    let trust: Vec<nea.db.Trust> = []
-    let devices: std.Set<i64> = std.Set.new()
     for i in 0..parts.len() {
         let t = parts.trust(i)
         refresh = refresh || t.needs_ble_refresh
@@ -166,30 +194,25 @@ pub fn period(mut db: bsqlite.Database, days: Option<i64>, start: Option<str>, e
         trust.push(t)
         hours.push((parts.number(i, "usage_seconds") ?? 0.0) / 3600.0)
     }
-    let measured: Vec<Option<f64>> = []
     for name in MEASURED {
         let xs: Vec<Option<f64>> = []
         for i in 0..parts.len() { xs.push(if name == "large_leak_pct" && !trust[i].has_large_leak { .None } else { parts.trusted(i, trust[i], name) }) }
-        measured.push(weighted(xs, hours))
+        p.measured.push(weighted(xs, hours))
     }
-    let owners = nea.db.query(
+    let devices = nea.db.query(
         mut db, "SELECT DISTINCT device_id FROM sessions WHERE sleep_date BETWEEN ? AND ? AND source_type != 'access_lite'", dates,
-    )?
-    for o in owners.rows { let _ = devices.insert(nea.db.whole(o.vals[0])) }
+    )?.len()
 
-    w.key("warnings")
-    w.open_list()
     if refresh {
-        w.add_text("Older Bluetooth leak statistics are hidden. Import the original Bluetooth JSON or use Re-read older sessions in Sync options to recalculate them.")
+        p.warnings.push("Older Bluetooth leak statistics are hidden. Import the original Bluetooth JSON or use Re-read older sessions in Sync options to recalculate them.")
     }
-    if unverified { w.add_text("Some older SD recordings have unverified event logs. Reimport the card to check the missing AHI readings.") }
-    if devices.len() > 1 {
-        w.add_text("Multiple devices in this period. Each night uses one device, preferring SD data and then the latest import. Keep separate databases for different people.")
+    if unverified { p.warnings.push("Some older SD recordings have unverified event logs. Reimport the card to check the missing AHI readings.") }
+    if devices > 1 {
+        p.warnings.push("Multiple devices in this period. Each night uses one device, preferring SD data and then the latest import. Keep separate databases for different people.")
     }
     if nea.db.query(mut db, "SELECT 1 FROM import_runs WHERE source_path LIKE '%/fixtures/synthetic_nea_card/%' LIMIT 1", [])?.len() > 0 {
-        w.add_text("Sample recordings were imported into this database. Verify the dates before using this report.")
+        p.warnings.push("Sample recordings were imported into this database. Verify the dates before using this report.")
     }
-    w.close_list()
 
     let latest = nea.db.Rows.of(nea.db.query(
         mut db,
@@ -201,59 +224,99 @@ pub fn period(mut db: bsqlite.Database, days: Option<i64>, start: Option<str>, e
            ORDER BY s.source_type = 'access_lite', l.sleep_date DESC, s.start_time_ms DESC, s.id DESC LIMIT 1"#,
         dates,
     )?)
-    w.key("device")
-    if latest.len() > 0 && devices.len() <= 1 { write_first(nea.db.query(mut db, "SELECT * FROM devices WHERE id = ?", [nea.db.int(latest.whole(0, "device_id"))])?, mut w) }
-    else { w.add_null() }
+    if latest.len() > 0 {
+        if devices <= 1 { p.device = .Some(nea.db.Rows.of(nea.db.query(mut db, "SELECT * FROM devices WHERE id = ?", [nea.db.int(latest.whole(0, "device_id"))])?)) }
+        if latest.set.rows[0].vals[1..].any({ v => !v.is_null() }) { p.latest = .Some(move latest) }
+    }
 
     let used: Vec<f64> = []
-    let total = 0.0
-    let long: i64 = 0
-    let low: Option<f64> = .None
-    let high: Option<f64> = .None
-    for i in 0..nights.len() {
-        let h = nights.number(i, "usage_hours") ?? 0.0
+    for i in 0..p.nights.len() {
+        let h = p.nights.number(i, "usage_hours") ?? 0.0
         used.push(h)
-        total += h
-        long += nights.whole(i, "is_compliant")
-        if nights.number(i, "pressure_min") is .Some(p) { if low is .None || (low is .Some(l) && p < l) { low = .Some(p) } }
-        if nights.number(i, "pressure_max") is .Some(p) { if high is .None || (high is .Some(l) && p > l) { high = .Some(p) } }
+        p.usage.total += h
+        p.usage.long += p.nights.whole(i, "is_compliant")
+        if p.nights.number(i, "pressure_min") is .Some(x) { if x < (p.pressure_min ?? 1.0e9) { p.pressure_min = .Some(x) } }
+        if p.nights.number(i, "pressure_max") is .Some(x) { if x > (p.pressure_max ?? -1.0) { p.pressure_max = .Some(x) } }
     }
-    let n = nights.len().to_f64()
-    let calendar = span.days.to_f64()
+    let n = p.nights.len().to_f64()
+    let calendar = p.range.days.to_f64()
+    p.usage.mean = nea.num.round(p.usage.total / n, 2)
+    p.usage.mean_calendar = nea.num.round(p.usage.total / calendar, 2)
+    p.usage.median = nea.num.round(nea.num.median(mut used), 2)
+    p.usage.long_recorded_pct = nea.num.round(p.usage.long.to_f64() / n * 100.0, 1)
+    p.usage.long_calendar_pct = nea.num.round(p.usage.long.to_f64() / calendar * 100.0, 1)
+    p.usage.total = nea.num.round(p.usage.total, 2)
+    p.pressure_min = nea.num.round_opt(p.pressure_min, 2)
+    p.pressure_max = nea.num.round_opt(p.pressure_max, 2)
+}
+
+pub fn Period.to_json(p: Period) -> nea.json.Writer {
+    let w = nea.json.Writer.with_capacity(4000 + p.nights.len() * 1200)
+    w.open()
+    w.bool("empty", p.nights.len() == 0)
+    w.key("range")
+    w.open()
+    w.text_opt("start_date", p.range.start.clone())
+    w.text_opt("end_date", p.range.end.clone())
+    w.int("calendar_days", p.range.days)
+    w.int("nights_with_data", p.nights.len().to_i64())
+    w.text_opt("data_min_date", p.first.clone())
+    w.text_opt("data_max_date", p.last.clone())
+    w.int("ahi_nights", p.nights_with_ahi)
+    w.int("detailed_nights", p.nights_detailed)
+    w.close()
+    w.key("period_summaries")
+    write_list(p.reports, mut w)
+    w.key("daily")
+    w.open_list()
+    for i in 0..p.nights.len() {
+        w.open()
+        for k in 0..p.nights.set.columns.len() {
+            let name = p.nights.set.columns[k].name.clone()
+            match name {
+                "usage_hours" => w.real(name, nea.num.round(p.nights.number(i, name) ?? 0.0, 4))
+                "has_ahi" | "has_large_leak" => w.bool(name, p.nights.whole(i, name) != 0)
+                _ => w.value(name, p.nights.set.rows[i].vals[k])
+            }
+        }
+        w.close()
+    }
+    w.close_list()
+    w.key("device")
+    if p.device is .Some(d) { write_first(d, mut w) } else { w.add_null() }
+    if p.nights.len() == 0 { w.close(); return w }
+
+    w.key("warnings")
+    w.open_list()
+    for x in p.warnings { w.add_text(x) }
+    w.close_list()
     w.key("compliance")
     w.open()
-    w.real("total_usage_hours", nea.num.round(total, 2))
-    w.real("avg_usage_hours", nea.num.round(total / n, 2))
-    w.real("avg_usage_all_days", nea.num.round(total / calendar, 2))
-    w.real("median_usage_hours", nea.num.round(nea.num.median(mut used), 2))
-    w.int("nights_ge_4h", long)
-    w.real("compliance_pct_used_nights", nea.num.round(long.to_f64() / n * 100.0, 1))
-    w.real("compliance_pct_period", nea.num.round(long.to_f64() / calendar * 100.0, 1))
+    w.real("total_usage_hours", p.usage.total)
+    w.real("avg_usage_hours", p.usage.mean)
+    w.real("avg_usage_all_days", p.usage.mean_calendar)
+    w.real("median_usage_hours", p.usage.median)
+    w.int("nights_ge_4h", p.usage.long)
+    w.real("compliance_pct_used_nights", p.usage.long_recorded_pct)
+    w.real("compliance_pct_period", p.usage.long_calendar_pct)
     w.close()
-    write_events(nights, mut w)
+    p.events.write(mut w)
     w.key("pressure")
     w.open()
-    w.real_opt("min", nea.num.round_opt(low, 2))
-    w.real_opt("median", measured[0])
-    w.real_opt("p95", measured[1])
-    w.real_opt("max", nea.num.round_opt(high, 2))
-    w.real_opt("epap_median", measured[2])
-    w.real_opt("ipap_median", measured[3])
-    w.real_opt("epap_p95", measured[4])
-    w.real_opt("ipap_p95", measured[5])
+    w.real_opt("min", p.pressure_min)
+    w.real_opt("max", p.pressure_max)
+    for name in ["median", "p95"] { w.real_opt(name, p.mean("pressure_$name")) }
+    for name in ["epap_median", "ipap_median", "epap_p95", "ipap_p95"] { w.real_opt(name, p.mean(name)) }
     w.close()
     w.key("leak")
     w.open()
-    w.real_opt("total_median", measured[6])
-    w.real_opt("total_p95", measured[7])
-    w.real_opt("unintentional_median", measured[8])
-    w.real_opt("unintentional_p95", measured[9])
-    w.real_opt("large_leak_pct", measured[10])
+    for name in ["total_median", "total_p95", "unintentional_median", "unintentional_p95"] { w.real_opt(name, p.mean("leak_$name")) }
+    w.real_opt("large_leak_pct", p.mean("large_leak_pct"))
     w.close()
     w.key("latest_settings")
-    if latest.len() > 0 && latest.set.rows[0].vals[1..].any({ v => !v.is_null() }) {
+    if p.latest is .Some(l) {
         w.open()
-        for k in 1..latest.set.columns.len() { w.value(latest.set.columns[k].name, latest.set.rows[0].vals[k]) }
+        for k in 1..l.set.columns.len() { w.value(l.set.columns[k].name, l.set.rows[0].vals[k]) }
         w.close()
     } else { w.add_null() }
     w.close()
@@ -267,8 +330,7 @@ fn write_list(r: nea.db.Rows, mut w: nea.json.Writer) {
 }
 
 /// The first row as an object, or null.
-fn write_first(move set: bsqlite.RowSet, mut w: nea.json.Writer) {
-    let r = nea.db.Rows.of(move set)
+fn write_first(r: nea.db.Rows, mut w: nea.json.Writer) {
     if r.len() == 0 { w.add_null(); return }
     w.open()
     r.write(0, mut w)
@@ -532,7 +594,7 @@ pub fn health(mut db: bsqlite.Database, path: str) -> nea.json.Writer needs { st
     w.text("app", "nea-reporter")
     w.text("db_path", path)
     w.key("device")
-    if rows.len() > 0 { write_first(nea.db.query(mut db, "SELECT * FROM devices WHERE id = ?", [nea.db.int(r.whole(rows[0], "device_id"))])?, mut w) }
+    if rows.len() > 0 { write_first(nea.db.Rows.of(nea.db.query(mut db, "SELECT * FROM devices WHERE id = ?", [nea.db.int(r.whole(rows[0], "device_id"))])?), mut w) }
     else {
         w.open()
         w.text("brand", "Sefam")
@@ -548,7 +610,7 @@ pub fn health(mut db: bsqlite.Database, path: str) -> nea.json.Writer needs { st
     w.text_opt("first_date", first)
     w.text_opt("last_date", last)
     w.key("last_import")
-    write_first(nea.db.query(mut db, "SELECT * FROM import_runs ORDER BY id DESC LIMIT 1", [])?, mut w)
+    write_first(nea.db.Rows.of(nea.db.query(mut db, "SELECT * FROM import_runs ORDER BY id DESC LIMIT 1", [])?), mut w)
     w.close()
     w
 }
@@ -587,27 +649,6 @@ pub fn write_note(mut db: bsqlite.Database, date: str, body: [u8]) -> nea.json.W
     let w = nea.json.Writer.new()
     w.open()
     w.text("note", note)
-    w.close()
-    w
-}
-
-pub fn ble_status(mut db: bsqlite.Database) -> nea.json.Writer needs { std.sys.Fs } fails { nea.db.Failure } {
-    let w = nea.json.Writer.new()
-    w.open()
-    w.bool("available", true)
-    w.text("service_uuid", nea.protocol.SERVICE)
-    w.int("ble_session_count", nea.db.whole(nea.db.query(mut db, "SELECT COUNT(*) FROM sessions WHERE source_type = 'ble'", [])?.rows[0].vals[0]))
-    w.key("last_ble_sync")
-    write_first(nea.db.query(mut db, "SELECT * FROM import_runs WHERE source_type = 'ble' ORDER BY id DESC LIMIT 1", [])?, mut w)
-    w.close()
-    w
-}
-
-pub fn ble_logs(mut db: bsqlite.Database, limit: i64) -> nea.json.Writer needs { std.sys.Fs } fails { nea.db.Failure } {
-    let w = nea.json.Writer.new()
-    w.open()
-    w.key("logs")
-    write_list(nea.db.Rows.of(nea.db.query(mut db, "SELECT * FROM ble_probe_logs ORDER BY id DESC LIMIT ?", [nea.db.int(limit)])?), mut w)
     w.close()
     w
 }

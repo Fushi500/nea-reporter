@@ -1,0 +1,125 @@
+/// Dates, durations and numbers as the page writes them.
+namespace nea.show
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const WEEKDAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+/// Text that can't become markup, inside an element or an attribute.
+pub fn esc(s: str) -> str {
+    let out = ""
+    let bytes: [u8] = s
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let safe = match bytes[i] { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", '\'' => "&#39;", _ => continue }
+        out.push(s[from..i])
+        out.push(safe)
+        from = i + 1
+    }
+    out.push(s[from..])
+    out
+}
+
+pub fn hours(x: f64) -> str {
+    let minutes = (x * 60.0 + 0.5).floor().to_i64()
+    "${minutes / 60}h ${nea.clock.two(minutes % 60)}m"
+}
+
+/// `7:53`
+pub fn short_hours(x: f64) -> str {
+    let minutes = (x * 60.0 + 0.5).floor().to_i64()
+    "${minutes / 60}:${nea.clock.two(minutes % 60)}"
+}
+
+/// `7 h 53 min`, with the units set smaller.
+pub fn hours_marked(x: f64) -> str {
+    let minutes = (x * 60.0 + 0.5).floor().to_i64()
+    "${minutes / 60}<i>h</i>${nea.clock.two(minutes % 60)}<i>min</i>"
+}
+
+/// A figure with a fixed number of decimals, halves up; a dash when it wasn't measured.
+pub fn num(x: Option<f64>, digits: u64) -> str {
+    let .Some(v) = x else { return "—" }
+    let scale: i64 = 1
+    for _ in 0..digits { scale *= 10 }
+    let a = if v < 0.0 { -v } else { v }
+    // Figures are stored with a few decimals, so what is this close to a half is one.
+    let k = (a * scale.to_f64() + 0.5 + 0.0000001).floor().to_i64()
+    let whole = "${k / scale}"
+    let out = if v < 0.0 && k > 0 { "-" } else { "" }
+    for i in 0..whole.len() {
+        if i > 0 && (whole.len() - i) % 3 == 0 { out.push(",") }
+        out.push(whole[i..i + 1])
+    }
+    if digits > 0 {
+        let rest = "${k % scale + scale}"
+        out.push(".${rest[1..]}")
+    }
+    out
+}
+
+/// A figure without needless zeros, for a chart's scale.
+pub fn plain(x: f64) -> str { let r = nea.num.round(x, 2); if r == r.floor() { "${r.to_i64()}" } else { "$r" } }
+
+/// A figure exactly as it is stored.
+pub fn plain_full(x: f64) -> str { if x == x.floor() { "${x.to_i64()}" } else { "$x" } }
+
+@derive(Copy)
+struct Day { year: i64, month: u64, day: i64, weekday: u64 }
+
+fn day(iso: str) -> Day {
+    let d = std.time.parse_date(iso) catch { _ => std.time.civil_from_days(0) }
+    Day { year: d.year.to_i64(), month: d.month.to_u64() - 1, day: d.day.to_i64(), weekday: (std.time.days_from_civil(d) + 4).rem_floor(7).to_u64() }
+}
+
+fn short(s: str) -> str { s[..3].clone() }
+
+/// `Dec 8`
+pub fn date(iso: str) -> str { let d = day(iso); "${short(MONTHS[d.month])} ${d.day}" }
+
+/// `Dec 8, 2026`
+pub fn date_year(iso: str) -> str { "${date(iso)}, ${day(iso).year}" }
+
+/// `Tue, Dec 8`
+pub fn date_day(iso: str) -> str { "${short(WEEKDAYS[day(iso).weekday])}, ${date(iso)}" }
+
+/// `Tue 8`
+pub fn weekday(iso: str) -> str { let d = day(iso); "${short(WEEKDAYS[d.weekday])} ${d.day}" }
+
+/// `December 2026`
+pub fn month(iso: str) -> str { let d = day(iso); "${MONTHS[d.month]} ${d.year}" }
+
+/// `Tuesday, December 8`
+pub fn date_long(iso: str) -> str { let d = day(iso); "${WEEKDAYS[d.weekday]}, ${MONTHS[d.month]} ${d.day}" }
+
+pub fn year(iso: str) -> str { iso[..std.num.min(iso.len(), 4)].clone() }
+
+/// `Dec 1 – Dec 30, 2026`
+pub fn span(start: Option<str>, end: Option<str>) -> str {
+    if start is .None && end is .None { return "Undated period" }
+    let from = start ?? end ?? ""
+    let to = end ?? from
+    if from == to { return date_year(from) }
+    "${if year(from) == year(to) { date(from) } else { date_year(from) }} – ${date_year(to)}"
+}
+
+/// `22:05` of a moment in milliseconds.
+pub fn clock(ms: i64) -> str needs { std.sys.Clock } { nea.clock.hhmm(nea.clock.civil_of(ms.div_floor(1000)).rem_floor(86400) / 60) }
+
+pub fn source(name: str) -> str {
+    match name { "sd_card" => "SD card", "ezshare" => "ez Share", "ble" => "Bluetooth", "access_lite" => "Access Lite", _ => name.clone() }
+}
+
+test "figures round halves up, as the first page did" {
+    assert num(.Some(8.25), 1) == "8.3"
+    assert num(.Some(8.35), 1) == "8.4"
+    assert num(.Some(1234.5), 0) == "1,235"
+    assert num(.Some(0.0), 2) == "0.00"
+    assert num(.None, 1) == "—"
+    assert hours(6.9999) == "7h 00m"
+}
+
+test "dates are read as calendar days" {
+    assert date_long("2026-12-08") == "Tuesday, December 8"
+    assert span(.Some("2026-11-30"), .Some("2026-12-08")) == "Nov 30 – Dec 8, 2026"
+    assert esc("<a href='x'>&") == "&lt;a href=&#39;x&#39;&gt;&amp;"
+}

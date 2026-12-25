@@ -1,0 +1,358 @@
+/// Some programs and mail gateways leave a PDF whose own index is wrong: a few bytes in front, a
+/// wrong offset, a wrong stream length. The objects themselves are still there, so this copies them
+/// one after another into a clean file with a new index. Python's reader repairs the same files.
+///
+/// A PDF that opens without a password but forbids editing or printing is scrambled with a key
+/// anyone can work out. Copying such a file takes the older RC4 scrambling off, as pypdf does.
+namespace nea.pdfrepair
+
+const MOST_BYTES: u64 = 75_000_000
+
+fn has(d: [u8], word: [u8]) -> bool { std.bytes.find(d, 0, d.len(), word) < d.len() }
+
+fn blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 0u8 || c == 12u8 }
+
+fn digit(c: u8) -> bool { std.text.is_ascii_digit(c) }
+
+fn past_blanks(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && blank(d[at]) { at += 1 }
+    at
+}
+
+fn past_digits(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && digit(d[at]) { at += 1 }
+    at
+}
+
+/// The whole number at a place, unless there is none or it is absurd.
+fn number(d: [u8], from: u64) -> Option<u64> {
+    let end = past_digits(d, from)
+    if end == from || end - from > 10 { return .None }
+    let n: u64 = 0
+    for i in from..end { n = n * 10 + (d[i] - 48u8).to_u64() }
+    .Some(n)
+}
+
+/// Where the value of `/Key` starts in a dictionary's text; not that of a longer key.
+fn value_of(d: [u8], key: [u8]) -> Option<u64> { value_after(d, 0, key) }
+
+fn value_after(d: [u8], start: u64, key: [u8]) -> Option<u64> {
+    let from = start
+    loop {
+        let at = std.bytes.find(d, from, d.len(), key)
+        if at >= d.len() { return .None }
+        let next = at + key.len()
+        if next < d.len() && !std.text.is_ascii_alnum(d[next]) { return .Some(past_blanks(d, next)) }
+        from = next
+    }
+}
+
+fn number_of(d: [u8], key: [u8]) -> Option<u64> {
+    let .Some(at) = value_of(d, key) else { return .None }
+    number(d, at)
+}
+
+/// `N G R` or a plain number: where it ends.
+fn past_reference(d: [u8], from: u64) -> u64 {
+    let end = past_digits(d, from)
+    let second = past_blanks(d, end)
+    let third = past_blanks(d, past_digits(d, second))
+    if second > end && third > second && third < d.len() && d[third] == 'R' { third + 1 } else { end }
+}
+
+// Restricted files ---------------------------------------------------------------------------------
+
+/// What an empty password is filled up with, by the PDF standard.
+const PADDING: [u8; 32] = [
+    0x28, 0xBF, 0x4E, 0x5E, 0x4E, 0x75, 0x8A, 0x41, 0x64, 0x00, 0x4E, 0x56, 0xFF, 0xFA, 0x01, 0x08,
+    0x2E, 0x2E, 0x00, 0xB6, 0xD0, 0x68, 0x3E, 0x80, 0x2F, 0x0C, 0xA9, 0xFE, 0x64, 0x53, 0x69, 0x7A,
+]
+
+fn rc4(key: [u8], data: [u8]) -> Vec<u8> {
+    let s = [i.to_u8() for i in 0u64..256u64]
+    let j: u64 = 0
+    for i in 0u64..256u64 {
+        j = (j + s[i].to_u64() + key[i % key.len()].to_u64()) % 256
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+    }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    let i: u64 = 0
+    j = 0
+    for b in data {
+        i = (i + 1) % 256
+        j = (j + s[i].to_u64()) % 256
+        let t = s[i]
+        s[i] = s[j]
+        s[j] = t
+        out.push(b ^ s[(s[i].to_u64() + s[j].to_u64()) % 256])
+    }
+    out
+}
+
+/// The string at a place, written as `(text)` or `<hexadecimal>`.
+fn string_at(d: [u8], from: u64) -> Option<Vec<u8>> {
+    if from >= d.len() { return .None }
+    let out: Vec<u8> = []
+    let at = from + 1
+    if d[from] == '<' {
+        let half: Option<u8> = .None
+        while at < d.len() && d[at] != '>' {
+            let c = d[at]
+            at += 1
+            if !std.text.is_ascii_hexdigit(c) { continue }
+            let v = if c <= '9' { c - 48u8 } else { (c | 32u8) - 87u8 }
+            if half is .Some(h) { out.push(h * 16u8 + v); half = .None } else { half = .Some(v) }
+        }
+        return .Some(out)
+    }
+    if d[from] != '(' { return .None }
+    let depth: u64 = 1
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1; if depth == 0 { return .Some(out) } }
+        if c != '\\' { out.push(c); continue }
+        if at >= d.len() { return .None }
+        let e = d[at]
+        at += 1
+        if e >= '0' && e <= '7' {
+            let v = (e - 48u8).to_u64()
+            for _ in 0u64..2u64 { if at < d.len() && d[at] >= '0' && d[at] <= '7' { v = v * 8 + (d[at] - 48u8).to_u64(); at += 1 } }
+            out.push((v % 256).to_u8())
+            continue
+        }
+        if e == '\r' { if at < d.len() && d[at] == '\n' { at += 1 }; continue }
+        if e == '\n' { continue }
+        out.push(match e { 'n' => 10u8, 'r' => 13u8, 't' => 9u8, 'b' => 8u8, 'f' => 12u8, _ => e })
+    }
+    .None
+}
+
+/// Where the content of object `id` starts.
+fn object(d: [u8], id: u64) -> Option<u64> {
+    let word = "$id 0 obj"
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(d, from, d.len(), word)
+        if at >= d.len() { return .None }
+        if at == 0 || !digit(d[at - 1]) { return .Some(at + word.len()) }
+        from = at + 1
+    }
+}
+
+/// The key of a file that opens without a password; `.None` for any other.
+fn key(d: [u8]) -> Option<Vec<u8>> {
+    let .Some(named) = value_of(d, b"/Encrypt") else { return .None }
+    let from = if number(d, named) is .Some(id) { object(d, id) ?? return .None } else { named }
+    let about = d[from..std.bytes.find(d, from, d.len(), b"endobj")]
+    let version = number_of(about, b"/V") ?? 0
+    if !has(about, b"/Standard") || version == 0 || version > 4 || has(about, b"/AESV") || (version == 4 && !has(about, b"/V2")) { return .None }
+    let revision = number_of(about, b"/R") ?? 0
+    let owner = string_at(about, value_of(about, b"/O") ?? return .None) ?? return .None
+    let user = string_at(about, value_of(about, b"/U") ?? return .None) ?? return .None
+    let long = (number_of(about, b"/Length") ?? 40) / 8
+    if long == 0 || long > 16 { return .None }
+    let p = value_of(about, b"/P") ?? return .None
+    let negative = p < about.len() && about[p] == '-'
+    let rights = number(about, if negative { p + 1 } else { p }) ?? return .None
+    if negative { rights = 0x1_0000_0000 - rights % 0x1_0000_0000 }
+    let first: Vec<u8> = []
+    let from_id: u64 = 0
+    // Table headings have an /ID as well; the file's own is a pair in brackets.
+    while value_after(d, from_id, b"/ID") is .Some(at) {
+        if at < d.len() && d[at] == '[' { first = string_at(d, past_blanks(d, at + 1)) ?? []; break }
+        from_id = at
+    }
+
+    let mix = PADDING.to_vec()
+    for b in owner { mix.push(b) }
+    for k in 0u64..4u64 { mix.push((rights >> (8 * k) & 255).to_u8()) }
+    for b in first { mix.push(b) }
+    if revision >= 4 && has(about, b"/EncryptMetadata false") { for _ in 0u64..4u64 { mix.push(255u8) } }
+    let sum = std.crypto.md5(mix)
+    if revision >= 3 { for _ in 0u64..50u64 { sum = std.crypto.md5(sum[..long]) } }
+    let out = sum[..long].to_vec()
+
+    // The file states what the right key makes of a known text.
+    let proof = PADDING.to_vec()
+    if revision < 3 { return if rc4(out, proof) == user { .Some(out) } else { .None } }
+    for b in first { proof.push(b) }
+    let seen = std.crypto.md5(proof).to_vec()
+    for round in 0u64..20u64 {
+        let turned = [b ^ round.to_u8() for b in out]
+        seen = rc4(turned, seen)
+    }
+    if user.len() >= 16 && std.bytes.eq(seen, user[..16]) { .Some(out) } else { .None }
+}
+
+// Copying ------------------------------------------------------------------------------------------
+
+struct Copy { out: std.bytes.Bytes, places: std.Map<u64, u64>, key: Option<Vec<u8>> }
+
+/// A stream's content without its scrambling. Every object has a key of its own.
+fn Copy.plain(c: Copy, id: u64, gen: u64, data: [u8]) -> Vec<u8> {
+    let .Some(k) = c.key else { return data.to_vec() }
+    let own = k.clone()
+    for b in [id, id >> 8, id >> 16, gen, gen >> 8] { own.push((b & 255).to_u8()) }
+    let sum = std.crypto.md5(own)
+    rc4(sum[..if own.len() < 16 { own.len() } else { 16 }], data)
+}
+
+fn Copy.start(mut c: Copy, id: u64) {
+    let _ = c.places.insert(id, c.out.len())
+    c.out.push_u64(id)
+    c.out.push_str(" 0 obj\n")
+}
+
+/// Writes out the objects packed inside a compressed object list.
+fn Copy.unpack(mut c: Copy, about: [u8], raw: [u8]) -> bool {
+    let .Some(count) = number_of(about, b"/N") else { return false }
+    let .Some(first) = number_of(about, b"/First") else { return false }
+    if has(about, b"/DecodeParms") { return false }
+    let plain = raw.to_vec()
+    if has(about, b"/FlateDecode") {
+        plain = std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options { max_out: MOST_BYTES }) catch { _ => return false }
+    } else if has(about, b"/Filter") { return false }
+    let ids: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for _ in 0..count {
+        at = past_blanks(plain, at)
+        let .Some(id) = number(plain, at) else { return false }
+        at = past_blanks(plain, past_digits(plain, at))
+        let .Some(place) = number(plain, at) else { return false }
+        at = past_digits(plain, at)
+        if first + place > plain.len() { return false }
+        ids.push((id, first + place))
+    }
+    for i in 0..ids.len() {
+        let (id, from) = ids[i]
+        let end = if i + 1 < ids.len() { ids[i + 1].1 } else { plain.len() }
+        if end < from { return false }
+        c.start(id)
+        c.out.push_bytes(plain[from..end])
+        c.out.push_str("\nendobj\n")
+    }
+    true
+}
+
+/// Copies the object whose content starts at `from`; says where the next one may start.
+fn Copy.take(mut c: Copy, d: [u8], id: u64, gen: u64, from: u64) -> Option<u64> {
+    let end = std.bytes.find(d, from, d.len(), b"endobj")
+    let at = from
+    loop {
+        at = std.bytes.find(d, at, end, b"stream")
+        if at >= end { break }
+        let before = at
+        while before > from && blank(d[before - 1]) { before -= 1 }
+        if before >= from + 2 && d[before - 1] == '>' && d[before - 2] == '>' {
+            let about = d[from..before]
+            let start = at + 6
+            if start < d.len() && d[start] == '\r' { start += 1 }
+            if start < d.len() && d[start] == '\n' { start += 1 }
+            // The stated length counts when the stream does end there.
+            let stop = d.len()
+            if number_of(about, b"/Length") is .Some(n) && n <= d.len() - start {
+                let after = past_blanks(d, start + n)
+                if n > 0 && std.bytes.starts_with(d[after..], b"endstream") { stop = start + n }
+            }
+            if stop == d.len() {
+                stop = std.bytes.find(d, start, d.len(), b"endstream")
+                if stop == d.len() { return .None }
+                if stop > start && d[stop - 1] == '\n' { stop -= 1 }
+                if stop > start && d[stop - 1] == '\r' { stop -= 1 }
+            }
+            let next = std.bytes.find(d, stop, d.len(), b"endstream") + 9
+            if has(about, b"/XRef") { return .Some(next) }
+            let content = c.plain(id, gen, d[start..stop])
+            if has(about, b"/ObjStm") { return if c.unpack(about, content) { .Some(next) } else { .None } }
+            c.start(id)
+            let head = about.len() - 2
+            let tail = head
+            if value_of(about, b"/Length") is .Some(v) { head = v; tail = past_reference(about, v) }
+            c.out.push_bytes(about[..head])
+            c.out.push_str(if head == tail { "/Length " } else { "" })
+            c.out.push_u64(content.len())
+            c.out.push_str(" ")
+            c.out.push_bytes(about[tail..])
+            c.out.push_str("\nstream\n")
+            c.out.push_bytes(content)
+            c.out.push_str("\nendstream\nendobj\n")
+            return .Some(next)
+        }
+        at += 6
+    }
+    c.start(id)
+    c.out.push_bytes(d[from..end])
+    c.out.push_str("\nendobj\n")
+    .Some(end)
+}
+
+/// The same PDF with a new index and nothing scrambled; `.None` when it needs a password or too much
+/// is missing.
+pub fn rebuilt(d: [u8]) -> Option<Vec<u8>> {
+    if !has(d, b"%%EOF") || !has(d, b"startxref") || !(has(d, b"trailer") || has(d, b"/XRef")) { return .None }
+    let unlocked = key(d)
+    if unlocked is .None && value_of(d, b"/Encrypt") is .Some(_) { return .None }
+    let .Some(named) = std.bytes.rfind(d, b"/Root") else { return .None }
+    let root = past_blanks(d, named + 5)
+    let root_end = past_reference(d, root)
+    if number(d, root) is .None { return .None }
+
+    let c = Copy { out: std.bytes.Bytes.new(), places: std.Map.new(), key: move unlocked }
+    c.out.push_str("%PDF-1.7\n")
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(d, at, d.len(), b"obj")
+        if at >= d.len() { break }
+        let word = at
+        at += 3
+        // Backwards over `12 0 obj`.
+        let g = word
+        while g > 0 && blank(d[g - 1]) { g -= 1 }
+        let gen = g
+        while gen > 0 && digit(d[gen - 1]) { gen -= 1 }
+        let n = gen
+        while n > 0 && blank(d[n - 1]) { n -= 1 }
+        let id = n
+        while id > 0 && digit(d[id - 1]) { id -= 1 }
+        if gen == g || n == gen || id == n { continue }
+        let .Some(which) = number(d, id) else { continue }
+        let .Some(next) = c.take(d, which, number(d, gen) ?? 0, at) else { return .None }
+        at = next
+    }
+    let ids: Vec<u64> = []
+    for id in c.places.keys_view() { ids.push(id) }
+    ids.sort()
+    let start = c.out.len()
+    c.out.push_str("xref\n0 1\n0000000000 65535 f \n")
+    let last: u64 = 0
+    for id in ids {
+        if id == 0 { continue }
+        last = id
+        let place = "${c.places.lookup(id) ?? 0}"
+        c.out.push_str("$id 1\n${std.text.repeat("0", 10 - place.len())}$place 00000 n \n")
+    }
+    c.out.push_str("trailer\n<< /Size ${last + 1} /Root ")
+    c.out.push_bytes(d[root..root_end])
+    c.out.push_str(" >>\nstartxref\n$start\n%%EOF\n")
+    .Some(c.out.into_vec())
+}
+
+test "rc4 gives the published result" {
+    assert rc4(b"Key", b"Plaintext") == [0xBBu8, 0xF3u8, 0x16u8, 0xE8u8, 0xD9u8, 0x40u8, 0xAFu8, 0x0Au8, 0xD3u8]
+}
+
+test "strings in a PDF, with escapes" {
+    assert (string_at(b"(a\\(b\\)\\101(c)\\\\) x", 0) ?? []) == b"a(b)A(c)\\".to_vec()
+    assert (string_at(b"<41 4>", 0) ?? []) == b"A".to_vec()
+}
+
+test "something that is no PDF is not repaired" {
+    assert rebuilt(b"Date,Usage,AHI\n") is .None
+    assert rebuilt(b"%PDF-1.4\n1 0 obj\n<< /Length 9 >>\nstream\nabc") is .None
+}

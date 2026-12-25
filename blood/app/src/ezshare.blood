@@ -1,0 +1,201 @@
+/// Reads the card while it stays in the device: an ez Share card shows its folders as web pages.
+/// Only what changed is fetched again. The card is never written to.
+namespace nea.ezshare
+
+const AGENT: str = "nea-reporter/0.3"
+
+fn said(why: str) -> nea.db.Failure { nea.db.Failure.Said { why: why.clone() } }
+
+/// `http://ezshare.card` of an address, `.None` when it isn't one.
+fn origin(url: str) -> Option<str> {
+    let from: u64 = if url.starts_with("http://") { 7 } else if url.starts_with("https://") { 8 } else { return .None }
+    let end = from + (url[from..].find("/") ?? url.len() - from)
+    let host = url[from..end]
+    let name = host[..host.find(":") ?? host.len()]
+    if name.len() == 0 { return .None }
+    if name.len() < host.len() { let _ = std.num.parse_u16(host[name.len() + 1..]) catch { _ => return .None } }
+    .Some(url[..end].clone())
+}
+
+/// Without the slashes at its end.
+fn bare(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s[..n].ends_with("/") { n -= 1 }
+    s[..n].clone()
+}
+
+/// `1265R/00000001` of the card's own `A:\\1265R\\00000001`.
+fn below(folder: str) -> str {
+    let s = bare(folder[2..].clone().replace("\\", "/"))
+    let from: u64 = 0
+    while s[from..].starts_with("/") { from += 1 }
+    s[from..].clone()
+}
+
+fn get(url: str, wait_ms: u64) -> http.ClientResponse needs { http.Client } fails { nea.db.Failure } {
+    let r = http.Client.get(url, http.RequestOptions {
+        headers: [("User-Agent", AGENT)], timeout: .Some(http.ClientTimeout { connect_ms: wait_ms, headers_ms: wait_ms, total_ms: 600000, idle_ms: wait_ms }),
+        max_response_bytes: .Some(268435456),
+    }) catch { _ => fail said("The Wi-Fi card stopped answering.") }
+    if !r.is_ok() { fail said("The Wi-Fi card answered with error ${r.status}.") }
+    r
+}
+
+/// The size of a file on the card, when the card tells it.
+fn size(url: str) -> Option<u64> needs { http.Client } {
+    let r = http.Client.head(url, http.RequestOptions { headers: [("User-Agent", AGENT)] }) catch { _ => return .None }
+    if !r.is_ok() { return .None }
+    let .Some(text) = r.headers.get("content-length") else { return .None }
+    (try std.num.parse_u64(text)).ok()
+}
+
+fn encode(folder: str) -> str {
+    let out = ""
+    let bytes: [u8] = folder
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if std.text.is_ascii_alnum(b) || b == ':' || b == '_' || b == '-' || b == '.' || b == '~' { out.push(folder[i..i + 1]) }
+        else { out.push("%${std.text.ascii_upper_str(std.text.fmt_hex_u64(b.to_u64(), 2))}") }
+    }
+    out
+}
+
+/// What a page of the card links to, in its order.
+fn links(page: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let low = std.text.ascii_lower_str(page)
+    let at: u64 = 0
+    loop {
+        let i = low[at..].find("href=\"") catch { _ => break }
+        let from = at + i + 6
+        let n = page[from..].find("\"") catch { _ => break }
+        if n > 0 { out.push(page[from..from + n].clone()) }
+        at = from + n
+    }
+    out
+}
+
+fn asked(link: str, name: str) -> str {
+    let at = link.find("?") catch { _ => return "" }
+    std.url.query_param(link[at + 1..], name) catch { _ => "" }
+}
+
+/// One file the card offers.
+struct Offer { name: str, url: str }
+
+fn is_data_folder(name: str) -> bool { nea.take.recording_of(name) is .Some(s) && s.len() == name.len() }
+
+fn is_wanted(name: str) -> bool {
+    let up = std.text.ascii_upper_str(name)
+    if nea.take.recording_of(up) is .Some(_) { return up.contains(".") }
+    let bytes: [u8] = up
+    (up.ends_with(".RAM") || up.ends_with(".BKP")) && nea.sd.has_digits_only(bytes[..bytes.len() - 4])
+}
+
+/// Copies the card's recordings into a folder like the card's own, then takes them in.
+pub fn sync(url: str, db_path: str, raw_dir: str) -> nea.take.Result needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { nea.db.Failure } {
+    let .Some(card) = origin(url) else { fail .Refused { status: 503, why: "Enter the HTTP address of the Wi-Fi card." } }
+    let base = bare(url)
+    let _ = try { get("$base/dir?dir=A:", 3000)? } catch { _ => fail .Refused { status: 503, why: "ez Share endpoint $url not reachable" } }
+
+    let cache = "$raw_dir/_ezshare_cache"
+    let mirror = "$cache/.now"
+    let _ = try std.sys.Fs.remove_tree(mirror)
+    defer { let _ = try std.sys.Fs.remove_tree(mirror) }
+    let queue: Vec<str> = ["A:"]
+    let devices: Vec<str> = []
+    // What is worth keeping for next time: the copy, and its place in the cache.
+    let fresh: Vec<(str, str)> = []
+    let fetched: u64 = 0
+    let next: u64 = 0
+    while next < queue.len() {
+        let here = queue[next].clone()
+        next += 1
+        let rel = below(here)
+        let folder = std.text.ascii_upper_str(nea.take.name_of(rel))
+        let is_data = folder.starts_with("DATA_")
+        let depth: u64 = 0
+        for part in rel.split("/") { if part.len() > 0 { depth += 1 } }
+        let page = std.text.from_utf8_lossy(get("$base/dir?dir=${encode(here)}", 10000)?.body)
+        let folders: Vec<str> = []
+        let offers: Vec<Offer> = []
+        for link in links(page) {
+            if link.contains("dir?dir=") {
+                // Only a folder right below this one, never a way elsewhere.
+                let to = asked(link, "dir")
+                let clean = bare(to.replace("\\", "/"))
+                let name = nea.take.name_of(clean)
+                let bytes: [u8] = name
+                if nea.take.parent(clean) != bare(here.replace("\\", "/")) { continue }
+                if (nea.sd.is_model(bytes) || nea.sd.has_digits_only(bytes) || is_data_folder(name)) && !queue.contains(to) && !folders.contains(to) { folders.push(to) }
+            } else if link.contains("download?file=") {
+                let name = nea.take.name_of(asked(link, "file").replace("\\", "/"))
+                let full = if link.starts_with("http://") || link.starts_with("https://") { link.clone() } else if link.starts_with("/") { "$card$link" } else { "$base/$link" }
+                if (origin(full) ?? "") == card && is_wanted(name) { offers.push(Offer { name: std.text.ascii_upper_str(name), url: full }) }
+            }
+        }
+        std.slice.sort(mut folders.view_of_mut())
+        if depth < 3 && !is_data { for f in folders { queue.push(f.clone()) } }
+
+        // The manifest comes first: it names the recording, so a DATA_nnn used again for another
+        // night never gets the old night's signals.
+        let slot = "$cache/$rel"
+        for turn in 0u64..2u64 {
+            for f in offers {
+                if f.name.ends_with(".INI") != (turn == 0) { continue }
+                if is_data { if !f.name.starts_with("$folder.") { continue } } else if !(f.name.ends_with(".RAM") || f.name.ends_with(".BKP")) { continue }
+                let to = "$mirror/$rel/${f.name}"
+                if std.sys.Fs.exists(to) ?? false { continue }
+                make("$mirror/$rel")?
+                let kept = "$slot/${f.name}"
+                let is_always = f.name.ends_with(".INI") || f.name.ends_with(".LOG")
+                if !is_always && (std.sys.Fs.exists(kept) ?? false) {
+                    let have = std.sys.Fs.stat(kept) catch { _ => fail said("Could not read the saved card.") }
+                    if size(f.url) is .Some(n) { if n == have.len { if link(kept, to) { continue } } }
+                }
+                let body = get(f.url, 10000)?.body
+                std.sys.Fs.write(to, body) catch { _ => fail said("Could not keep the card's files. Is the disk full?") }
+                fetched += 1
+                if fetched % 10 == 0 { let _ = try std.sys.Stdio.write_out("$fetched files read\n") }
+                if f.name.ends_with(".INI") {
+                    let device = nea.take.parent(rel)
+                    if !devices.contains(device) { devices.push(device) }
+                    slot = "$slot/${nea.session.hex(std.crypto.sha256(body))}"
+                } else if !is_always { fresh.push((to, kept)) }
+            }
+        }
+    }
+    if devices.len() != 1 { fail .Refused { status: 500, why: "Choose a Wi-Fi card containing recordings from one device." } }
+
+    let top = if devices[0].len() > 0 { "$mirror/${devices[0]}" } else { mirror.clone() }
+    let s = nea.db.with(db_path) { mut db => nea.sd.import(mut db, top, .Some(raw_dir.clone()), "ezshare")? }?
+    let r = nea.take.Result { kind: "ezshare", serial: s.serial, model: s.model, added: s.added, updated: s.updated, skipped: s.skipped, dates: s.dates, warnings: s.warnings }
+    // A damaged signal can be repaired on the card without changing its length, so only files that
+    // were read without a complaint are kept.
+    for f in fresh {
+        let from = std.text.ascii_upper_str(nea.take.name_of(nea.take.parent(f.0)))
+        if !f.0.ends_with(".RAM") && !f.0.ends_with(".BKP") && !s.verified.contains(from) { continue }
+        try { std.sys.Fs.make_dir_all(nea.take.parent(f.1))?; std.sys.Fs.rename(f.0, f.1)? }
+        catch { _ => { r.warnings.push("Card imported. Could not cache all files for the next sync."); break } }
+    }
+    r
+}
+
+fn link(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?; true } catch { _ => false }
+}
+
+fn make(folder: str) needs { std.sys.Fs } fails { nea.db.Failure } {
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail said("Could not make the folder $folder.") }
+}
+
+test "only this card's own pages are followed" {
+    assert origin("http://ezshare.card/dir?dir=A:") is .Some(o) && o == "http://ezshare.card"
+    assert origin("http://192.168.4.1:80") is .Some(_)
+    assert origin("ftp://card") is .None
+    assert origin("http://:80") is .None
+    assert origin("http://card:port") is .None
+    assert links("<a HREF=\"dir?dir=A:%5C1265R\">x</a><a href=\"/download?file=1\">") == ["dir?dir=A:%5C1265R", "/download?file=1"]
+    assert is_wanted("data_001.PRE") && is_wanted("0001.RAM") && !is_wanted("photo.jpg") && !is_wanted("DATA_001")
+    assert encode("A:\\1265R\\a b") == "A:%5C1265R%5Ca%20b"
+}

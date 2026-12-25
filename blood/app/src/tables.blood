@@ -1,0 +1,658 @@
+/// Lookup tables for reading reports: which character each font code stands for, how wide the
+/// standard fonts' characters are, and the plain-letter form of accented ones.
+///
+/// The encodings and glyph names are those pypdf uses, so both versions read a PDF alike.
+/// Glyph names: Adobe Glyph List, Copyright 2002-2019 Adobe, BSD-3-Clause
+/// (https://github.com/adobe-type-tools/agl-aglfn). Latin, Greek and Cyrillic letters, punctuation and
+/// signs are here. Other scripts are left out: their names stay as they are, which no figure needs.
+/// Widths: Adobe's Core 14 AFM files, Copyright (c) 1985-1997 Adobe Systems Incorporated. All Rights
+/// Reserved. They may be used, copied and distributed for any purpose and without charge, with or
+/// without modification, provided that all copyright notices are retained; the AFM files are not
+/// distributed here, and these are only the widths taken out of them.
+namespace nea.tables
+
+/// `code:character` in hexadecimal, for the codes that are not their own character.
+pub const STANDARD: str = r#"
+27:2019 60:2018 a4:2044 a6:192 a8:a4 a9:27 aa:201c ac:2039 ad:203a ae:fb01 af:fb02 b1:2013 b2:2020 b3:2021 b4:b7 b7:2022 b8:201a b9:201e ba:201d
+bc:2026 bd:2030 c1:60 c2:b4 c3:2c6 c4:2dc c5:af c6:2d8 c7:2d9 c8:a8 ca:2da cb:b8 cd:2dd ce:2db cf:2c7 d0:2014 e1:c6 e3:aa e8:141 e9:d8 ea:152 eb:ba
+f1:e6 f5:131 f8:142 f9:f8 fa:153 fb:df
+"#
+
+/// The same for WinAnsiEncoding.
+pub const WIN_ANSI: str = r#"
+80:20ac 82:201a 83:192 84:201e 85:2026 86:2020 87:2021 88:2c6 89:2030 8a:160 8b:2039 8c:152 8e:17d 91:2018 92:2019 93:201c 94:201d 95:2022 96:2013
+97:2014 98:2dc 99:2122 9a:161 9b:203a 9c:153 9e:17e 9f:178
+"#
+
+/// The same for MacRomanEncoding.
+pub const MAC_ROMAN: str = r#"
+80:c4 81:c5 82:c7 83:c9 84:d1 85:d6 86:dc 87:e1 88:e0 89:e2 8a:e4 8b:e3 8c:e5 8d:e7 8e:e9 8f:e8 90:ea 91:eb 92:ed 93:ec 94:ee 95:ef 96:f1 97:f3 98:f2
+99:f4 9a:f6 9b:f5 9c:fa 9d:f9 9e:fb 9f:fc a0:2020 a1:b0 a4:a7 a5:2022 a6:b6 a7:df a8:ae aa:2122 ab:b4 ac:a8 ad:2260 ae:c6 af:d8 b0:221e b2:2264
+b3:2265 b4:a5 b6:2202 b7:2211 b8:220f b9:3c0 ba:222b bb:aa bc:ba bd:3a9 be:e6 bf:f8 c0:bf c1:a1 c2:ac c3:221a c4:192 c5:2248 c6:2206 c7:ab c8:bb
+c9:2026 ca:a0 cb:c0 cc:c3 cd:d5 ce:152 cf:153 d0:2013 d1:2014 d2:201c d3:201d d4:2018 d5:2019 d6:f7 d7:25ca d8:ff d9:178 da:2044 db:20ac dc:2039
+dd:203a de:fb01 df:fb02 e0:2021 e1:b7 e2:201a e3:201e e4:2030 e5:c2 e6:ca e7:c1 e8:cb e9:c8 ea:cd eb:ce ec:cf ed:cc ee:d3 ef:d4 f0:f8ff f1:d2 f2:da
+f3:db f4:d9 f5:131 f6:2c6 f7:2dc f8:af f9:2d8 fa:2d9 fb:2da fc:b8 fd:2dd fe:2db ff:2c7
+"#
+
+/// The same for PDFDocEncoding.
+pub const PDF_DOC: str = r#"
+16:0 18:2d8 19:2c7 1a:2c6 1b:2d9 1c:2dd 1d:2db 1e:2da 1f:2dc 7f:0 80:2022 81:2020 82:2021 83:2026 84:2014 85:2013 86:192 87:2044 88:2039 89:203a
+8a:2212 8b:2030 8c:201e 8d:201c 8e:201d 8f:2018 90:2019 91:201a 92:2122 93:fb01 94:fb02 95:141 96:152 97:160 98:178 99:17d 9a:131 9b:142 9c:153 9d:161
+9e:17e 9f:0 a0:20ac ad:0
+"#
+
+/// The same for Symbol.
+pub const SYMBOL: str = r#"
+22:2200 24:2203 27:220b 2a:2217 2d:2212 40:2245 41:391 42:392 43:3a7 44:2206 45:395 46:3a6 47:393 48:397 49:399 4a:3d1 4b:39a 4c:39b 4d:39c 4e:39d
+4f:39f 50:3a0 51:398 52:3a1 53:3a3 54:3a4 55:3a5 56:3c2 57:2126 58:39e 59:3a8 5a:396 5c:2234 5e:22a5 60:f8e5 61:3b1 62:3b2 63:3c7 64:3b4 65:3b5 66:3c6
+67:3b3 68:3b7 69:3b9 6a:3d5 6b:3ba 6c:3bb 6d:3bc 6e:3bd 6f:3bf 70:3c0 71:3b8 72:3c1 73:3c3 74:3c4 75:3c5 76:3d6 77:3c9 78:3be 79:3c8 7a:3b6 7e:223c
+a0:20ac a1:3d2 a2:2032 a3:2264 a4:2044 a5:221e a6:192 a7:2663 a8:2666 a9:2665 aa:2660 ab:2194 ac:2190 ad:2191 ae:2192 af:2193 b2:2033 b3:2265 b4:d7
+b5:221d b6:2202 b7:2022 b8:f7 b9:2260 ba:2261 bb:2248 bc:2026 bd:f8e6 be:f8e7 bf:21b5 c0:2135 c1:2111 c2:211c c3:2118 c4:2297 c5:2295 c6:2205 c7:2229
+c8:222a c9:2283 ca:2287 cb:2284 cc:2282 cd:2286 ce:2208 cf:2209 d0:2220 d1:2207 d2:f6da d3:f6d9 d4:f6db d5:220f d6:221a d7:22c5 d8:ac d9:2227 da:2228
+db:21d4 dc:21d0 dd:21d1 de:21d2 df:21d3 e0:25ca e1:2329 e2:f8e8 e3:f8e9 e4:f8ea e5:2211 e6:f8eb e7:f8ec e8:f8ed e9:f8ee ea:f8ef eb:f8f0 ec:f8f1
+ed:f8f2 ee:f8f3 ef:f8f4 f1:232a f2:222b f3:2320 f4:f8f5 f5:2321 f6:f8f6 f7:f8f7 f8:f8f8 f9:f8f9 fa:f8fa fb:f8fb fc:f8fc fd:f8fd fe:f8fe
+"#
+
+/// The same for ZapfDingbats.
+pub const DINGBATS: str = r#"
+21:2701 22:2702 23:2703 24:2704 25:260e 26:2706 27:2707 28:2708 29:2709 2a:261b 2b:261e 2c:270c 2d:270d 2e:270e 2f:270f 30:2710 31:2711 32:2712
+33:2713 34:2714 35:2715 36:2716 37:2717 38:2718 39:2719 3a:271a 3b:271b 3c:271c 3d:271d 3e:271e 3f:271f 40:2720 41:2721 42:2722 43:2723 44:2724
+45:2725 46:2726 47:2727 48:2605 49:2729 4a:272a 4b:272b 4c:272c 4d:272d 4e:272e 4f:272f 50:2730 51:2731 52:2732 53:2733 54:2734 55:2735 56:2736
+57:2737 58:2738 59:2739 5a:273a 5b:273b 5c:273c 5d:273d 5e:273e 5f:273f 60:2740 61:2741 62:2742 63:2743 64:2744 65:2745 66:2746 67:2747 68:2748
+69:2749 6a:274a 6b:274b 6c:25cf 6d:274d 6e:25a0 6f:274f 70:2750 71:2751 72:2752 73:25b2 74:25bc 75:25c6 76:2756 77:25d7 78:2758 79:2759 7a:275a
+7b:275b 7c:275c 7d:275d 7e:275e 80:2768 81:2769 82:276a 83:276b 84:276c 85:276d 86:276e 87:276f 88:2770 89:2771 8a:2772 8b:2773 8c:2774 8d:2775
+a1:2761 a2:2762 a3:2763 a4:2764 a5:2765 a6:2766 a7:2767 a8:2663 a9:2666 aa:2665 ab:2660 ac:2460 ad:2461 ae:2462 af:2463 b0:2464 b1:2465 b2:2466
+b3:2467 b4:2468 b5:2469 b6:2776 b7:2777 b8:2778 b9:2779 ba:277a bb:277b bc:277c bd:277d be:277e bf:277f c0:2780 c1:2781 c2:2782 c3:2783 c4:2784
+c5:2785 c6:2786 c7:2787 c8:2788 c9:2789 ca:278a cb:278b cc:278c cd:278d ce:278e cf:278f d0:2790 d1:2791 d2:2792 d3:2793 d4:2794 d5:2192 d6:2194
+d7:2195 d8:2798 d9:2799 da:279a db:279b dc:279c dd:279d de:279e df:279f e0:27a0 e1:27a1 e2:27a2 e3:27a3 e4:27a4 e5:27a5 e6:27a6 e7:27a7 e8:27a8
+e9:27a9 ea:27aa eb:27ab ec:27ac ed:27ad ee:27ae ef:27af f1:27b1 f2:27b2 f3:27b3 f4:27b4 f5:27b5 f6:27b6 f7:27b7 f8:27b8 f9:27b9 fa:27ba fb:27bb
+fc:27bc fd:27bd fe:27be
+"#
+
+/// `name:character` in hexadecimal.
+pub const GLYPHS: str = r#"
+a0:0 a1:1 controlSTX:1 a2:2 controlSOT:2 a3:3 controlETX:3 a4:4 controlEOT:4 a5:5 controlENQ:5 a6:6 controlACK:6 a7:7 controlBEL:7 a8:8 controlBS:8
+a9:9 controlHT:9 a10:a controlLF:a a11:b controlVT:b a12:c controlFF:c a13:d controlCR:d a14:e controlSO:e a15:f controlSI:f a16:10 controlDLE:10
+a17:11 controlDC1:11 a18:12 controlDC2:12 a19:13 controlDC3:13 a20:14 controlDC4:14 a21:15 controlNAK:15 a22:16 controlSYN:16 a23:17 controlETB:17
+a24:18 controlCAN:18 a25:19 controlEM:19 a26:1a controlSUB:1a a27:1b controlESC:1b a28:1c controlFS:1c a29:1d controlGS:1d a30:1e controlRS:1e a31:1f
+controlUS:1f a32:20 space:20 spacehackarabic:20 a33:21 exclam:21 a34:22 quotedbl:22 a35:23 numbersign:23 a36:24 dollar:24 a37:25 percent:25 a38:26
+ampersand:26 a39:27 quotesingle:27 a40:28 parenleft:28 parenleftBig:28 parenleftBigg:28 parenleftbig:28 parenleftbigg:28 parenleftmid:28 a41:29
+parenright:29 parenrightBig:29 parenrightBigg:29 parenrightbig:29 parenrightbigg:29 parenrightmid:29 a42:2a asterisk:2a a43:2b plus:2b a44:2c comma:2c
+a45:2d hyphen:2d hyphenchar:2d hyphenminus:2d a46:2e period:2e a47:2f slash:2f slashBig:2f slashBigg:2f slashbig:2f slashbigg:2f a48:30 zero:30 a49:31
+one:31 a50:32 two:32 a51:33 three:33 a52:34 four:34 a53:35 five:35 a54:36 six:36 a55:37 seven:37 a56:38 eight:38 a57:39 nine:39 a58:3a colon:3a a59:3b
+semicolon:3b a60:3c less:3c a61:3d equal:3d a62:3e greater:3e a63:3f question:3f a64:40 at:40 A:41 a65:41 B:42 a66:42 C:43 a67:43 D:44 a68:44 E:45
+a69:45 F:46 a70:46 G:47 a71:47 H:48 a72:48 I:49 a73:49 J:4a a74:4a K:4b a75:4b L:4c a76:4c M:4d a77:4d N:4e a78:4e O:4f a79:4f P:50 a80:50 Q:51 a81:51
+R:52 a82:52 S:53 a83:53 T:54 a84:54 U:55 a85:55 V:56 a86:56 W:57 a87:57 X:58 a88:58 Y:59 a89:59 Z:5a a90:5a a91:5b bracketleft:5b bracketleftBig:5b
+bracketleftBigg:5b bracketleftbig:5b bracketleftbigg:5b bracketleftmid:5b a92:5c backslash:5c backslashBig:5c backslashBigg:5c backslashbig:5c
+backslashbigg:5c a93:5d bracketright:5d bracketrightBig:5d bracketrightBigg:5d bracketrightbig:5d bracketrightbigg:5d bracketrightmid:5d a94:5e
+asciicircum:5e circumflexWide:5e circumflexWider:5e circumflexWidest:5e a95:5f underscore:5f a96:60 grave:60 a:61 a97:61 a98:62 b:62 a99:63 c:63
+a100:64 d:64 a101:65 e:65 a102:66 f:66 a103:67 g:67 a104:68 h:68 a105:69 i:69 a106:6a j:6a a107:6b k:6b a108:6c l:6c a109:6d m:6d a110:6e n:6e a111:6f
+o:6f a112:70 p:70 a113:71 q:71 a114:72 r:72 a115:73 s:73 a116:74 t:74 a117:75 u:75 a118:76 v:76 a119:77 w:77 a120:78 x:78 a121:79 y:79 a122:7a z:7a
+a123:7b braceleft:7b braceleftBig:7b braceleftBigg:7b braceleftbig:7b braceleftbigg:7b a124:7c bar:7c verticalbar:7c a125:7d braceright:7d
+bracerightBig:7d bracerightBigg:7d bracerightbig:7d bracerightbigg:7d a126:7e asciitilde:7e tildewide:7e tildewider:7e tildewidest:7e a127:7f
+controlDEL:7f a128:80 a129:81 a130:82 a131:83 a132:84 a133:85 a134:86 a135:87 a136:88 a137:89 a138:8a a139:8b a140:8c a141:8d a142:8e a143:8f a144:90
+a145:91 a146:92 a147:93 a148:94 a149:95 a150:96 a151:97 a152:98 a153:99 a154:9a a155:9b a156:9c a157:9d a158:9e a159:9f a160:a0 nbspace:a0
+nonbreakingspace:a0 a161:a1 exclamdown:a1 a162:a2 cent:a2 a163:a3 sterling:a3 a164:a4 currency:a4 Yen:a5 a165:a5 yen:a5 a166:a6 brokenbar:a6 a167:a7
+section:a7 a168:a8 dieresis:a8 a169:a9 circlecopyrt:a9 copyright:a9 a170:aa ordfeminine:aa a171:ab guillemetleft:ab guillemotleft:ab a172:ac
+logicalnot:ac a173:ad hyphensoft:ad sfthyphen:ad softhyphen:ad a174:ae registered:ae a175:af macron:af overscore:af a176:b0 degree:b0 a177:b1
+plusminus:b1 a178:b2 two.superior:b2 twosuperior:b2 a179:b3 three.superior:b3 threesuperior:b3 a180:b4 acute:b4 a181:b5 mu:b5 mu.math:b5 mu1:b5
+a182:b6 paragraph:b6 a183:b7 middot:b7 periodcentered:b7 a184:b8 cedilla:b8 a185:b9 one.superior:b9 onesuperior:b9 a186:ba ordmasculine:ba a187:bb
+guillemetright:bb guillemotright:bb a188:bc onequarter:bc a189:bd onehalf:bd a190:be threequarters:be a191:bf questiondown:bf Agrave:c0 a192:c0
+Aacute:c1 a193:c1 Acircumflex:c2 a194:c2 Atilde:c3 a195:c3 Adieresis:c4 a196:c4 Aring:c5 a197:c5 AE:c6 a198:c6 Ccedilla:c7 a199:c7 Egrave:c8 a200:c8
+Eacute:c9 a201:c9 Ecircumflex:ca a202:ca Edieresis:cb a203:cb Igrave:cc a204:cc Iacute:cd a205:cd Icircumflex:ce a206:ce Idieresis:cf a207:cf Eth:d0
+a208:d0 Ntilde:d1 a209:d1 Ograve:d2 a210:d2 Oacute:d3 a211:d3 Ocircumflex:d4 a212:d4 Otilde:d5 a213:d5 Odieresis:d6 a214:d6 a215:d7 multiply:d7
+Oslash:d8 a216:d8 Ugrave:d9 a217:d9 Uacute:da a218:da Ucircumflex:db a219:db Udieresis:dc a220:dc Yacute:dd a221:dd Thorn:de a222:de
+Germandblssmall:df SSsmall:df a223:df germandbls:df a224:e0 agrave:e0 a225:e1 aacute:e1 a226:e2 acircumflex:e2 a227:e3 atilde:e3 a228:e4 adieresis:e4
+a229:e5 aring:e5 a230:e6 ae:e6 a231:e7 ccedilla:e7 a232:e8 egrave:e8 a233:e9 eacute:e9 a234:ea ecircumflex:ea a235:eb edieresis:eb a236:ec igrave:ec
+a237:ed iacute:ed a238:ee icircumflex:ee a239:ef idieresis:ef a240:f0 eth:f0 a241:f1 ntilde:f1 a242:f2 ograve:f2 a243:f3 oacute:f3 a244:f4
+ocircumflex:f4 a245:f5 otilde:f5 a246:f6 odieresis:f6 a247:f7 divide:f7 a248:f8 oslash:f8 a249:f9 ugrave:f9 a250:fa uacute:fa a251:fb ucircumflex:fb
+a252:fc udieresis:fc a253:fd yacute:fd a254:fe thorn:fe a255:ff ydieresis:ff Amacron:100 amacron:101 Abreve:102 abreve:103 Aogonek:104 aogonek:105
+Cacute:106 cacute:107 Ccircumflex:108 ccircumflex:109 Cdot:10a Cdotaccent:10a cdot:10b cdotaccent:10b Ccaron:10c ccaron:10d Dcaron:10e dcaron:10f
+Dbar:110 Dcroat:110 Dslash:110 dbar:111 dcroat:111 dmacron:111 Emacron:112 emacron:113 Ebreve:114 ebreve:115 Edot:116 Edotaccent:116 edot:117
+edotaccent:117 Eogonek:118 eogonek:119 Ecaron:11a ecaron:11b Gcircumflex:11c gcircumflex:11d Gbreve:11e gbreve:11f Gdot:120 Gdotaccent:120 gdot:121
+gdotaccent:121 Gcedilla:122 Gcommaaccent:122 gcedilla:123 gcommaaccent:123 Hcircumflex:124 hcircumflex:125 Hbar:126 hbar:127 Itilde:128 itilde:129
+Imacron:12a imacron:12b Ibreve:12c ibreve:12d Iogonek:12e iogonek:12f Idot:130 Idotaccent:130 dotlessi:131 IJ:132 ij:133 Jcircumflex:134
+jcircumflex:135 Kcedilla:136 Kcommaaccent:136 kcedilla:137 kcommaaccent:137 kgreenlandic:138 kra:138 Lacute:139 lacute:13a Lcedilla:13b
+Lcommaaccent:13b lcedilla:13c lcommaaccent:13c Lcaron:13d lcaron:13e Ldot:13f Ldotaccent:13f ldot:140 ldotaccent:140 Lslash:141 lslash:142 Nacute:143
+nacute:144 Ncedilla:145 Ncommaaccent:145 ncedilla:146 ncommaaccent:146 Ncaron:147 ncaron:148 napostrophe:149 quoterightn:149 Eng:14a eng:14b
+Omacron:14c omacron:14d Obreve:14e obreve:14f Odblacute:150 Ohungarumlaut:150 odblacute:151 ohungarumlaut:151 OE:152 oe:153 Racute:154 racute:155
+Rcedilla:156 Rcommaaccent:156 rcedilla:157 rcommaaccent:157 Rcaron:158 rcaron:159 Sacute:15a sacute:15b Scircumflex:15c scircumflex:15d Scedilla:15e
+scedilla:15f Scaron:160 scaron:161 Tcedilla:162 Tcommaaccent:162 Togonek:162 tcedilla:163 tcommaaccent:163 Tcaron:164 tcaron:165 Tbar:166 tbar:167
+Utilde:168 utilde:169 Umacron:16a umacron:16b Ubreve:16c ubreve:16d Uring:16e uring:16f Udblacute:170 Uhungarumlaut:170 udblacute:171
+uhungarumlaut:171 Uogonek:172 uogonek:173 Wcircumflex:174 wcircumflex:175 Ycircumflex:176 ycircumflex:177 Ydieresis:178 Zacute:179 zacute:17a Zdot:17b
+Zdotaccent:17b zdot:17c zdotaccent:17c Zcaron:17d zcaron:17e longs:17f slong:17f bstroke:180 Bhook:181 Btopbar:182 btopbar:183 Tonesix:184 tonesix:185
+Oopen:186 Chook:187 chook:188 Dafrican:189 Dhook:18a Dtopbar:18b dtopbar:18c deltaturned:18d Ereversed:18e Schwa:18f Eopen:190 Fhook:191 fhook:192
+florin:192 Ghook:193 Gammaafrican:194 hv:195 Iotaafrican:196 Istroke:197 Khook:198 khook:199 lbar:19a lambdastroke:19b Mturned:19c Nhookleft:19d
+nlegrightlong:19e nlongrightleg:19e Obar:19f Ocenteredtilde:19f Ohorn:1a0 ohorn:1a1 Oi:1a2 oi:1a3 Phook:1a4 phook:1a5 yr:1a6 Tonetwo:1a7 tonetwo:1a8
+Esh:1a9 eshreversedloop:1aa tpalatalhook:1ab Thook:1ac thook:1ad Tretroflexhook:1ae Uhorn:1af uhorn:1b0 Upsilonafrican:1b1 Vhook:1b2 Yhook:1b3
+yhook:1b4 Zstroke:1b5 zstroke:1b6 Ezh:1b7 Ezhreversed:1b8 ezhreversed:1b9 ezhtail:1ba twostroke:1bb Tonefive:1bc tonefive:1bd
+glottalinvertedstroke:1be wynn:1bf clickdental:1c0 clicklateral:1c1 clickalveolar:1c2 clickretroflex:1c3 DZcaron:1c4 Dzcaron:1c5 dzcaron:1c6 LJ:1c7
+Lj:1c8 lj:1c9 NJ:1ca Nj:1cb nj:1cc Acaron:1cd acaron:1ce Icaron:1cf icaron:1d0 Ocaron:1d1 ocaron:1d2 Ucaron:1d3 ucaron:1d4 Udieresismacron:1d5
+udieresismacron:1d6 Udieresisacute:1d7 udieresisacute:1d8 Udieresiscaron:1d9 udieresiscaron:1da Udieresisgrave:1db udieresisgrave:1dc eturned:1dd
+Adieresismacron:1de adieresismacron:1df Adotmacron:1e0 adotmacron:1e1 AEmacron:1e2 aemacron:1e3 Gstroke:1e4 gstroke:1e5 Gcaron:1e6 gcaron:1e7
+Kcaron:1e8 kcaron:1e9 Oogonek:1ea oogonek:1eb Oogonekmacron:1ec oogonekmacron:1ed Ezhcaron:1ee ezhcaron:1ef jcaron:1f0 DZ:1f1 Dz:1f2 dz:1f3 Gacute:1f4
+gacute:1f5 Hwair:1f6 Wynn:1f7 Ngrave:1f8 ngrave:1f9 Aringacute:1fa aringacute:1fb AEacute:1fc aeacute:1fd Oslashacute:1fe Ostrokeacute:1fe
+oslashacute:1ff ostrokeacute:1ff Adblgrave:200 Agravedbl:200 adblgrave:201 agravedbl:201 Ainvertedbreve:202 ainvertedbreve:203 Edblgrave:204
+Egravedbl:204 edblgrave:205 egravedbl:205 Einvertedbreve:206 einvertedbreve:207 Idblgrave:208 Igravedbl:208 idblgrave:209 igravedbl:209
+Iinvertedbreve:20a iinvertedbreve:20b Odblgrave:20c Ogravedbl:20c odblgrave:20d ogravedbl:20d Oinvertedbreve:20e oinvertedbreve:20f Rdblgrave:210
+Rgravedbl:210 rdblgrave:211 rgravedbl:211 Rinvertedbreve:212 rinvertedbreve:213 Udblgrave:214 Ugravedbl:214 udblgrave:215 ugravedbl:215
+Uinvertedbreve:216 uinvertedbreve:217 Scommaaccent:218 scommaaccent:219 Yogh:21c yogh:21d Hcaron:21e hcaron:21f Nlongrightleg:220 dcurl:221 Ou:222
+ou:223 Zhook:224 zhook:225 Adot:226 adot:227 Ecedilla:228 ecedilla:229 Odieresismacron:22a odieresismacron:22b Otildemacron:22c otildemacron:22d
+Odot:22e odot:22f Odotmacron:230 odotmacron:231 Ymacron:232 ymacron:233 lcurl:234 ncurl:235 tcurl:236 dbdigraph:238 qpdigraph:239 Astroke:23a
+Cstroke:23b cstroke:23c Lbar:23d Twithdiagonalstroke:23e sswashtail:23f zswashtail:240 Glottalstop:241 Bstroke:243 Ubar:244 Vturned:245 Estroke:246
+estroke:247 Jstroke:248 jstroke:249 Qsmallhooktail:24a qhooktail:24b Rstroke:24c rstroke:24d Ystroke:24e ystroke:24f Heta:370 heta:371
+Sampiarchaic:372 sampiarchaic:373 numeralsign:374 numeralsigngreek:374 lownumeralsign:375 numeralsignlowergreek:375 Digammapamphylian:376
+digammapamphylian:377 iotasub:37a ypogegrammeni:37a sigmalunatereversedsymbol:37b sigmalunatedottedsymbol:37c sigmalunatedottedreversedsymbol:37d
+questiongreek:37e Yot:37f tonos:384 dialytikatonos:385 dieresistonos:385 Alphatonos:386 anoteleia:387 Epsilontonos:388 Etatonos:389 Iotatonos:38a
+Omicrontonos:38c Upsilontonos:38e Omegatonos:38f iotadieresistonos:390 Alpha:391 Beta:392 Gamma:393 Deltagreek:394 Epsilon:395 Zeta:396 Eta:397
+Theta:398 Iota:399 Kappa:39a Lambda:39b Mu:39c Nu:39d Xi:39e Omicron:39f Pi:3a0 Rho:3a1 Sigma:3a3 Tau:3a4 Upsilon:3a5 Phi:3a6 Chi:3a7 Psi:3a8
+Omegagreek:3a9 Iotadieresis:3aa Upsilondieresis:3ab alphatonos:3ac epsilontonos:3ad etatonos:3ae iotatonos:3af upsilondieresistonos:3b0 alpha:3b1
+beta:3b2 gamma:3b3 delta:3b4 epsilon:3b5 zeta:3b6 eta:3b7 theta:3b8 iota:3b9 kappa:3ba lambda:3bb mugreek:3bc nu:3bd xi:3be omicron:3bf pi:3c0 rho:3c1
+finalsigma:3c2 sigma1:3c2 sigmafinal:3c2 sigma:3c3 tau:3c4 upsilon:3c5 phi:3c6 chi:3c7 psi:3c8 omega:3c9 iotadieresis:3ca upsilondieresis:3cb
+omicrontonos:3cc upsilontonos:3cd omegatonos:3ce Kaisymbol:3cf betasymbol:3d0 betasymbolgreek:3d0 theta.math:3d1 theta1:3d1 thetasymbolgreek:3d1
+Upsilon1:3d2 Upsilonhooksymbol:3d2 Upsilonacutehooksymbol:3d3 Upsilonacutehooksymbolgreek:3d3 Upsilonadieresishooksymbol:3d4
+Upsilondieresishooksymbolgreek:3d4 phi.math:3d5 phi1:3d5 phisymbolgreek:3d5 omega1:3d6 pi.math:3d6 pi1:3d6 pisymbolgreek:3d6 kaisymbol:3d7
+Koppaarchaic:3d8 koppaarchaic:3d9 Stigma:3da Stigmagreek:3da stigma:3db Digamma:3dc Digammagreek:3dc digamma:3dd Koppa:3de Koppagreek:3de koppa:3df
+Sampi:3e0 Sampigreek:3e0 sampi:3e1 Sheicoptic:3e2 sheicoptic:3e3 Feicoptic:3e4 feicoptic:3e5 Kheicoptic:3e6 kheicoptic:3e7 Horicoptic:3e8
+horicoptic:3e9 Gangiacoptic:3ea gangiacoptic:3eb Shimacoptic:3ec shimacoptic:3ed Deicoptic:3ee deicoptic:3ef kappa.math:3f0 kappasymbolgreek:3f0
+rho1:3f1 rhosymbol:3f1 rhosymbolgreek:3f1 sigmalunatesymbol:3f2 sigmalunatesymbolgreek:3f2 yot:3f3 yotgreek:3f3 Thetasymbol:3f4 epsilon1:3f5
+epsilonlunatesymbol:3f5 epsiloninv:3f6 epsilonreversedlunatesymbol:3f6 Sho:3f7 sho:3f8 Sigmalunatesymbol:3f9 San:3fa san:3fb rhostrokesymbol:3fc
+Sigmareversedlunatesymbol:3fd Sigmalunatesymboldotted:3fe Reverseddottedsigmalunatesymbol:3ff Iegravecyr:400 Iocyr:401 Iocyrillic:401 afii10023:401
+Djecyr:402 Djecyrillic:402 afii10051:402 Gjecyr:403 Gjecyrillic:403 afii10052:403 Ecyrillic:404 Eukrcyr:404 afii10053:404 Dzecyr:405 Dzecyrillic:405
+afii10054:405 Icyrillic:406 Iukrcyr:406 afii10055:406 Yicyrillic:407 Yukrcyr:407 afii10056:407 Jecyr:408 Jecyrillic:408 afii10057:408 Ljecyr:409
+Ljecyrillic:409 afii10058:409 Njecyr:40a Njecyrillic:40a afii10059:40a Tshecyr:40b Tshecyrillic:40b afii10060:40b Kjecyr:40c Kjecyrillic:40c
+afii10061:40c Igravecyr:40d Ushortcyr:40e Ushortcyrillic:40e afii10062:40e Dzhecyr:40f Dzhecyrillic:40f afii10145:40f Acyr:410 Acyrillic:410
+afii10017:410 Becyr:411 Becyrillic:411 afii10018:411 Vecyr:412 Vecyrillic:412 afii10019:412 Gecyr:413 Gecyrillic:413 afii10020:413 Decyr:414
+Decyrillic:414 afii10021:414 Iecyr:415 Iecyrillic:415 afii10022:415 Zhecyr:416 Zhecyrillic:416 afii10024:416 Zecyr:417 Zecyrillic:417 afii10025:417
+Icyr:418 Iicyrillic:418 afii10026:418 Iishortcyrillic:419 Ishortcyr:419 afii10027:419 Kacyr:41a Kacyrillic:41a afii10028:41a Elcyr:41b Elcyrillic:41b
+afii10029:41b Emcyr:41c Emcyrillic:41c afii10030:41c Encyr:41d Encyrillic:41d afii10031:41d Ocyr:41e Ocyrillic:41e afii10032:41e Pecyr:41f
+Pecyrillic:41f afii10033:41f Ercyr:420 Ercyrillic:420 afii10034:420 Escyr:421 Escyrillic:421 afii10035:421 Tecyr:422 Tecyrillic:422 afii10036:422
+Ucyr:423 Ucyrillic:423 afii10037:423 Efcyr:424 Efcyrillic:424 afii10038:424 Hacyr:425 Khacyrillic:425 afii10039:425 Tsecyr:426 Tsecyrillic:426
+afii10040:426 Checyr:427 Checyrillic:427 afii10041:427 Shacyr:428 Shacyrillic:428 afii10042:428 Shchacyr:429 Shchacyrillic:429 afii10043:429
+Hardcyr:42a Hardsigncyrillic:42a afii10044:42a Yericyrillic:42b Ylongcyr:42b afii10045:42b Softcyr:42c Softsigncyrillic:42c afii10046:42c
+Ereversedcyr:42d Ereversedcyrillic:42d afii10047:42d IUcyrillic:42e Yucyr:42e afii10048:42e IAcyrillic:42f Yacyr:42f afii10049:42f acyr:430
+acyrillic:430 afii10065:430 afii10066:431 becyr:431 becyrillic:431 afii10067:432 vecyr:432 vecyrillic:432 afii10068:433 gecyr:433 gecyrillic:433
+afii10069:434 decyr:434 decyrillic:434 afii10070:435 iecyr:435 iecyrillic:435 afii10072:436 zhecyr:436 zhecyrillic:436 afii10073:437 zecyr:437
+zecyrillic:437 afii10074:438 icyr:438 iicyrillic:438 afii10075:439 iishortcyrillic:439 ishortcyr:439 afii10076:43a kacyr:43a kacyrillic:43a
+afii10077:43b elcyr:43b elcyrillic:43b afii10078:43c emcyr:43c emcyrillic:43c afii10079:43d encyr:43d encyrillic:43d afii10080:43e ocyr:43e
+ocyrillic:43e afii10081:43f pecyr:43f pecyrillic:43f afii10082:440 ercyr:440 ercyrillic:440 afii10083:441 escyr:441 escyrillic:441 afii10084:442
+tecyr:442 tecyrillic:442 afii10085:443 ucyr:443 ucyrillic:443 afii10086:444 efcyr:444 efcyrillic:444 afii10087:445 hacyr:445 khacyrillic:445
+afii10088:446 tsecyr:446 tsecyrillic:446 afii10089:447 checyr:447 checyrillic:447 afii10090:448 shacyr:448 shacyrillic:448 afii10091:449 shchacyr:449
+shchacyrillic:449 afii10092:44a hardcyr:44a hardsigncyrillic:44a afii10093:44b yericyrillic:44b ylongcyr:44b afii10094:44c softcyr:44c
+softsigncyrillic:44c afii10095:44d ereversedcyr:44d ereversedcyrillic:44d afii10096:44e iucyrillic:44e yucyr:44e afii10097:44f iacyrillic:44f
+yacyr:44f iegravecyr:450 afii10071:451 iocyr:451 iocyrillic:451 afii10099:452 djecyr:452 djecyrillic:452 afii10100:453 gjecyr:453 gjecyrillic:453
+afii10101:454 ecyrillic:454 eukrcyr:454 afii10102:455 dzecyr:455 dzecyrillic:455 afii10103:456 icyrillic:456 iukrcyr:456 afii10104:457 yicyrillic:457
+yukrcyr:457 afii10105:458 jecyr:458 jecyrillic:458 afii10106:459 ljecyr:459 ljecyrillic:459 afii10107:45a njecyr:45a njecyrillic:45a afii10108:45b
+tshecyr:45b tshecyrillic:45b afii10109:45c kjecyr:45c kjecyrillic:45c igravecyr:45d afii10110:45e ushortcyr:45e ushortcyrillic:45e afii10193:45f
+dzhecyr:45f dzhecyrillic:45f Omegacyr:460 Omegacyrillic:460 omegacyr:461 omegacyrillic:461 Yatcyr:462 Yatcyrillic:462 afii10146:462 afii10194:463
+yatcyr:463 yatcyrillic:463 Eiotifiedcyr:464 Eiotifiedcyrillic:464 eiotifiedcyr:465 eiotifiedcyrillic:465 Yuslittlecyr:466 Yuslittlecyrillic:466
+yuslittlecyr:467 yuslittlecyrillic:467 Yuslittleiotifiedcyr:468 Yuslittleiotifiedcyrillic:468 yuslittleiotifiedcyr:469 yuslittleiotifiedcyrillic:469
+Yusbigcyr:46a Yusbigcyrillic:46a yusbigcyr:46b yusbigcyrillic:46b Yusbigiotifiedcyr:46c Yusbigiotifiedcyrillic:46c yusbigiotifiedcyr:46d
+yusbigiotifiedcyrillic:46d Ksicyr:46e Ksicyrillic:46e ksicyr:46f ksicyrillic:46f Psicyr:470 Psicyrillic:470 psicyr:471 psicyrillic:471 Fitacyr:472
+Fitacyrillic:472 afii10147:472 afii10195:473 fitacyr:473 fitacyrillic:473 Izhitsacyr:474 Izhitsacyrillic:474 afii10148:474 afii10196:475
+izhitsacyr:475 izhitsacyrillic:475 Izhitsadblgravecyrillic:476 Izhitsagravedblcyr:476 izhitsadblgravecyrillic:477 izhitsagravedblcyr:477 Ukcyr:478
+Ukcyrillic:478 ukcyr:479 ukcyrillic:479 Omegaroundcyr:47a Omegaroundcyrillic:47a omegaroundcyr:47b omegaroundcyrillic:47b Omegatitlocyr:47c
+Omegatitlocyrillic:47c omegatitlocyr:47d omegatitlocyrillic:47d Otcyr:47e Otcyrillic:47e otcyr:47f otcyrillic:47f Koppacyr:480 Koppacyrillic:480
+koppacyr:481 koppacyrillic:481 thousandcyrillic:482 thousandscyr:482 titlocmbcyr:483 titlocyrilliccmb:483 palatalizationcyrilliccmb:484
+palatcmbcyr:484 dasiacmbcyr:485 dasiapneumatacyrilliccmb:485 psilicmbcyr:486 psilipneumatacyrilliccmb:486 pokrytiecmbcyr:487
+hundredthousandscmbcyr:488 millionscmbcyr:489 Ishortsharptailcyr:48a ishortsharptailcyr:48b Semisoftcyr:48c semisoftcyr:48d Ertickcyr:48e
+ertickcyr:48f Geupcyr:490 Gheupturncyrillic:490 afii10050:490 afii10098:491 geupcyr:491 gheupturncyrillic:491 Gestrokecyr:492 Ghestrokecyrillic:492
+gestrokecyr:493 ghestrokecyrillic:493 Gehookcyr:494 Ghemiddlehookcyrillic:494 gehookcyr:495 ghemiddlehookcyrillic:495 Zhedescendercyrillic:496
+Zhetailcyr:496 zhedescendercyrillic:497 zhetailcyr:497 Zedescendercyrillic:498 Zetailcyr:498 zedescendercyrillic:499 zetailcyr:499
+Kadescendercyrillic:49a Katailcyr:49a kadescendercyrillic:49b katailcyr:49b Kaverticalstrokecyr:49c Kaverticalstrokecyrillic:49c
+kaverticalstrokecyr:49d kaverticalstrokecyrillic:49d Kastrokecyr:49e Kastrokecyrillic:49e kastrokecyr:49f kastrokecyrillic:49f Kabashkcyr:4a0
+Kabashkircyrillic:4a0 kabashkcyr:4a1 kabashkircyrillic:4a1 Endescendercyrillic:4a2 Entailcyr:4a2 endescendercyrillic:4a3 entailcyr:4a3 Engecyr:4a4
+Enghecyrillic:4a4 engecyr:4a5 enghecyrillic:4a5 Pehookcyr:4a6 Pemiddlehookcyrillic:4a6 pehookcyr:4a7 pemiddlehookcyrillic:4a7 Haabkhasiancyrillic:4a8
+Haabkhcyr:4a8 haabkhasiancyrillic:4a9 haabkhcyr:4a9 Esdescendercyrillic:4aa Estailcyr:4aa esdescendercyrillic:4ab estailcyr:4ab
+Tedescendercyrillic:4ac Tetailcyr:4ac tedescendercyrillic:4ad tetailcyr:4ad Ustraightcyr:4ae Ustraightcyrillic:4ae ustraightcyr:4af
+ustraightcyrillic:4af Ustraightstrokecyr:4b0 Ustraightstrokecyrillic:4b0 ustraightstrokecyr:4b1 ustraightstrokecyrillic:4b1 Hadescendercyrillic:4b2
+Xatailcyr:4b2 hadescendercyrillic:4b3 xatailcyr:4b3 Tetsecyr:4b4 Tetsecyrillic:4b4 tetsecyr:4b5 tetsecyrillic:4b5 Chedescendercyrillic:4b6
+Chetailcyr:4b6 chedescendercyrillic:4b7 chetailcyr:4b7 Chevertcyr:4b8 Cheverticalstrokecyrillic:4b8 chevertcyr:4b9 cheverticalstrokecyrillic:4b9
+Shhacyr:4ba Shhacyrillic:4ba shhacyr:4bb shhacyrillic:4bb Cheabkhasiancyrillic:4bc Cheabkhcyr:4bc cheabkhasiancyrillic:4bd cheabkhcyr:4bd
+Cheabkhtailcyr:4be Chedescenderabkhasiancyrillic:4be cheabkhtailcyr:4bf chedescenderabkhasiancyrillic:4bf Palochkacyr:4c0 palochkacyrillic:4c0
+Zhebrevecyr:4c1 Zhebrevecyrillic:4c1 zhebrevecyr:4c2 zhebrevecyrillic:4c2 Kahookcyr:4c3 Kahookcyrillic:4c3 kahookcyr:4c4 kahookcyrillic:4c4
+Elsharptailcyr:4c5 elsharptailcyr:4c6 Enhookcyr:4c7 Enhookcyrillic:4c7 enhookcyr:4c8 enhookcyrillic:4c8 Ensharptailcyr:4c9 ensharptailcyr:4ca
+Chekhakascyr:4cb Chekhakassiancyrillic:4cb chekhakascyr:4cc chekhakassiancyrillic:4cc Emsharptailcyr:4cd emsharptailcyr:4ce palochkacyr:4cf
+Abrevecyr:4d0 Abrevecyrillic:4d0 abrevecyr:4d1 abrevecyrillic:4d1 Adieresiscyr:4d2 Adieresiscyrillic:4d2 adieresiscyr:4d3 adieresiscyrillic:4d3
+Aiecyr:4d4 Aiecyrillic:4d4 aiecyr:4d5 aiecyrillic:4d5 Iebrevecyr:4d6 Iebrevecyrillic:4d6 iebrevecyr:4d7 iebrevecyrillic:4d7 Schwacyr:4d8
+Schwacyrillic:4d8 afii10846:4d9 schwacyr:4d9 schwacyrillic:4d9 Schwadieresiscyr:4da Schwadieresiscyrillic:4da schwadieresiscyr:4db
+schwadieresiscyrillic:4db Zhedieresiscyr:4dc Zhedieresiscyrillic:4dc zhedieresiscyr:4dd zhedieresiscyrillic:4dd Zedieresiscyr:4de
+Zedieresiscyrillic:4de zedieresiscyr:4df zedieresiscyrillic:4df Dzeabkhasiancyrillic:4e0 Dzeabkhcyr:4e0 dzeabkhasiancyrillic:4e1 dzeabkhcyr:4e1
+Imacroncyr:4e2 Imacroncyrillic:4e2 imacroncyr:4e3 imacroncyrillic:4e3 Idieresiscyr:4e4 Idieresiscyrillic:4e4 idieresiscyr:4e5 idieresiscyrillic:4e5
+Odieresiscyr:4e6 Odieresiscyrillic:4e6 odieresiscyr:4e7 odieresiscyrillic:4e7 Obarcyr:4e8 Obarredcyrillic:4e8 obarcyr:4e9 obarredcyrillic:4e9
+Obardieresiscyr:4ea Obarreddieresiscyrillic:4ea obardieresiscyr:4eb obarreddieresiscyrillic:4eb Ereverseddieresiscyr:4ec ereverseddieresiscyr:4ed
+Umacroncyr:4ee Umacroncyrillic:4ee umacroncyr:4ef umacroncyrillic:4ef Udieresiscyr:4f0 Udieresiscyrillic:4f0 udieresiscyr:4f1 udieresiscyrillic:4f1
+Uacutedblcyr:4f2 Uhungarumlautcyrillic:4f2 uacutedblcyr:4f3 uhungarumlautcyrillic:4f3 Chedieresiscyr:4f4 Chedieresiscyrillic:4f4 chedieresiscyr:4f5
+chedieresiscyrillic:4f5 Getailcyr:4f6 getailcyr:4f7 Yerudieresiscyrillic:4f8 Ylongdieresiscyr:4f8 yerudieresiscyrillic:4f9 ylongdieresiscyr:4f9
+Gehookstrokecyr:4fa gehookstrokecyr:4fb Hahookcyr:4fc hahookcyr:4fd Hastrokecyr:4fe hastrokecyr:4ff Dekomicyr:500 dekomicyr:501 Djekomicyr:502
+djekomicyr:503 Zjekomicyr:504 zjekomicyr:505 Dzjekomicyr:506 dzjekomicyr:507 Ljekomicyr:508 ljekomicyr:509 Njekomicyr:50a njekomicyr:50b
+Sjekomicyr:50c sjekomicyr:50d Tjekomicyr:50e tjekomicyr:50f Reversedzecyr:510 reversedzecyr:511 Elhookcyr:512 elhookcyr:513 Lhacyr:514 lhacyr:515
+Rhacyr:516 rhacyr:517 Yaecyr:518 yaecyr:519 Qacyr:51a qacyr:51b Wecyr:51c wecyr:51d Kaaleutcyr:51e kaaleutcyr:51f Elmiddlehookcyr:520
+elmiddlehookcyr:521 Enmiddlehookcyr:522 enmiddlehookcyr:523 Petailcyr:524 petailcyr:525 Shhatailcyr:526 shhatailcyr:527 Enhookleftcyr:528
+enhookleftcyr:529 Dzzhecyr:52a dzzhecyr:52b Dchecyr:52c dchecyr:52d Eltailcyr:52e eltailcyr:52f enquad:2000 emquad:2001 enspace:2002 emspace:2003
+threeperemspace:2004 fourperemspace:2005 sixperemspace:2006 figurespace:2007 punctuationspace:2008 thinspace:2009 hairspace:200a cwm:200b
+zerowidthspace:200b afii61664:200c zerowidthnonjoiner:200c afii301:200d afii299:200e lefttorightmark:200e afii300:200f righttoleftmark:200f
+hyphentwo:2010 nonbreakinghyphen:2011 figuredash:2012 endash:2013 rangedash:2013 emdash:2014 punctdash:2014 afii00208:2015 horizontalbar:2015
+bardbl:2016 dblverticalbar:2016 verticalbardbl:2016 vextenddouble:2016 dbllowline:2017 underscoredbl:2017 quoteleft:2018 quoteright:2019
+quotesinglbase:201a quoteleftreversed:201b quotereversed:201b quotedblleft:201c quotedblright:201d quotedblbase:201e quotedblreversed:201f dagger:2020
+daggerdbl:2021 bullet:2022 triangularbullet:2023 onedotenleader:2024 twodotenleader:2025 twodotleader:2025 ellipsis:2026 hyphenationpoint:2027
+lineseparator:2028 paragraphseparator:2029 lefttorightembed:202a righttoleftembed:202b afii61573:202c popdirectionalformatting:202c afii61574:202d
+lefttorightoverride:202d afii61575:202e righttoleftoverride:202e narrownobreakspace:202f perthousand:2030 pertenthousandsign:2031 minute:2032
+prime:2032 second:2033 millisecond:2034 minutereversed:2035 primereverse:2035 primereversed:2035 secondreversed:2036 millisecondreversed:2037
+caret:2038 guilsinglleft:2039 guilsinglright:203a referencemark:203b exclamdbl:203c interrobang:203d overline:203e undertie:203f charactertie:2040
+tie:2040 caretinsertionpoint:2041 asterism:2042 hyphenbullet:2043 fraction:2044 negationslash:2044 bracketleftsquarequill:2045
+bracketrightsquarequill:2046 questiondbl:2047 questionexclamationmark:2048 exclamationquestion:2049 tironiansignet:204a pilcrowsignreversed:204b
+blackwardsbulletleft:204c blackwardsbulletright:204d lowasterisk:204e semicolonreversed:204f closeup:2050 twoasterisksalignedvertically:2051
+commercialminussign:2052 swungdash:2053 invertedundertie:2054 flowerpunctuationmark:2055 threedotpunctuation:2056 quadrupleminute:2057
+fourdotpunctuation:2058 fivedotpunctuation:2059 twodotpunctuation:205a fourdotmark:205b dottedcross:205c tricolon:205d verticalfourdots:205e
+mediummathematicalspace:205f wordjoiner:2060 functionapplication:2061 invisibletimes:2062 invisibleseparator:2063 invisibleplus:2064
+lefttorightisolate:2066 righttoleftisolate:2067 firststrongisolate:2068 popdirectionalisolate:2069 inhibitsymmetricswapping:206a
+activatesymmetricswapping:206b inhibitarabicformshaping:206c activatearabicformshaping:206d nationaldigitshapes:206e nominaldigitshapes:206f
+zero.superior:2070 zerosuperior:2070 i.superior:2071 four.superior:2074 foursuperior:2074 five.superior:2075 fivesuperior:2075 six.superior:2076
+sixsuperior:2076 seven.superior:2077 sevensuperior:2077 eight.superior:2078 eightsuperior:2078 nine.superior:2079 ninesuperior:2079 plus.superior:207a
+plussuperior:207a minus.superior:207b equal.superior:207c equalsuperior:207c parenleft.superior:207d parenleftsuperior:207d parenright.superior:207e
+parenrightsuperior:207e n.superior:207f nsuperior:207f zero.inferior:2080 zeroinferior:2080 one.inferior:2081 oneinferior:2081 two.inferior:2082
+twoinferior:2082 three.inferior:2083 threeinferior:2083 four.inferior:2084 fourinferior:2084 five.inferior:2085 fiveinferior:2085 six.inferior:2086
+sixinferior:2086 seven.inferior:2087 seveninferior:2087 eight.inferior:2088 eightinferior:2088 nine.inferior:2089 nineinferior:2089 plus.inferior:208a
+minus.inferior:208b equal.inferior:208c parenleft.inferior:208d parenleftinferior:208d parenright.inferior:208e parenrightinferior:208e
+a.inferior:2090 e.inferior:2091 o.inferior:2092 x.inferior:2093 schwa.inferior:2094 h.inferior:2095 k.inferior:2096 l.inferior:2097 m.inferior:2098
+n.inferior:2099 p.inferior:209a s.inferior:209b t.inferior:209c euroarchaic:20a0 colonmonetary:20a1 colonsign:20a1 cruzeiro:20a2 franc:20a3
+afii08941:20a4 lira:20a4 mill:20a5 naira:20a6 peseta:20a7 rupee:20a8 won:20a9 afii57636:20aa newsheqel:20aa newsheqelsign:20aa sheqel:20aa
+sheqelhebrew:20aa dong:20ab Euro:20ac euro:20ac kip:20ad tugrik:20ae drachma:20af germanpenny:20b0 peso:20b1 guarani:20b2 austral:20b3 hryvnia:20b4
+cedi:20b5 livretournois:20b6 spesmilo:20b7 tenge:20b8 indianrupee:20b9 turkishlira:20ba nordicmark:20bb manat:20bc ruble:20bd lari:20be bitcoin:20bf
+som:20c0 leftHarpoonAbovecmb:20d0 rightHarpoonAbovecmb:20d1 longVerticalLineOverlaycmb:20d2 shortVerticalLineOverlaycmb:20d3
+anticlockwiseArrowAbovecmb:20d4 clockwiseArrowAbovecmb:20d5 leftArrowAbovecmb:20d6 rightArrowAbovecmb:20d7 vector:20d7 ringOverlaycmb:20d8
+clockwiseRingOverlaycmb:20d9 anticlockwiseRingOverlaycmb:20da threeDotsAbovecmb:20db fourDotsAbovecmb:20dc enclosingCirclecmb:20dd
+enclosingSquarecmb:20de enclosingDiamondcmb:20df enclosingCircleBackslashcmb:20e0 leftRightArrowAbovecmb:20e1 enclosingScreencmb:20e2
+enclosingKeycapcmb:20e3 enclosingUpwardPointingTrianglecmb:20e4 reverseSolidusOverlaycmb:20e5 doubleVerticalOverlaystrokecmb:20e6
+annuitySymbolcmb:20e7 tripleUnderdotcmb:20e8 wideBridgeAbovecmb:20e9 leftwardsArrowOverlaycmb:20ea longDoubleSolidusOverlaycmb:20eb
+rightwardsHarpoonBDownwardsbarcmb:20ec leftwardsHarpoonBDownwardsbarcmb:20ed leftArrowBelowcmb:20ee rightArrowBelowcmb:20ef asteriskAbovecmb:20f0
+accountof:2100 addressedsubject:2101 Cdblstruck:2102 centigrade:2103 degreecelsius:2103 centreline:2104 afii61248:2105 careof:2105 cadauna:2106
+euler:2107 scruple:2108 degreefahrenheit:2109 fahrenheit:2109 Hscript:210b Hfraktur:210c Hdblstruck:210d planck:210e planckover2pi:210f
+planckover2pi1:210f plancktwopi:210f Iscript:2110 Ifractur:2111 Ifraktur:2111 Lscript:2112 afii61289:2113 ell:2113 litre:2113 lsquare:2113 lbbar:2114
+Ndblstruck:2115 afii61352:2116 numero:2116 soundcopyright:2117 weierstrass:2118 Pdblstruck:2119 Qdblstruck:211a Rscript:211b Rfractur:211c
+Rfraktur:211c Rdblstruck:211d prescription:211e response:211f servicemark:2120 telephone:2121 trademark:2122 versicle:2123 Zdblstruck:2124 ounce:2125
+Ohm:2126 Omega:2126 ohm:2126 Omegainv:2127 ohminverted:2127 Zfraktur:2128 iotaturned:2129 kelvin:212a angstrom:212b Bscript:212c Cfraktur:212d
+estimated:212e escript:212f Escript:2130 Fscript:2131 Finv:2132 Fturned:2132 Mscript:2133 oscript:2134 aleph:2135 beth:2136 daleth:2138
+information:2139 Qrotated:213a facsimile:213b pidblstruck:213c gammadblstruck:213d Gammadblstruck:213e Pidblstruck:213f summationdblstruck:2140
+Gmir:2141 Gturnedsans:2141 Lturnedsans:2142 Lreversedsans:2143 Yturnedsans:2144 Ddblstruckitalic:2145 ddblstruckitalic:2146 edblstruckitalic:2147
+idblstruckitalic:2148 jdblstruckitalic:2149 propertyline:214a ampersandturned:214b per:214c aktieselskab:214d fturned:214e forsamaritan:214f
+oneseventh:2150 oneninth:2151 onetenth:2152 onethird:2153 twothirds:2154 onefifth:2155 twofifths:2156 threefifths:2157 fourfifths:2158 onesixth:2159
+fivesixths:215a oneeighth:215b threeeighths:215c fiveeighths:215d seveneighths:215e onefraction:215f Oneroman:2160 one.roman:2160 Tworoman:2161
+two.roman:2161 Threeroman:2162 three.roman:2162 Fourroman:2163 four.roman:2163 Fiveroman:2164 five.roman:2164 Sixroman:2165 six.roman:2165
+Sevenroman:2166 seven.roman:2166 Eightroman:2167 eight.roman:2167 Nineroman:2168 nine.roman:2168 Tenroman:2169 ten.roman:2169 Elevenroman:216a
+eleven.roman:216a Twelveroman:216b twelve.roman:216b fifty.roman:216c onehundred.roman:216d fivehundred.roman:216e onethousand.roman:216f
+one.romansmall:2170 oneroman:2170 two.romansmall:2171 tworoman:2171 three.romansmall:2172 threeroman:2172 four.romansmall:2173 fourroman:2173
+five.romansmall:2174 fiveroman:2174 six.romansmall:2175 sixroman:2175 seven.romansmall:2176 sevenroman:2176 eight.romansmall:2177 eightroman:2177
+nine.romansmall:2178 nineroman:2178 ten.romansmall:2179 tenroman:2179 eleven.romansmall:217a elevenroman:217a twelve.romansmall:217b twelveroman:217b
+fifty.romansmall:217c onehundred.romansmall:217d fivehundred.romansmall:217e onethousand.romansmall:217f onethousandcd.roman:2180
+fivethousand.roman:2181 tenthousand.roman:2182 reversedonehundred.roman:2183 creversed:2184 sixlateform.roman:2185 fiftyearlyform.roman:2186
+fiftythousand.roman:2187 onehundredthousand.roman:2188 zerothirds:2189 turneddigittwo:218a turneddigitthree:218b arrowleft:2190 arrowtp:2191
+arrowup:2191 arrowuptp:2191 arrowright:2192 arrowbt:2193 arrowdown:2193 arrowdownbt:2193 arrowboth:2194 arrowleftright:2194 arrowbothv:2195
+arrowupdn:2195 arrowupdown:2195 arrowNW:2196 arrownorthwest:2196 arrowupleft:2196 arrowNE:2197 arrownortheast:2197 arrowupright:2197 arrowSE:2198
+arrowdownright:2198 arrowsoutheast:2198 arrowSW:2199 arrowdownleft:2199 arrowsouthwest:2199 arrowleftstroke:219a notarrowleft:219a
+arrowrightstroke:219b notarrowright:219b arrowleftwave:219c arrowrightwave:219d squiggleright:219d arrowlefttwoheaded:219e dblarrowheadleft:219e
+arrowuptwoheaded:219f arrowrighttwoheaded:21a0 dblarrowheadright:21a0 arrowdowntwoheaded:21a1 arrowlefttail:21a2 arrowtailleft:21a2
+arrowrighttail:21a3 arrowtailright:21a3 arrowleftfrombar:21a4 arrowupfrombar:21a5 arrowrightfrombar:21a6 mapsto:21a6 arrowdownfrombar:21a7
+arrowupdnbse:21a8 arrowupdownbase:21a8 arrowupdownwithbase:21a8 arrowhookright:21a9 arrowlefthook:21a9 arrowhookleft:21aa arrowrighthook:21aa
+arrowleftloop:21ab curlyleft:21ab arrowrightloop:21ac curlyright:21ac arrowleftrightwave:21ad squiggleleftright:21ad arrowleftrightstroke:21ae
+notarrowboth:21ae arrowdownzigzag:21af arrowleftuptip:21b0 arrowrightuptip:21b1 arrowleftdowntip:21b2 arrowrightdowntip:21b3 arrowrightdowncorner:21b4
+arrowleftdowncorner:21b5 carriagereturn:21b5 archleftdown:21b6 arrowanticlockwisesemicircle:21b6 archrightdown:21b7 arrowclockwisesemicircle:21b7
+arrowlongNWtobar:21b8 arrowleftoverrighttobar:21b9 arrowanticlockwiseopencircle:21ba arrowclockwiseopencircle:21bb arrowlefttophalf:21bc
+harpoonleftbarbup:21bc arrowleftbothalf:21bd harpoonleftbarbdown:21bd harpoonupbarbright:21be harpoonupright:21be harpoonupbarbleft:21bf
+harpoonupleft:21bf arrowrighttophalf:21c0 harpoonrightbarbup:21c0 arrowrightbothalf:21c1 harpoonrightbarbdown:21c1 harpoondownbarbright:21c2
+harpoondownright:21c2 harpoondownbarbleft:21c3 harpoondownleft:21c3 arrowparrrightleft:21c4 arrowrightoverleft:21c4 rightarrowoverleftarrow:21c4
+arrowupleftofdown:21c5 uparrowleftofdownarrow:21c5 arrowleftoverright:21c6 arrowparrleftright:21c6 leftarrowoverrightarrow:21c6 arrowspairedleft:21c7
+arrowspairedup:21c8 arrowspairedright:21c9 arrowspaireddown:21ca dblarrowdwn:21ca harpoonleftright:21cb leftharpoonoverrightharpoon:21cb
+harpoonrightleft:21cc rightharpoonoverleftharpoon:21cc arrowleftdblstroke:21cd dblarrowleftstroke:21cd notdblarrowleft:21cd
+dblarrowleftrightstroke:21ce notdblarrowboth:21ce arrowrightdblstroke:21cf dblarrowrightstroke:21cf notdblarrowright:21cf arrowdblleft:21d0
+arrowleftdbl:21d0 arrowdbltp:21d1 arrowdblup:21d1 arrowdbluptop:21d1 dblarrowup:21d1 arrowdblright:21d2 dblarrowright:21d2 arrowdblbt:21d3
+arrowdbldown:21d3 arrowdbldownbt:21d3 dblarrowdown:21d3 arrowdblboth:21d4 dblarrowleft:21d4 dblarrowleftright:21d4 arrowdblbothv:21d5
+dblarrowupdown:21d5 dblarrowNW:21d6 dblarrowNE:21d7 dblarrowSE:21d8 dblarrowSW:21d9 arrowtripleleft:21da triplearrowleft:21da arrowtripleright:21db
+triplearrowright:21db arrowleftsquiggle:21dc arrowrightsquiggle:21dd dblstrokearrowup:21de pageup:21de dblstrokearrowdown:21df pagedown:21df
+arrowdashleft:21e0 arrowleftdashed:21e0 arrowdashup:21e1 arrowupdashed:21e1 arrowdashright:21e2 arrowrightdashed:21e2 arrowdashdown:21e3
+arrowdowndashed:21e3 arrowlefttobar:21e4 arrowtableft:21e4 arrowrighttobar:21e5 arrowtabright:21e5 arrowleftwhite:21e6 whitearrowleft:21e6
+arrowupwhite:21e7 whitearrowup:21e7 arrowrightwhite:21e8 whitearrowright:21e8 arrowdownwhite:21e9 whitearrowdown:21e9 capslock:21ea
+whitearrowupfrombar:21ea whitearrowonpedestalup:21eb horizontalbarwhitearrowonpedestalup:21ec verticalbarwhitearrowonpedestalup:21ed
+whitedblarrowup:21ee whitedblarrowonpedestalup:21ef whitearrowfromwallright:21f0 tocornerarrowNW:21f1 tocornerarrowSE:21f2 whitearrowupdown:21f3
+arrowrightsmallcircle:21f4 downwarrowleftofuparrow:21f5 threerightarrows:21f6 verticalstrokearrowleft:21f7 verticalstrokearrowright:21f8
+verticalstrokearrowleftright:21f9 verticalsdbltrokearrowleft:21fa verticalsdbltrokearrowright:21fb verticalsdbltrokearrowleftright:21fc
+openheadarrowleft:21fd openheadarrowright:21fe openheadarrowleftright:21ff forall:2200 complement:2201 partialdiff:2202 existential:2203
+thereexists:2203 notexistential:2204 emptyset:2205 Delta:2206 increment:2206 triangle:2206 gradient:2207 nabla:2207 element:2208 notelement:2209
+notelementof:2209 elementsmall:220a owner:220b suchthat:220b notcontains:220c containsasmembersmall:220d endpro:220e product:220f productdisplay:220f
+productdisplaystyle:220f producttext:220f producttextstyle:220f coproduct:2210 coproductarray:2210 coproductdisplay:2210 coproductdisplaystyle:2210
+coproducttext:2210 coproducttextstyle:2210 summation:2211 summationdisplay:2211 summationdisplaystyle:2211 summationtext:2211 summationtextstyle:2211
+minus:2212 minusplus:2213 dotplus:2214 divisionslash:2215 setminus:2216 asteriskcentered:2217 asteriskmath:2217 ringoperator:2218 bulletoperator:2219
+radical:221a radicalBig:221a radicalBigg:221a radicalbig:221a radicalbigg:221a radicalbt:221a proportional:221d infinity:221e orthogonal:221f
+rightangle:221f angle:2220 measuredangle:2221 sphericalangle:2222 divides:2223 doesnotdivide:2224 notbar:2224 parallel:2225 notparallel:2226
+logicaland:2227 logicalor:2228 intersection:2229 integral:222b integraldisplay:222b integraldisplaystyle:222b integraltext:222b integraltextstyle:222b
+dblintegral:222c integraldbl:222c integraltpl:222d circleintegraldisplaystyle:222e circleintegraltextstyle:222e contintegraldisplay:222e
+contintegraltext:222e contourintegral:222e integralcontour:222e integralsurface:222f integralvolume:2230 integralclockwise:2231
+integralcontourclockwise:2232 integralcontouranticlockwise:2233 therefore:2234 because:2235 ratio:2236 proportion:2237 dotminus:2238 excess:2239
+geometricproportion:223a homotic:223b similar:223c tildeoperator:223c reversedtilde:223d revsimilar:223d tildereversed:223d lazysinverted:223e
+sinewave:223f wreathproduct:2240 notsimilar:2241 nottilde:2241 equalorsimilar:2242 minustilde:2242 asympticallyequal:2243 asymptoticallyequal:2243
+similarequal:2243 notasympticallyequal:2244 approximatelyequal:2245 congruent:2245 approximatelybutnotactuallyequal:2246
+neirapproximatelynoractuallyequal:2247 notapproxequal:2247 approxequal:2248 notalmostequal:2249 almostequalorequal:224a approxorequal:224a
+tildetpl:224b allequal:224c equivalent:224d equivasymptotic:224d geomequivalent:224e geometricallyequivalent:224e difference:224f
+differencebetween:224f approaches:2250 approacheslimit:2250 equalsdots:2251 geometricallyequal:2251 approxequalorimage:2252
+approximatelyequalorimage:2252 equaldotleftright:2252 equaldotrightleft:2253 imageorapproximatelyequal:2253 colonequals:2254 equalscolon:2255
+ringinequal:2256 ringequal:2257 corresponds:2258 estimates:2259 equiangular:225a starequals:225b defines:225c deltaequal:225c equalbydefinition:225d
+measuredby:225e questionedequal:225f notequal:2260 equivalence:2261 notidentical:2262 strictlyequivalent:2263 lessequal:2264 greaterequal:2265
+lessdblequal:2266 lessoverequal:2266 greateroverequal:2267 lessbutnotequal:2268 lessnotdblequal:2268 lessornotdbleql:2268 lessornotequal:2268
+greaterbutnotequal:2269 lessmuch:226a muchless:226a greatermuch:226b muchgreater:226b between:226c notequivalent:226d notless:226e notgreater:226f
+neirlessnorequal:2270 notlessequal:2270 notlessnorequal:2270 neirgreaternorequal:2271 notgreaterequal:2271 notgreaternorequal:2271
+lessorequivalent:2272 lessorsimilar:2272 greaterorequivalent:2273 neirlessnorequivalent:2274 neirgreaternorequivalent:2275 lessorgreater:2276
+greaterorless:2277 neirlessnorgreater:2278 neirgreaternorless:2279 notgreaternorless:2279 precedes:227a follows:227b succeeds:227b precedesequal:227c
+precedesorcurly:227c precedesorequal:227c followsequal:227d followsorcurly:227d succeedsorequal:227d precedesorequivalent:227e followsorequal:227f
+succeedsorequivalent:227f doesnotprecede:2280 notprecedes:2280 doesnotsucceed:2281 notfollows:2281 notsucceeds:2281 propersubset:2282 subset:2282
+propersuperset:2283 superset:2283 notsubset:2284 notasersetup:2285 notsuperset:2285 reflexsubset:2286 subsetorequal:2286 reflexsuperset:2287
+supersetorequal:2287 neirasubsetnorequal:2288 notsubseteql:2288 neirasersetnorequalup:2289 notsuperseteql:2289 notsubsetoreql:228a subsetnoteql:228a
+subsetnotequal:228a notsupersetoreql:228b sersetnotequalup:228b supersetnoteql:228b supersetnotequal:228b multiset:228c multisetmultiplication:228d
+multisetunion:228e squareimage:228f squareoriginal:2290 squareimageorequal:2291 subsetsqequal:2291 squareoriginalorequal:2292 supersetsqequal:2292
+intersectionsq:2293 squarecap:2293 squarecup:2294 circleplus:2295 pluscircle:2295 circledminus:2296 circleminus:2296 minuscircle:2296
+circlemultiply:2297 timescircle:2297 circleddivisionslash:2298 circledivide:2298 circleddotoperator:2299 circledot:2299 circleot:2299
+circledringoperator:229a circlering:229a circleasterisk:229b circledasteriskoperator:229b circledequals:229c circleequal:229c circleddash:229d
+squaredplus:229e squareplus:229e squaredminus:229f squareminus:229f squaredtimes:22a0 squaremultiply:22a0 squareddotoperator:22a1 squaredot:22a1
+tackright:22a2 turnstileright:22a2 tackleft:22a3 turnstileleft:22a3 latticetop:22a4 tackdown:22a4 perpendicular:22a5 tackup:22a5 assertion:22a6
+models:22a7 satisfies:22a8 true:22a8 forces:22a9 forcesbar:22aa turnstiletplverticalbarright:22aa turnstiledblverticalbarright:22ab doesnotprove:22ac
+notturnstile:22ac notsatisfies:22ad nottrue:22ad doesnotforce:22ae notforces:22ae negatedturnstiledblverticalbarright:22af notforcesextra:22af
+precedesunderrelation:22b0 succeedsunderrelation:22b1 normalsubgroup:22b2 containsasnormalsubgroup:22b3 normalsubgroorequalup:22b4
+triangleleftequal:22b4 containsasnormalsubgroorequalup:22b5 trianglerightequal:22b5 original:22b6 image:22b7 multimap:22b8
+hermitianconjugatematrix:22b9 intercal:22ba intercalate:22ba orunderscore:22bb xor:22bb nand:22bc nor:22bd anglearc:22be anglearcright:22be
+righttriangle:22bf triangleright:22bf logicalandarray:22c0 logicalanddisplay:22c0 logicalanddisplaystyle:22c0 logicalandtext:22c0
+logicalandtextstyle:22c0 logicalorarray:22c1 logicalordisplay:22c1 logicalordisplaystyle:22c1 logicalortext:22c1 logicalortextstyle:22c1
+intersectionarray:22c2 intersectiondisplay:22c2 intersectiondisplaystyle:22c2 intersectiontext:22c2 intersectiontextstyle:22c2 diamondmath:22c4
+diamondoperator:22c4 dotmath:22c5 star:22c6 staroperator:22c6 dividemultiply:22c7 divisiontimes:22c7 multicloseleft:22c9
+normalfacrsemidirectproductleft:22c9 multicloseright:22ca normalfacrsemidirectproductright:22ca multiopenleft:22cb semidirectproductleft:22cb
+multiopenright:22cc semidirectproductright:22cc revasymptequal:22cd tildeequalsreversed:22cd curlylogicalor:22ce curlyor:22ce downfall:22ce
+curlyand:22cf curlylogicaland:22cf uprise:22cf subsetdbl:22d0 sersetdblup:22d1 supersetdbl:22d1 intersectiondbl:22d2 pitchfork:22d4
+equalandparallel:22d5 lessdot:22d6 greaterdot:22d7 verymuchless:22d8 verymuchgreater:22d9 lessequalgreater:22da lessequalorgreater:22da
+greaterequalorless:22db equalorless:22dc equalorgreater:22dd equalorprecedes:22de equalorfollows:22df equalorsucceeds:22df doesnotprecedeorequal:22e0
+doesnotsucceedorequal:22e1 notfollowsoreql:22e1 notsquareimageorequal:22e2 notsquareoriginalorequal:22e3 squareimageornotequal:22e4
+squareoriginalornotequal:22e5 lessbutnotequivalent:22e6 greaterbutnotequivalent:22e7 precedeornoteqvlnt:22e8 precedesbutnotequivalent:22e8
+followornoteqvlnt:22e9 succeedsbutnotequivalent:22e9 notnormalsubgroup:22ea nottriangleleft:22ea doesnotcontainasnormalsubgroup:22eb
+nottriangleright:22eb notnormalsubgroorequalup:22ec nottriangeqlleft:22ec doesnotcontainasnormalsubgroorequalup:22ed nottriangeqlright:22ed
+ellipsisvertical:22ee ellipsismidhorizontal:22ef ellipsisdiagonalupright:22f0 ellipsisdiagonaldownright:22f1 elementlonghorizontalstroke:22f2
+elementverticalbarhorizontalstroke:22f3 elementsmallverticalbarhorizontalstroke:22f4 elementdotabove:22f5 elementoverbar:22f6 elementoverbarsmall:22f7
+elementunderbar:22f8 elementtwoshorizontalstroke:22f9 containslonghorizontalstroke:22fa containsverticalbarhorizontalstroke:22fb
+containssmallverticalbarhorizontalstroke:22fc containsoverbar:22fd containsoverbarsmall:22fe znotationbagmembership:22ff blacksquare:25a0
+filledbox:25a0 squareblack:25a0 squaresolid:25a0 .notdef:25a1 H22073:25a1 square:25a1 squarewhite:25a1 whitesquare:25a1 squarewhiteround:25a2
+squarewhitewithsmallblack:25a3 squarewhitewithsquaresmallblack:25a3 squarehorizontalfill:25a4 squareverticalfill:25a5
+squareorthogonalcrosshatchfill:25a6 squareupperlefttolowerrightfill:25a7 squareupperrighttolowerleftfill:25a8 squarediagonalcrosshatchfill:25a9
+H18543:25aa blacksmallsquare:25aa squaresmallblack:25aa H18551:25ab squaresmallwhite:25ab whitesmallsquare:25ab blackrectangle:25ac filledrect:25ac
+rectangleblack:25ac rectanglewhite:25ad rectangleverticalblack:25ae rectangleverticalwhite:25af parallelogramblack:25b0 parallelogramwhite:25b1
+blackuppointingtriangle:25b2 triagup:25b2 trianglesolid:25b2 triangleupblack:25b2 triangleupwhite:25b3 whiteuppointingtriangle:25b3
+blackuppointingsmalltriangle:25b4 triangleupsmallblack:25b4 triangleupsmallwhite:25b5 whiteuppointingsmalltriangle:25b5
+blackrightpointingtriangle:25b6 trianglerightblack:25b6 trianglerightsld:25b6 trianglerightwhite:25b7 whiterightpointingtriangle:25b7
+trianglerightsmallblack:25b8 trianglerightsmallwhite:25b9 whiterightpointingsmalltriangle:25b9 blackrightpointingpointer:25ba pointerrightblack:25ba
+triagrt:25ba pointerrightwhite:25bb blackdownpointingtriangle:25bc triagdn:25bc triangledownblack:25bc triangledownsld:25bc triangledownwhite:25bd
+triangleinv:25bd whitedownpointingtriangle:25bd triangledownsmallblack:25be triangledownsmallwhite:25bf whitedownpointingsmalltriangle:25bf
+blackleftpointingtriangle:25c0 triangleleftblack:25c0 triangleleftsld:25c0 triangleleft:25c1 triangleleftwhite:25c1 whiteleftpointingtriangle:25c1
+triangleleftsmallblack:25c2 triangleleftsmallwhite:25c3 whiteleftpointingsmalltriangle:25c3 blackleftpointingpointer:25c4 pointerleftblack:25c4
+triaglf:25c4 pointerleftwhite:25c5 blackdiamond:25c6 diamondsolid:25c6 whitediamond:25c7 diamondwhitewithdiamondsmallblack:25c8
+whitediamondcontainingblacksmalldiamond:25c8 fisheye:25c9 lozenge:25ca circle:25cb circlewhite:25cb whitecircle:25cb circledotted:25cc
+dottedcircle:25cc circleverticalfill:25cd bullseye:25ce H18533:25cf blackcircle:25cf circleblack:25cf circlehalfleftblack:25d0
+circlewithlefthalfblack:25d0 circlehalfrightblack:25d1 circlewithrighthalfblack:25d1 circlelowerhalfblack:25d2 circleupperhalfblack:25d3
+circleupperquadrantrightblack:25d4 circleallbutupperquadrantleftblack:25d5 halfcircleleftblack:25d6 halfcirclerightblack:25d7 bulletinverse:25d8
+invbullet:25d8 circleinversewhite:25d9 invcircle:25d9 whitecircleinverse:25d9 upperhalfcircleinversewhite:25da lowerhalfcircleinversewhite:25db
+upperquadrantcirculararcleft:25dc upperquadrantcirculararcright:25dd lowerquadrantcirculararcright:25de lowerquadrantcirculararcleft:25df
+upperhalfcircle:25e0 lowerhalfcircle:25e1 blacklowerrighttriangle:25e2 lowertrianglerightblack:25e2 blacklowerlefttriangle:25e3
+lowertriangleleftblack:25e3 blackupperlefttriangle:25e4 uppertriangleleftblack:25e4 blackupperrighttriangle:25e5 uppertrianglerightblack:25e5
+openbullet:25e6 whitebullet:25e6 squarehalfleftblack:25e7 squarehalfrightblack:25e8 squareupperdiagonalhalfleftblack:25e9
+squarelowerdiagonalhalfrightblack:25ea squarewhitebisectinglinevertical:25eb triangledotupwhite:25ec trianglehalfupleftblack:25ed
+trianglehalfuprightblack:25ee largecircle:25ef squarewhiteupperquadrantleft:25f0 squarewhitelowerquadrantleft:25f1 squarewhitelowerquadrantright:25f2
+squarewhiteupperquadrantright:25f3 circleupperquadrantleftwhite:25f4 circlelowerquadrantleftwhite:25f5 circlelowerquadrantrightwhite:25f6
+circleupperquadrantrightwhite:25f7 uppertriangleleft:25f8 uppertriangleright:25f9 lowertriangleleft:25fa squaremediumwhite:25fb squaremediumblack:25fc
+squaresmallmediumwhite:25fd squaresmallmediumblack:25fe lowertriangleright:25ff sunraysblack:2600 cloud:2601 umbrella:2602 snowman:2603 comet:2604
+blackstar:2605 starblack:2605 starwhite:2606 whitestar:2606 lightning:2607 thunderstorm:2608 nodeascending:260a nodedescending:260b conjunction:260c
+opposition:260d telephoneblack:260e telephonewhite:260f whitetelephone:260f checkbox:2610 checkboxchecked:2611 checkboxx:2612 saltire:2613
+umbrellaraindrops:2614 hotbeverage:2615 shogipiecewhite:2616 shogipieceblack:2617 shamrock:2618 floralheartbulletreversedrotated:2619
+pointingindexleftblack:261a pointingindexrightblack:261b pointingindexleftwhite:261c pointingindexupwhite:261d pointingindexrightwhite:261e
+pointingindexdownwhite:261f skullcrossbones:2620 caution:2621 radioactive:2622 biohazard:2623 caduceus:2624 ankh:2625 orthodoxcross:2626 chirho:2627
+crossoflorraine:2628 crossofjerusalem:2629 starcrescent:262a farsi:262b adishakti:262c hammersickle:262d peace:262e yinyang:262f trigramheaven:2630
+trigramlake:2631 trigramfire:2632 trigramthunder:2633 trigramwind:2634 trigramwater:2635 trigrammountain:2636 trigramearth:2637 wheelofdharma:2638
+frowningfacewhite:2639 smileface:263a smilingfacewhite:263a whitesmilingface:263a blacksmilingface:263b invsmileface:263b smilingfaceblack:263b
+compass:263c sun:263c sunrayswhite:263c firstquartermoon:263d lastquartermoon:263e mercury:263f female:2640 venus:2640 earth:2641 male:2642 mars:2642
+jiterup:2643 saturn:2644 uranus:2645 neptune:2646 pluto:2647 aries:2648 taurus:2649 gemini:264a cancer:264b leo:264c virgo:264d libra:264e
+scorpius:264f sagittarius:2650 capricorn:2651 aquarius:2652 pisces:2653 kingwhite:2654 queenwhite:2655 rookwhite:2656 bishopwhite:2657
+knightwhite:2658 pawnwhite:2659 kingblack:265a queenblack:265b rookblack:265c bishopblack:265d knightblack:265e pawnblack:265f spade:2660
+spadeblack:2660 spadesuitblack:2660 heartsuitwhite:2661 heartwhite:2661 diamondsuitwhite:2662 club:2663 clubblack:2663 clubsuitblack:2663
+spadesuitwhite:2664 spadewhite:2664 heart:2665 heartblack:2665 heartsuitblack:2665 diamond:2666 clubsuitwhite:2667 clubwhite:2667 hotsprings:2668
+quarternote:2669 eighthnote:266a musicalnote:266a beamedeighthnotes:266b eighthnotebeamed:266b musicalnotedbl:266b beamedsixteenthnotes:266c flat:266d
+musicflat:266d musicflatsign:266d musicnatural:266e natural:266e musicsharp:266f musicsharpsign:266f sharp:266f f_f:fb00 ff:fb00 fi:fb01 fl:fb02
+f_f_i:fb03 ffi:fb03 f_f_l:fb04 ffl:fb04 longs_t:fb05 s_t:fb06
+"#
+
+/// The characters the text fonts have, in hexadecimal; the width lists below follow this order.
+pub const TEXT_CHARACTERS: str = r#"
+20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51
+52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e a1 a2 a3 a4 a5
+a6 a7 a8 a9 aa ab ac ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8
+d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff 100 101 102 103 104 105 106 107
+10c 10d 10e 10f 110 111 112 113 116 117 118 119 11a 11b 11e 11f 122 123 12a 12b 12e 12f 130 131 136 137 139 13a 13b 13c 13d 13e 141 142 143 144 145
+146 147 148 14c 14d 150 151 152 153 154 155 156 157 158 159 15a 15b 15e 15f 160 161 162 163 164 165 16a 16b 16e 16f 170 171 172 173 178 179 17a 17b
+17c 17d 17e 192 218 219 2c6 2c7 2d8 2d9 2da 2db 2dc 2dd 2013 2014 2018 2019 201a 201c 201d 201e 2020 2021 2022 2026 2030 2039 203a 2044 20ac 2122 2202
+2206 2211 2212 221a 2260 2264 2265 25ca f6c3 fb01 fb02
+"#
+
+/// Helvetica's widths, in thousandths of the font size.
+pub const HELVETICA: str = r#"
+278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722
+667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222
+222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500 334 260 334 584 333 556 556 556 556 260 556 333 737 370 556 584 737 333 400 584
+333 333 333 556 537 278 333 333 365 556 834 834 834 611 667 667 667 667 667 667 1000 722 667 667 667 667 278 278 278 278 722 722 778 778 778 778 778
+584 778 722 722 722 722 667 667 611 556 556 556 556 556 556 889 500 556 556 556 556 278 278 278 278 556 556 556 556 556 556 556 584 611 556 556 556
+556 500 556 500 667 556 667 556 667 556 722 500 722 500 722 643 722 556 667 556 667 556 667 556 667 556 778 556 778 556 278 278 278 222 278 278 667
+500 556 222 556 222 556 299 556 222 722 556 722 556 722 556 778 556 778 556 1000 944 722 333 722 333 722 333 667 500 667 500 667 500 611 278 611 317
+722 556 722 556 722 556 722 556 667 611 500 611 500 611 500 556 667 500 333 333 333 333 333 333 333 333 556 1000 222 222 222 333 333 333 556 556 350
+1000 1000 333 333 167 556 1000 476 612 600 584 453 549 549 549 471 250 500 500
+"#
+
+/// Helvetica-Bold's widths, in thousandths of the font size.
+pub const HELVETICA_BOLD: str = r#"
+278 333 474 556 556 889 722 238 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 333 333 584 584 584 611 975 722 722 722 722
+667 611 778 722 278 556 722 611 833 722 778 667 778 722 667 611 722 667 944 667 667 611 333 278 333 584 556 333 556 611 556 611 556 333 611 611 278
+278 556 278 889 611 611 611 611 389 556 333 611 556 778 556 556 500 389 280 389 584 333 556 556 556 556 280 556 333 737 370 556 584 737 333 400 584
+333 333 333 611 556 278 333 333 365 556 834 834 834 611 722 722 722 722 722 722 1000 722 667 667 667 667 278 278 278 278 722 722 778 778 778 778 778
+584 778 722 722 722 722 667 667 611 556 556 556 556 556 556 889 556 556 556 556 556 278 278 278 278 611 611 611 611 611 611 611 584 611 611 611 611
+611 556 611 556 722 556 722 556 722 556 722 556 722 556 722 743 722 611 667 556 667 556 667 556 667 556 778 611 778 611 278 278 278 278 278 278 722
+556 611 278 611 278 611 400 611 278 722 611 722 611 722 611 778 611 778 611 1000 944 722 389 722 389 722 389 667 556 667 556 667 556 611 333 611 389
+722 611 722 611 722 611 722 611 667 611 500 611 500 611 500 556 667 556 333 333 333 333 333 333 333 333 556 1000 278 278 278 500 500 500 556 556 350
+1000 1000 333 333 167 556 1000 494 612 600 584 549 549 549 549 494 250 611 611
+"#
+
+/// Times-Roman's widths, in thousandths of the font size.
+pub const TIMES: str = r#"
+250 333 408 500 500 833 778 180 333 333 500 564 250 333 250 278 500 500 500 500 500 500 500 500 500 500 278 278 564 564 564 444 921 722 667 667 722
+611 556 722 722 333 389 722 611 889 722 722 556 722 667 556 611 722 722 944 722 722 611 333 278 333 469 500 333 444 500 444 500 444 333 500 500 278
+278 500 278 778 500 500 500 500 333 389 278 500 500 722 500 500 444 480 200 480 541 333 500 500 500 500 200 500 333 760 276 500 564 760 333 400 564
+300 300 333 500 453 250 333 300 310 500 750 750 750 444 722 722 722 722 722 722 889 667 611 611 611 611 333 333 333 333 722 722 722 722 722 722 722
+564 722 722 722 722 722 722 556 500 444 444 444 444 444 444 667 444 444 444 444 444 278 278 278 278 500 500 500 500 500 500 500 564 500 500 500 500
+500 500 500 500 722 444 722 444 722 444 667 444 667 444 722 588 722 500 611 444 611 444 611 444 611 444 722 500 722 500 333 278 333 278 333 278 722
+500 611 278 611 278 611 344 611 278 722 500 722 500 722 500 722 500 722 500 889 722 667 333 667 333 667 333 556 389 556 389 556 389 611 278 611 326
+722 500 722 500 722 500 722 500 722 611 444 611 444 611 444 500 556 389 333 333 333 333 333 333 333 333 500 1000 333 333 333 444 444 444 500 500 350
+1000 1000 333 333 167 500 980 476 612 600 564 453 549 549 549 471 250 556 556
+"#
+
+/// Times-Bold's widths, in thousandths of the font size.
+pub const TIMES_BOLD: str = r#"
+250 333 555 500 500 1000 833 278 333 333 500 570 250 333 250 278 500 500 500 500 500 500 500 500 500 500 333 333 570 570 570 500 930 722 667 722 722
+667 611 778 778 389 500 778 667 944 722 778 611 778 722 556 667 722 722 1000 722 722 667 333 278 333 581 500 333 500 556 444 556 444 333 500 556 278
+333 556 278 833 556 500 556 556 444 389 333 556 500 722 500 500 444 394 220 394 520 333 500 500 500 500 220 500 333 747 300 500 570 747 333 400 570
+300 300 333 556 540 250 333 300 330 500 750 750 750 500 722 722 722 722 722 722 1000 722 667 667 667 667 389 389 389 389 722 722 778 778 778 778 778
+570 778 722 722 722 722 722 611 556 500 500 500 500 500 500 722 444 444 444 444 444 278 278 278 278 500 556 500 500 500 500 500 570 500 556 556 556
+556 500 556 500 722 500 722 500 722 500 722 444 722 444 722 672 722 556 667 444 667 444 667 444 667 444 778 500 778 500 389 278 389 278 389 278 778
+556 667 278 667 278 667 394 667 278 722 556 722 556 722 556 778 500 778 500 1000 722 722 444 722 444 722 444 556 389 556 389 556 389 667 333 667 416
+722 556 722 556 722 556 722 556 722 667 444 667 444 667 444 500 556 389 333 333 333 333 333 333 333 333 500 1000 333 333 333 500 500 500 500 500 350
+1000 1000 333 333 167 500 1000 494 612 600 570 549 549 549 549 494 250 556 556
+"#
+
+/// Times-Italic's widths, in thousandths of the font size.
+pub const TIMES_ITALIC: str = r#"
+250 333 420 500 500 833 778 214 333 333 500 675 250 333 250 278 500 500 500 500 500 500 500 500 500 500 333 333 675 675 675 500 920 611 611 667 722
+611 611 722 722 333 444 667 556 833 667 722 611 722 611 500 556 722 611 833 611 556 556 389 278 389 422 500 333 500 500 444 500 444 278 500 500 278
+278 444 278 722 500 500 500 500 389 389 278 500 444 667 444 444 389 400 275 400 541 389 500 500 500 500 275 500 333 760 276 500 675 760 333 400 675
+300 300 333 500 523 250 333 300 310 500 750 750 750 500 611 611 611 611 611 611 889 667 611 611 611 611 333 333 333 333 722 667 722 722 722 722 722
+675 722 722 722 722 722 556 611 500 500 500 500 500 500 500 667 444 444 444 444 444 278 278 278 278 500 500 500 500 500 500 500 675 500 500 500 500
+500 444 500 444 611 500 611 500 611 500 667 444 667 444 722 544 722 500 611 444 611 444 611 444 611 444 722 500 722 500 333 278 333 278 333 278 667
+444 556 278 556 278 611 300 556 278 667 500 667 500 667 500 722 500 722 500 944 667 611 389 611 389 611 389 500 389 500 389 500 389 556 278 556 300
+722 500 722 500 722 500 722 500 556 556 389 556 389 556 389 500 500 389 333 333 333 333 333 333 333 333 500 889 333 333 333 556 556 556 500 500 350
+889 1000 333 333 167 500 980 476 612 600 675 453 549 549 549 471 250 500 500
+"#
+
+/// Times-BoldItalic's widths, in thousandths of the font size.
+pub const TIMES_BOLD_ITALIC: str = r#"
+250 389 555 500 500 833 778 278 333 333 500 570 250 333 250 278 500 500 500 500 500 500 500 500 500 500 333 333 570 570 570 500 832 667 667 667 722
+667 667 722 778 389 500 667 611 889 722 722 611 722 667 556 611 722 667 889 667 611 611 333 278 333 570 500 333 500 500 444 500 444 333 500 556 278
+278 500 278 778 556 500 500 500 389 389 278 556 444 667 500 444 389 348 220 348 570 389 500 500 500 500 220 500 333 747 266 500 606 747 333 400 570
+300 300 333 576 500 250 333 300 300 500 750 750 750 500 667 667 667 667 667 667 944 667 667 667 667 667 389 389 389 389 722 722 722 722 722 722 722
+570 722 722 722 722 722 611 611 500 500 500 500 500 500 500 722 444 444 444 444 444 278 278 278 278 500 556 500 500 500 500 500 570 500 556 556 556
+556 444 500 444 667 500 667 500 667 500 667 444 667 444 722 608 722 500 667 444 667 444 667 444 667 444 722 500 722 500 389 278 389 278 389 278 667
+500 611 278 611 278 611 382 611 278 722 556 722 556 722 556 722 500 722 500 944 722 667 389 667 389 667 389 556 389 556 389 556 389 611 278 611 366
+722 556 722 556 722 556 722 556 611 611 389 611 389 611 389 500 556 389 333 333 333 333 333 333 333 333 500 1000 333 333 333 500 500 500 500 500 350
+1000 1000 333 333 167 500 1000 494 612 600 606 549 549 549 549 494 250 556 556
+"#
+
+/// `character:width` for Symbol.
+pub const SYMBOL_WIDTHS: str = r#"
+20:250 21:333 23:500 25:833 26:778 28:333 29:333 2b:549 2c:250 2e:250 2f:278 30:500 31:500 32:500 33:500 34:500 35:500 36:500 37:500 38:500 39:500
+3a:278 3b:278 3c:549 3d:549 3e:549 3f:444 5b:333 5d:333 5f:500 7b:480 7c:200 7d:480 ac:713 b0:400 b1:549 b5:576 d7:549 f7:549 192:500 391:722 392:667
+393:603 395:611 396:611 397:722 398:741 399:333 39a:722 39b:686 39c:889 39d:722 39e:645 39f:722 3a0:768 3a1:556 3a3:592 3a4:611 3a5:690 3a6:763
+3a7:722 3a8:795 3b1:631 3b2:549 3b3:411 3b4:494 3b5:439 3b6:494 3b7:603 3b8:521 3b9:329 3ba:549 3bb:549 3bd:521 3be:493 3bf:549 3c0:549 3c1:549
+3c2:439 3c3:603 3c4:439 3c5:576 3c6:521 3c7:549 3c8:686 3c9:686 3d1:631 3d2:620 3d5:603 3d6:713 2022:460 2026:1000 2032:247 2033:411 2044:167 20ac:750
+2111:686 2118:987 211c:795 2126:768 2135:823 2190:987 2191:603 2192:987 2193:603 2194:1042 21b5:658 21d0:987 21d1:603 21d2:987 21d3:603 21d4:1042
+2200:713 2202:494 2203:549 2205:823 2206:612 2207:713 2208:713 2209:713 220b:439 220f:823 2211:713 2212:549 2217:500 221a:549 221d:713 221e:713
+2220:768 2227:603 2228:603 2229:768 222a:768 222b:274 2234:863 223c:549 2245:549 2248:549 2260:549 2261:549 2264:549 2265:549 2282:713 2283:713
+2284:713 2286:713 2287:713 2295:768 2297:768 22a5:658 22c5:250 2320:686 2321:686 2329:329 232a:329 25ca:494 2660:753 2663:753 2665:753 2666:753
+f6d9:790 f6da:790 f6db:890 f8e5:500 f8e6:603 f8e7:1000 f8e8:790 f8e9:790 f8ea:786 f8eb:384 f8ec:384 f8ed:384 f8ee:384 f8ef:384 f8f0:384 f8f1:494
+f8f2:494 f8f3:494 f8f4:494 f8f5:686 f8f6:384 f8f7:384 f8f8:384 f8f9:384 f8fa:384 f8fb:384 f8fc:494 f8fd:494 f8fe:494 f8ff:790
+"#
+
+/// `character:width` for ZapfDingbats.
+pub const DINGBATS_WIDTHS: str = r#"
+1:974 2:961 3:980 4:719 5:789 6:494 7:552 8:537 9:577 a:692 b:960 c:939 d:549 e:855 f:911 10:933 11:945 12:974 13:755 14:846 15:762 16:761 17:571
+18:677 19:763 1a:760 1b:759 1c:754 1d:786 1e:788 1f:788 20:790 21:793 22:794 23:816 24:823 25:789 26:841 27:823 28:833 29:816 2a:831 2b:923 2c:744
+2d:723 2e:749 2f:790 30:792 31:695 32:776 33:768 34:792 35:759 36:707 37:708 38:682 39:701 3a:826 3b:815 3c:789 3d:789 3e:707 3f:687 40:696 41:689
+42:786 43:787 44:713 45:791 46:785 47:791 48:873 49:761 4a:762 4b:759 4c:892 4d:892 4e:788 4f:784 51:438 52:138 53:277 54:415 55:509 56:410 57:234
+58:234 59:390 5a:390 5b:276 5c:276 5d:317 5e:317 5f:334 60:334 61:392 62:392 63:668 64:668 65:732 66:544 67:544 68:910 69:911 6a:667 6b:760 6c:760
+6d:626 6e:694 6f:595 70:776 75:690 76:791 77:790 78:788 79:788 7a:788 7b:788 7c:788 7d:788 7e:788 7f:788 80:788 81:788 82:788 83:788 84:788 85:788
+86:788 87:788 88:788 89:788 8a:788 8b:788 8c:788 8d:788 8e:788 8f:788 90:788 91:788 92:788 93:788 94:788 95:788 96:788 97:788 98:788 99:788 9a:788
+9b:788 9c:788 9d:788 9e:788 9f:788 a0:894 a1:838 a2:924 a3:1016 a4:458 a5:924 a6:918 a7:927 a8:928 a9:928 aa:834 ab:873 ac:828 ad:924 ae:917 af:930
+b0:931 b1:463 b2:883 b3:836 b4:867 b5:696 b6:874 b7:760 b8:946 b9:865 ba:967 bb:831 bc:873 bd:927 be:970 bf:918 c0:748 c1:836 c2:771 c3:888 c4:748
+c5:771 c6:888 c7:867 c8:696 c9:874 ca:974 cb:762 cc:759 cd:509 ce:410
+"#
+
+/// `character:letters`, in hexadecimal: the ASCII left once accents and typographic forms are taken off.
+pub const PLAIN: str = r#"
+a0:_ a8:_ aa:a af:_ b2:2 b3:3 b4:_ b8:_ b9:1 ba:o bc:14 bd:12 be:34 c0:a c1:a c2:a c3:a c4:a c5:a c7:c c8:e c9:e ca:e cb:e cc:i cd:i ce:i cf:i d1:n
+d2:o d3:o d4:o d5:o d6:o d9:u da:u db:u dc:u dd:y e0:a e1:a e2:a e3:a e4:a e5:a e7:c e8:e e9:e ea:e eb:e ec:i ed:i ee:i ef:i f1:n f2:o f3:o f4:o f5:o
+f6:o f9:u fa:u fb:u fc:u fd:y ff:y 100:a 101:a 102:a 103:a 104:a 105:a 106:c 107:c 108:c 109:c 10a:c 10b:c 10c:c 10d:c 10e:d 10f:d 112:e 113:e 114:e
+115:e 116:e 117:e 118:e 119:e 11a:e 11b:e 11c:g 11d:g 11e:g 11f:g 120:g 121:g 122:g 123:g 124:h 125:h 128:i 129:i 12a:i 12b:i 12c:i 12d:i 12e:i 12f:i
+130:i 132:ij 133:ij 134:j 135:j 136:k 137:k 139:l 13a:l 13b:l 13c:l 13d:l 13e:l 13f:l 140:l 143:n 144:n 145:n 146:n 147:n 148:n 149:n 14c:o 14d:o
+14e:o 14f:o 150:o 151:o 154:r 155:r 156:r 157:r 158:r 159:r 15a:s 15b:s 15c:s 15d:s 15e:s 15f:s 160:s 161:s 162:t 163:t 164:t 165:t 168:u 169:u 16a:u
+16b:u 16c:u 16d:u 16e:u 16f:u 170:u 171:u 172:u 173:u 174:w 175:w 176:y 177:y 178:y 179:z 17a:z 17b:z 17c:z 17d:z 17e:z 17f:s 1a0:o 1a1:o 1af:u 1b0:u
+1c4:dz 1c5:dz 1c6:dz 1c7:lj 1c8:lj 1c9:lj 1ca:nj 1cb:nj 1cc:nj 1cd:a 1ce:a 1cf:i 1d0:i 1d1:o 1d2:o 1d3:u 1d4:u 1d5:u 1d6:u 1d7:u 1d8:u 1d9:u 1da:u
+1db:u 1dc:u 1de:a 1df:a 1e0:a 1e1:a 1e6:g 1e7:g 1e8:k 1e9:k 1ea:o 1eb:o 1ec:o 1ed:o 1f0:j 1f1:dz 1f2:dz 1f3:dz 1f4:g 1f5:g 1f8:n 1f9:n 1fa:a 1fb:a
+200:a 201:a 202:a 203:a 204:e 205:e 206:e 207:e 208:i 209:i 20a:i 20b:i 20c:o 20d:o 20e:o 20f:o 210:r 211:r 212:r 213:r 214:u 215:u 216:u 217:u 218:s
+219:s 21a:t 21b:t 21e:h 21f:h 226:a 227:a 228:e 229:e 22a:o 22b:o 22c:o 22d:o 22e:o 22f:o 230:o 231:o 232:y 233:y 2b0:h 2b2:j 2b3:r 2b7:w 2b8:y 2d8:_
+2d9:_ 2da:_ 2db:_ 2dc:_ 2dd:_ 2e1:l 2e2:s 2e3:x 37a:_ 37e:; 384:_ 385:_ 1d2c:a 1d2e:b 1d30:d 1d31:e 1d33:g 1d34:h 1d35:i 1d36:j 1d37:k 1d38:l 1d39:m
+1d3a:n 1d3c:o 1d3e:p 1d3f:r 1d40:t 1d41:u 1d42:w 1d43:a 1d47:b 1d48:d 1d49:e 1d4d:g 1d4f:k 1d50:m 1d52:o 1d56:p 1d57:t 1d58:u 1d5b:v 1d62:i 1d63:r
+1d64:u 1d65:v 1d9c:c 1da0:f 1dbb:z 1e00:a 1e01:a 1e02:b 1e03:b 1e04:b 1e05:b 1e06:b 1e07:b 1e08:c 1e09:c 1e0a:d 1e0b:d 1e0c:d 1e0d:d 1e0e:d 1e0f:d
+1e10:d 1e11:d 1e12:d 1e13:d 1e14:e 1e15:e 1e16:e 1e17:e 1e18:e 1e19:e 1e1a:e 1e1b:e 1e1c:e 1e1d:e 1e1e:f 1e1f:f 1e20:g 1e21:g 1e22:h 1e23:h 1e24:h
+1e25:h 1e26:h 1e27:h 1e28:h 1e29:h 1e2a:h 1e2b:h 1e2c:i 1e2d:i 1e2e:i 1e2f:i 1e30:k 1e31:k 1e32:k 1e33:k 1e34:k 1e35:k 1e36:l 1e37:l 1e38:l 1e39:l
+1e3a:l 1e3b:l 1e3c:l 1e3d:l 1e3e:m 1e3f:m 1e40:m 1e41:m 1e42:m 1e43:m 1e44:n 1e45:n 1e46:n 1e47:n 1e48:n 1e49:n 1e4a:n 1e4b:n 1e4c:o 1e4d:o 1e4e:o
+1e4f:o 1e50:o 1e51:o 1e52:o 1e53:o 1e54:p 1e55:p 1e56:p 1e57:p 1e58:r 1e59:r 1e5a:r 1e5b:r 1e5c:r 1e5d:r 1e5e:r 1e5f:r 1e60:s 1e61:s 1e62:s 1e63:s
+1e64:s 1e65:s 1e66:s 1e67:s 1e68:s 1e69:s 1e6a:t 1e6b:t 1e6c:t 1e6d:t 1e6e:t 1e6f:t 1e70:t 1e71:t 1e72:u 1e73:u 1e74:u 1e75:u 1e76:u 1e77:u 1e78:u
+1e79:u 1e7a:u 1e7b:u 1e7c:v 1e7d:v 1e7e:v 1e7f:v 1e80:w 1e81:w 1e82:w 1e83:w 1e84:w 1e85:w 1e86:w 1e87:w 1e88:w 1e89:w 1e8a:x 1e8b:x 1e8c:x 1e8d:x
+1e8e:y 1e8f:y 1e90:z 1e91:z 1e92:z 1e93:z 1e94:z 1e95:z 1e96:h 1e97:t 1e98:w 1e99:y 1e9a:a 1e9b:s 1ea0:a 1ea1:a 1ea2:a 1ea3:a 1ea4:a 1ea5:a 1ea6:a
+1ea7:a 1ea8:a 1ea9:a 1eaa:a 1eab:a 1eac:a 1ead:a 1eae:a 1eaf:a 1eb0:a 1eb1:a 1eb2:a 1eb3:a 1eb4:a 1eb5:a 1eb6:a 1eb7:a 1eb8:e 1eb9:e 1eba:e 1ebb:e
+1ebc:e 1ebd:e 1ebe:e 1ebf:e 1ec0:e 1ec1:e 1ec2:e 1ec3:e 1ec4:e 1ec5:e 1ec6:e 1ec7:e 1ec8:i 1ec9:i 1eca:i 1ecb:i 1ecc:o 1ecd:o 1ece:o 1ecf:o 1ed0:o
+1ed1:o 1ed2:o 1ed3:o 1ed4:o 1ed5:o 1ed6:o 1ed7:o 1ed8:o 1ed9:o 1eda:o 1edb:o 1edc:o 1edd:o 1ede:o 1edf:o 1ee0:o 1ee1:o 1ee2:o 1ee3:o 1ee4:u 1ee5:u
+1ee6:u 1ee7:u 1ee8:u 1ee9:u 1eea:u 1eeb:u 1eec:u 1eed:u 1eee:u 1eef:u 1ef0:u 1ef1:u 1ef2:y 1ef3:y 1ef4:y 1ef5:y 1ef6:y 1ef7:y 1ef8:y 1ef9:y 1fbd:_
+1fbf:_ 1fc0:_ 1fc1:_ 1fcd:_ 1fce:_ 1fcf:_ 1fdd:_ 1fde:_ 1fdf:_ 1fed:_ 1fee:_ 1fef:` 1ffd:_ 1ffe:_ 2000:_ 2001:_ 2002:_ 2003:_ 2004:_ 2005:_ 2006:_
+2007:_ 2008:_ 2009:_ 200a:_ 2017:_ 2024:. 2025:.. 2026:... 202f:_ 203c:!! 203e:_ 2047:?? 2048:?! 2049:!? 205f:_ 2070:0 2071:i 2074:4 2075:5 2076:6
+2077:7 2078:8 2079:9 207a:+ 207c:= 207d:( 207e:) 207f:n 2080:0 2081:1 2082:2 2083:3 2084:4 2085:5 2086:6 2087:7 2088:8 2089:9 208a:+ 208c:= 208d:(
+208e:) 2090:a 2091:e 2092:o 2093:x 2095:h 2096:k 2097:l 2098:m 2099:n 209a:p 209b:s 209c:t 20a8:rs 2100:a/c 2101:a/s 2102:c 2103:c 2105:c/o 2106:c/u
+2109:f 210a:g 210b:h 210c:h 210d:h 210e:h 2110:i 2111:i 2112:l 2113:l 2115:n 2116:no 2119:p 211a:q 211b:r 211c:r 211d:r 2120:sm 2121:tel 2122:tm
+2124:z 2128:z 212a:k 212b:a 212c:b 212d:c 212f:e 2130:e 2131:f 2133:m 2134:o 2139:i 213b:fax 2145:d 2146:d 2147:e 2148:i 2149:j 2150:17 2151:19
+2152:110 2153:13 2154:23 2155:15 2156:25 2157:35 2158:45 2159:16 215a:56 215b:18 215c:38 215d:58 215e:78 215f:1 2160:i 2161:ii 2162:iii 2163:iv 2164:v
+2165:vi 2166:vii 2167:viii 2168:ix 2169:x 216a:xi 216b:xii 216c:l 216d:c 216e:d 216f:m 2170:i 2171:ii 2172:iii 2173:iv 2174:v 2175:vi 2176:vii
+2177:viii 2178:ix 2179:x 217a:xi 217b:xii 217c:l 217d:c 217e:d 217f:m 2189:03 2260:= 226e:< 226f:> 2460:1 2461:2 2462:3 2463:4 2464:5 2465:6 2466:7
+2467:8 2468:9 2469:10 246a:11 246b:12 246c:13 246d:14 246e:15 246f:16 2470:17 2471:18 2472:19 2473:20 2474:(1) 2475:(2) 2476:(3) 2477:(4) 2478:(5)
+2479:(6) 247a:(7) 247b:(8) 247c:(9) 247d:(10) 247e:(11) 247f:(12) 2480:(13) 2481:(14) 2482:(15) 2483:(16) 2484:(17) 2485:(18) 2486:(19) 2487:(20)
+2488:1. 2489:2. 248a:3. 248b:4. 248c:5. 248d:6. 248e:7. 248f:8. 2490:9. 2491:10. 2492:11. 2493:12. 2494:13. 2495:14. 2496:15. 2497:16. 2498:17.
+2499:18. 249a:19. 249b:20. 249c:(a) 249d:(b) 249e:(c) 249f:(d) 24a0:(e) 24a1:(f) 24a2:(g) 24a3:(h) 24a4:(i) 24a5:(j) 24a6:(k) 24a7:(l) 24a8:(m)
+24a9:(n) 24aa:(o) 24ab:(p) 24ac:(q) 24ad:(r) 24ae:(s) 24af:(t) 24b0:(u) 24b1:(v) 24b2:(w) 24b3:(x) 24b4:(y) 24b5:(z) 24b6:a 24b7:b 24b8:c 24b9:d
+24ba:e 24bb:f 24bc:g 24bd:h 24be:i 24bf:j 24c0:k 24c1:l 24c2:m 24c3:n 24c4:o 24c5:p 24c6:q 24c7:r 24c8:s 24c9:t 24ca:u 24cb:v 24cc:w 24cd:x 24ce:y
+24cf:z 24d0:a 24d1:b 24d2:c 24d3:d 24d4:e 24d5:f 24d6:g 24d7:h 24d8:i 24d9:j 24da:k 24db:l 24dc:m 24dd:n 24de:o 24df:p 24e0:q 24e1:r 24e2:s 24e3:t
+24e4:u 24e5:v 24e6:w 24e7:x 24e8:y 24e9:z 24ea:0 2a74:::= 2a75:== 2a76:=== 2c7c:j 2c7d:v 3000:_ 309b:_ 309c:_ 3200:() 3201:() 3202:() 3203:() 3204:()
+3205:() 3206:() 3207:() 3208:() 3209:() 320a:() 320b:() 320c:() 320d:() 320e:() 320f:() 3210:() 3211:() 3212:() 3213:() 3214:() 3215:() 3216:()
+3217:() 3218:() 3219:() 321a:() 321b:() 321c:() 321d:() 321e:() 3220:() 3221:() 3222:() 3223:() 3224:() 3225:() 3226:() 3227:() 3228:() 3229:()
+322a:() 322b:() 322c:() 322d:() 322e:() 322f:() 3230:() 3231:() 3232:() 3233:() 3234:() 3235:() 3236:() 3237:() 3238:() 3239:() 323a:() 323b:()
+323c:() 323d:() 323e:() 323f:() 3240:() 3241:() 3242:() 3243:() 3250:pte 3251:21 3252:22 3253:23 3254:24 3255:25 3256:26 3257:27 3258:28 3259:29
+325a:30 325b:31 325c:32 325d:33 325e:34 325f:35 32b1:36 32b2:37 32b3:38 32b4:39 32b5:40 32b6:41 32b7:42 32b8:43 32b9:44 32ba:45 32bb:46 32bc:47
+32bd:48 32be:49 32bf:50 32c0:1 32c1:2 32c2:3 32c3:4 32c4:5 32c5:6 32c6:7 32c7:8 32c8:9 32c9:10 32ca:11 32cb:12 32cc:hg 32cd:erg 32ce:ev 32cf:ltd
+3358:0 3359:1 335a:2 335b:3 335c:4 335d:5 335e:6 335f:7 3360:8 3361:9 3362:10 3363:11 3364:12 3365:13 3366:14 3367:15 3368:16 3369:17 336a:18 336b:19
+336c:20 336d:21 336e:22 336f:23 3370:24 3371:hpa 3372:da 3373:au 3374:bar 3375:ov 3376:pc 3377:dm 3378:dm2 3379:dm3 337a:iu 3380:pa 3381:na 3382:a
+3383:ma 3384:ka 3385:kb 3386:mb 3387:gb 3388:cal 3389:kcal 338a:pf 338b:nf 338c:f 338d:g 338e:mg 338f:kg 3390:hz 3391:khz 3392:mhz 3393:ghz 3394:thz
+3395:l 3396:ml 3397:dl 3398:kl 3399:fm 339a:nm 339b:m 339c:mm 339d:cm 339e:km 339f:mm2 33a0:cm2 33a1:m2 33a2:km2 33a3:mm3 33a4:cm3 33a5:m3 33a6:km3
+33a7:ms 33a8:ms2 33a9:pa 33aa:kpa 33ab:mpa 33ac:gpa 33ad:rad 33ae:rads 33af:rads2 33b0:ps 33b1:ns 33b2:s 33b3:ms 33b4:pv 33b5:nv 33b6:v 33b7:mv
+33b8:kv 33b9:mv 33ba:pw 33bb:nw 33bc:w 33bd:mw 33be:kw 33bf:mw 33c0:k 33c1:m 33c2:a.m. 33c3:bq 33c4:cc 33c5:cd 33c6:ckg 33c7:co. 33c8:db 33c9:gy
+33ca:ha 33cb:hp 33cc:in 33cd:kk 33ce:km 33cf:kt 33d0:lm 33d1:ln 33d2:log 33d3:lx 33d4:mb 33d5:mil 33d6:mol 33d7:ph 33d8:p.m. 33d9:ppm 33da:pr 33db:sr
+33dc:sv 33dd:wb 33de:vm 33df:am 33e0:1 33e1:2 33e2:3 33e3:4 33e4:5 33e5:6 33e6:7 33e7:8 33e8:9 33e9:10 33ea:11 33eb:12 33ec:13 33ed:14 33ee:15 33ef:16
+33f0:17 33f1:18 33f2:19 33f3:20 33f4:21 33f5:22 33f6:23 33f7:24 33f8:25 33f9:26 33fa:27 33fb:28 33fc:29 33fd:30 33fe:31 33ff:gal a7f2:c a7f3:f a7f4:q
+fb00:ff fb01:fi fb02:fl fb03:ffi fb04:ffl fb05:st fb06:st fb29:+ fc5e:_ fc5f:_ fc60:_ fc61:_ fc62:_ fc63:_ fdfa:___ fdfb:_ fe10:, fe13:: fe14:; fe15:!
+fe16:? fe19:... fe30:.. fe33:_ fe34:_ fe35:( fe36:) fe37:{ fe38:} fe47:[ fe48:] fe49:_ fe4a:_ fe4b:_ fe4c:_ fe4d:_ fe4e:_ fe4f:_ fe50:, fe52:. fe54:;
+fe55:: fe56:? fe57:! fe59:( fe5a:) fe5b:{ fe5c:} fe5f:# fe60:& fe61:* fe62:+ fe63:- fe64:< fe65:> fe66:= fe68:\ fe69:$ fe6a:% fe6b:@ fe70:_ fe72:_
+fe74:_ fe76:_ fe78:_ fe7a:_ fe7c:_ fe7e:_ ff01:! ff02:" ff03:# ff04:$ ff05:% ff06:& ff07:' ff08:( ff09:) ff0a:* ff0b:+ ff0c:, ff0d:- ff0e:. ff0f:/
+ff10:0 ff11:1 ff12:2 ff13:3 ff14:4 ff15:5 ff16:6 ff17:7 ff18:8 ff19:9 ff1a:: ff1b:; ff1c:< ff1d:= ff1e:> ff1f:? ff20:@ ff21:a ff22:b ff23:c ff24:d
+ff25:e ff26:f ff27:g ff28:h ff29:i ff2a:j ff2b:k ff2c:l ff2d:m ff2e:n ff2f:o ff30:p ff31:q ff32:r ff33:s ff34:t ff35:u ff36:v ff37:w ff38:x ff39:y
+ff3a:z ff3b:[ ff3c:\ ff3d:] ff3e:^ ff3f:_ ff40:` ff41:a ff42:b ff43:c ff44:d ff45:e ff46:f ff47:g ff48:h ff49:i ff4a:j ff4b:k ff4c:l ff4d:m ff4e:n
+ff4f:o ff50:p ff51:q ff52:r ff53:s ff54:t ff55:u ff56:v ff57:w ff58:x ff59:y ff5a:z ff5b:{ ff5c:| ff5d:} ff5e:~ ffe3:_ 107a5:q 1d400:a 1d401:b 1d402:c
+1d403:d 1d404:e 1d405:f 1d406:g 1d407:h 1d408:i 1d409:j 1d40a:k 1d40b:l 1d40c:m 1d40d:n 1d40e:o 1d40f:p 1d410:q 1d411:r 1d412:s 1d413:t 1d414:u
+1d415:v 1d416:w 1d417:x 1d418:y 1d419:z 1d41a:a 1d41b:b 1d41c:c 1d41d:d 1d41e:e 1d41f:f 1d420:g 1d421:h 1d422:i 1d423:j 1d424:k 1d425:l 1d426:m
+1d427:n 1d428:o 1d429:p 1d42a:q 1d42b:r 1d42c:s 1d42d:t 1d42e:u 1d42f:v 1d430:w 1d431:x 1d432:y 1d433:z 1d434:a 1d435:b 1d436:c 1d437:d 1d438:e
+1d439:f 1d43a:g 1d43b:h 1d43c:i 1d43d:j 1d43e:k 1d43f:l 1d440:m 1d441:n 1d442:o 1d443:p 1d444:q 1d445:r 1d446:s 1d447:t 1d448:u 1d449:v 1d44a:w
+1d44b:x 1d44c:y 1d44d:z 1d44e:a 1d44f:b 1d450:c 1d451:d 1d452:e 1d453:f 1d454:g 1d456:i 1d457:j 1d458:k 1d459:l 1d45a:m 1d45b:n 1d45c:o 1d45d:p
+1d45e:q 1d45f:r 1d460:s 1d461:t 1d462:u 1d463:v 1d464:w 1d465:x 1d466:y 1d467:z 1d468:a 1d469:b 1d46a:c 1d46b:d 1d46c:e 1d46d:f 1d46e:g 1d46f:h
+1d470:i 1d471:j 1d472:k 1d473:l 1d474:m 1d475:n 1d476:o 1d477:p 1d478:q 1d479:r 1d47a:s 1d47b:t 1d47c:u 1d47d:v 1d47e:w 1d47f:x 1d480:y 1d481:z
+1d482:a 1d483:b 1d484:c 1d485:d 1d486:e 1d487:f 1d488:g 1d489:h 1d48a:i 1d48b:j 1d48c:k 1d48d:l 1d48e:m 1d48f:n 1d490:o 1d491:p 1d492:q 1d493:r
+1d494:s 1d495:t 1d496:u 1d497:v 1d498:w 1d499:x 1d49a:y 1d49b:z 1d49c:a 1d49e:c 1d49f:d 1d4a2:g 1d4a5:j 1d4a6:k 1d4a9:n 1d4aa:o 1d4ab:p 1d4ac:q
+1d4ae:s 1d4af:t 1d4b0:u 1d4b1:v 1d4b2:w 1d4b3:x 1d4b4:y 1d4b5:z 1d4b6:a 1d4b7:b 1d4b8:c 1d4b9:d 1d4bb:f 1d4bd:h 1d4be:i 1d4bf:j 1d4c0:k 1d4c1:l
+1d4c2:m 1d4c3:n 1d4c5:p 1d4c6:q 1d4c7:r 1d4c8:s 1d4c9:t 1d4ca:u 1d4cb:v 1d4cc:w 1d4cd:x 1d4ce:y 1d4cf:z 1d4d0:a 1d4d1:b 1d4d2:c 1d4d3:d 1d4d4:e
+1d4d5:f 1d4d6:g 1d4d7:h 1d4d8:i 1d4d9:j 1d4da:k 1d4db:l 1d4dc:m 1d4dd:n 1d4de:o 1d4df:p 1d4e0:q 1d4e1:r 1d4e2:s 1d4e3:t 1d4e4:u 1d4e5:v 1d4e6:w
+1d4e7:x 1d4e8:y 1d4e9:z 1d4ea:a 1d4eb:b 1d4ec:c 1d4ed:d 1d4ee:e 1d4ef:f 1d4f0:g 1d4f1:h 1d4f2:i 1d4f3:j 1d4f4:k 1d4f5:l 1d4f6:m 1d4f7:n 1d4f8:o
+1d4f9:p 1d4fa:q 1d4fb:r 1d4fc:s 1d4fd:t 1d4fe:u 1d4ff:v 1d500:w 1d501:x 1d502:y 1d503:z 1d504:a 1d505:b 1d507:d 1d508:e 1d509:f 1d50a:g 1d50d:j
+1d50e:k 1d50f:l 1d510:m 1d511:n 1d512:o 1d513:p 1d514:q 1d516:s 1d517:t 1d518:u 1d519:v 1d51a:w 1d51b:x 1d51c:y 1d51e:a 1d51f:b 1d520:c 1d521:d
+1d522:e 1d523:f 1d524:g 1d525:h 1d526:i 1d527:j 1d528:k 1d529:l 1d52a:m 1d52b:n 1d52c:o 1d52d:p 1d52e:q 1d52f:r 1d530:s 1d531:t 1d532:u 1d533:v
+1d534:w 1d535:x 1d536:y 1d537:z 1d538:a 1d539:b 1d53b:d 1d53c:e 1d53d:f 1d53e:g 1d540:i 1d541:j 1d542:k 1d543:l 1d544:m 1d546:o 1d54a:s 1d54b:t
+1d54c:u 1d54d:v 1d54e:w 1d54f:x 1d550:y 1d552:a 1d553:b 1d554:c 1d555:d 1d556:e 1d557:f 1d558:g 1d559:h 1d55a:i 1d55b:j 1d55c:k 1d55d:l 1d55e:m
+1d55f:n 1d560:o 1d561:p 1d562:q 1d563:r 1d564:s 1d565:t 1d566:u 1d567:v 1d568:w 1d569:x 1d56a:y 1d56b:z 1d56c:a 1d56d:b 1d56e:c 1d56f:d 1d570:e
+1d571:f 1d572:g 1d573:h 1d574:i 1d575:j 1d576:k 1d577:l 1d578:m 1d579:n 1d57a:o 1d57b:p 1d57c:q 1d57d:r 1d57e:s 1d57f:t 1d580:u 1d581:v 1d582:w
+1d583:x 1d584:y 1d585:z 1d586:a 1d587:b 1d588:c 1d589:d 1d58a:e 1d58b:f 1d58c:g 1d58d:h 1d58e:i 1d58f:j 1d590:k 1d591:l 1d592:m 1d593:n 1d594:o
+1d595:p 1d596:q 1d597:r 1d598:s 1d599:t 1d59a:u 1d59b:v 1d59c:w 1d59d:x 1d59e:y 1d59f:z 1d5a0:a 1d5a1:b 1d5a2:c 1d5a3:d 1d5a4:e 1d5a5:f 1d5a6:g
+1d5a7:h 1d5a8:i 1d5a9:j 1d5aa:k 1d5ab:l 1d5ac:m 1d5ad:n 1d5ae:o 1d5af:p 1d5b0:q 1d5b1:r 1d5b2:s 1d5b3:t 1d5b4:u 1d5b5:v 1d5b6:w 1d5b7:x 1d5b8:y
+1d5b9:z 1d5ba:a 1d5bb:b 1d5bc:c 1d5bd:d 1d5be:e 1d5bf:f 1d5c0:g 1d5c1:h 1d5c2:i 1d5c3:j 1d5c4:k 1d5c5:l 1d5c6:m 1d5c7:n 1d5c8:o 1d5c9:p 1d5ca:q
+1d5cb:r 1d5cc:s 1d5cd:t 1d5ce:u 1d5cf:v 1d5d0:w 1d5d1:x 1d5d2:y 1d5d3:z 1d5d4:a 1d5d5:b 1d5d6:c 1d5d7:d 1d5d8:e 1d5d9:f 1d5da:g 1d5db:h 1d5dc:i
+1d5dd:j 1d5de:k 1d5df:l 1d5e0:m 1d5e1:n 1d5e2:o 1d5e3:p 1d5e4:q 1d5e5:r 1d5e6:s 1d5e7:t 1d5e8:u 1d5e9:v 1d5ea:w 1d5eb:x 1d5ec:y 1d5ed:z 1d5ee:a
+1d5ef:b 1d5f0:c 1d5f1:d 1d5f2:e 1d5f3:f 1d5f4:g 1d5f5:h 1d5f6:i 1d5f7:j 1d5f8:k 1d5f9:l 1d5fa:m 1d5fb:n 1d5fc:o 1d5fd:p 1d5fe:q 1d5ff:r 1d600:s
+1d601:t 1d602:u 1d603:v 1d604:w 1d605:x 1d606:y 1d607:z 1d608:a 1d609:b 1d60a:c 1d60b:d 1d60c:e 1d60d:f 1d60e:g 1d60f:h 1d610:i 1d611:j 1d612:k
+1d613:l 1d614:m 1d615:n 1d616:o 1d617:p 1d618:q 1d619:r 1d61a:s 1d61b:t 1d61c:u 1d61d:v 1d61e:w 1d61f:x 1d620:y 1d621:z 1d622:a 1d623:b 1d624:c
+1d625:d 1d626:e 1d627:f 1d628:g 1d629:h 1d62a:i 1d62b:j 1d62c:k 1d62d:l 1d62e:m 1d62f:n 1d630:o 1d631:p 1d632:q 1d633:r 1d634:s 1d635:t 1d636:u
+1d637:v 1d638:w 1d639:x 1d63a:y 1d63b:z 1d63c:a 1d63d:b 1d63e:c 1d63f:d 1d640:e 1d641:f 1d642:g 1d643:h 1d644:i 1d645:j 1d646:k 1d647:l 1d648:m
+1d649:n 1d64a:o 1d64b:p 1d64c:q 1d64d:r 1d64e:s 1d64f:t 1d650:u 1d651:v 1d652:w 1d653:x 1d654:y 1d655:z 1d656:a 1d657:b 1d658:c 1d659:d 1d65a:e
+1d65b:f 1d65c:g 1d65d:h 1d65e:i 1d65f:j 1d660:k 1d661:l 1d662:m 1d663:n 1d664:o 1d665:p 1d666:q 1d667:r 1d668:s 1d669:t 1d66a:u 1d66b:v 1d66c:w
+1d66d:x 1d66e:y 1d66f:z 1d670:a 1d671:b 1d672:c 1d673:d 1d674:e 1d675:f 1d676:g 1d677:h 1d678:i 1d679:j 1d67a:k 1d67b:l 1d67c:m 1d67d:n 1d67e:o
+1d67f:p 1d680:q 1d681:r 1d682:s 1d683:t 1d684:u 1d685:v 1d686:w 1d687:x 1d688:y 1d689:z 1d68a:a 1d68b:b 1d68c:c 1d68d:d 1d68e:e 1d68f:f 1d690:g
+1d691:h 1d692:i 1d693:j 1d694:k 1d695:l 1d696:m 1d697:n 1d698:o 1d699:p 1d69a:q 1d69b:r 1d69c:s 1d69d:t 1d69e:u 1d69f:v 1d6a0:w 1d6a1:x 1d6a2:y
+1d6a3:z 1d7ce:0 1d7cf:1 1d7d0:2 1d7d1:3 1d7d2:4 1d7d3:5 1d7d4:6 1d7d5:7 1d7d6:8 1d7d7:9 1d7d8:0 1d7d9:1 1d7da:2 1d7db:3 1d7dc:4 1d7dd:5 1d7de:6
+1d7df:7 1d7e0:8 1d7e1:9 1d7e2:0 1d7e3:1 1d7e4:2 1d7e5:3 1d7e6:4 1d7e7:5 1d7e8:6 1d7e9:7 1d7ea:8 1d7eb:9 1d7ec:0 1d7ed:1 1d7ee:2 1d7ef:3 1d7f0:4
+1d7f1:5 1d7f2:6 1d7f3:7 1d7f4:8 1d7f5:9 1d7f6:0 1d7f7:1 1d7f8:2 1d7f9:3 1d7fa:4 1d7fb:5 1d7fc:6 1d7fd:7 1d7fe:8 1d7ff:9 1f100:0. 1f101:0, 1f102:1,
+1f103:2, 1f104:3, 1f105:4, 1f106:5, 1f107:6, 1f108:7, 1f109:8, 1f10a:9, 1f110:(a) 1f111:(b) 1f112:(c) 1f113:(d) 1f114:(e) 1f115:(f) 1f116:(g)
+1f117:(h) 1f118:(i) 1f119:(j) 1f11a:(k) 1f11b:(l) 1f11c:(m) 1f11d:(n) 1f11e:(o) 1f11f:(p) 1f120:(q) 1f121:(r) 1f122:(s) 1f123:(t) 1f124:(u) 1f125:(v)
+1f126:(w) 1f127:(x) 1f128:(y) 1f129:(z) 1f12a:s 1f12b:c 1f12c:r 1f12d:cd 1f12e:wz 1f130:a 1f131:b 1f132:c 1f133:d 1f134:e 1f135:f 1f136:g 1f137:h
+1f138:i 1f139:j 1f13a:k 1f13b:l 1f13c:m 1f13d:n 1f13e:o 1f13f:p 1f140:q 1f141:r 1f142:s 1f143:t 1f144:u 1f145:v 1f146:w 1f147:x 1f148:y 1f149:z
+1f14a:hv 1f14b:mv 1f14c:sd 1f14d:ss 1f14e:ppv 1f14f:wc 1f16a:mc 1f16b:md 1f16c:mr 1f190:dj 1fbf0:0 1fbf1:1 1fbf2:2 1fbf3:3 1fbf4:4 1fbf5:5 1fbf6:6
+1fbf7:7 1fbf8:8 1fbf9:9
+"#
+

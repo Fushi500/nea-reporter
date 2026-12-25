@@ -1,0 +1,397 @@
+/// The Mac as a Bluetooth reader. Apple calls back on a thread of its own; each callback only
+/// writes a short message into a pipe, and the sync reads the pipe when it wants to know more.
+namespace nea_mac
+
+const SERVICE: str = "ABF0"
+const WRITE: str = "ABF1"
+const NOTIFY: str = "ABF2"
+
+const SECOND: u64 = 1_000_000_000
+
+const POWERED_ON: i64 = 5
+const CONNECTED: i64 = 2
+const WITHOUT_RESPONSE: i64 = 1
+
+pub enum Failed { Said { why: str } }
+
+pub fn why(f: Failed) -> str { match f { .Said { why } => why.clone() } }
+
+/// What Apple reported, in the order it did.
+@derive(Copy, Eq, Show)
+enum Kind { State, Found, Connected, NotConnected, Ended, Services, Characteristics, Subscribed, Value, NoValue }
+
+struct Event { kind: Kind, data: Vec<u8> }
+
+pub struct Found { pub name: str, pub address: str, pub has_service: bool }
+
+/// Bluetooth switched on: Apple's manager and what it reports to.
+@derive(Copy)
+struct Running { pipe: Pipe, queue: Obj, delegate: Obj, manager: Obj }
+
+pub struct Central {
+    /// What makes the manager; the tests put a pretend one here.
+    maker: Option<Class> = .None
+    running: Option<Running> = .None
+    /// The device last heard, kept because Apple forgets a device nobody holds.
+    heard: Option<Obj> = .None
+    peripheral: Option<Obj> = .None
+    /// Where to write and what notifies, while connected. The device owns both.
+    ends: Option<(Obj, Obj)> = .None
+    is_scanning: bool = false
+}
+
+/// A reader that hasn't touched Bluetooth yet; macOS asks for permission at the first use.
+pub fn Central.new() -> Central { Central {} }
+
+fn tell(this: Obj, kind: Kind, data: [u8]) needs { Apple, std.Unsafe } {
+    let n = std.num.min(data.len(), 4000)
+    let m: Vec<u8> = [kind.tag(), (n / 256).to_u8(), (n % 256).to_u8()]
+    m.push_bytes(data[..n])
+    let fd = Apple.extra(this).read()
+    let from: u64 = 0
+    while from < m.len() {
+        let put = Apple.write(fd, m[from..])
+        if put <= 0 { return }
+        from += put.to_u64()
+    }
+}
+
+fn Kind.tag(k: Kind) -> u8 {
+    match k {
+        .State => 0u8, .Found => 1u8, .Connected => 2u8, .NotConnected => 3u8, .Ended => 4u8
+        .Services => 5u8, .Characteristics => 6u8, .Subscribed => 7u8, .Value => 8u8, .NoValue => 9u8
+    }
+}
+
+const KINDS: [Kind; 10] = [.State, .Found, .Connected, .NotConnected, .Ended, .Services, .Characteristics, .Subscribed, .Value, .NoValue]
+
+@c_fn("nea_mac_nothing")
+pub fn on_nothing(_what: u64) {}
+
+@c_fn("nea_mac_state")
+pub fn on_state(this: Obj, _cmd: Sel, _central: Obj) { provide { Apple, std.Unsafe } { tell(this, .State, []) } }
+
+@c_fn("nea_mac_found")
+pub fn on_found(this: Obj, _cmd: Sel, _central: Obj, peripheral: Obj, advert: Option<Obj>, _strength: Option<Obj>) {
+    provide { Apple, std.Unsafe } {
+        let pool = Apple.pool()
+        defer Apple.end_pool(pool)
+        let has_service = false
+        let name = if Apple.name(peripheral) is .Some(n) { text_of(n) } else { "" }
+        if advert is .Some(a) {
+            if Apple.get(a, text_object("kCBAdvDataServiceUUIDs")) is .Some(uuids) { has_service = Apple.holds(uuids, Apple.uuid(Apple.uuid_class(), text_object(SERVICE))) }
+            if name.len() == 0 { if Apple.get(a, text_object("kCBAdvDataLocalName")) is .Some(n) { name = text_of(n) } }
+        }
+        // Whoever reads the pipe owns this hold on the device.
+        let kept = Apple.retain(peripheral)
+        let data: Vec<u8> = []
+        data.push_u64_be(kept.raw)
+        data.push(if has_service { 1u8 } else { 0u8 })
+        data.push_bytes(name)
+        tell(this, .Found, data)
+    }
+}
+
+@c_fn("nea_mac_connected")
+pub fn on_connected(this: Obj, _cmd: Sel, _central: Obj, _peripheral: Obj) { provide { Apple, std.Unsafe } { tell(this, .Connected, []) } }
+
+/// Reports the end of a step, with what the error said if there was one.
+fn tell_error(this: Obj, kind: Kind, error: Option<Obj>) needs { Apple, std.Unsafe } {
+    let .Some(e) = error else { tell(this, kind, []); return }
+    let pool = Apple.pool()
+    defer Apple.end_pool(pool)
+    tell(this, kind, text_of(Apple.description(e)))
+}
+
+@c_fn("nea_mac_failed")
+pub fn on_failed(this: Obj, _cmd: Sel, _central: Obj, _peripheral: Obj, error: Option<Obj>) {
+    provide { Apple, std.Unsafe } { tell_error(this, .NotConnected, error) }
+}
+
+@c_fn("nea_mac_ended")
+pub fn on_ended(this: Obj, _cmd: Sel, _central: Obj, _peripheral: Obj, error: Option<Obj>) {
+    provide { Apple, std.Unsafe } { tell_error(this, .Ended, error) }
+}
+
+@c_fn("nea_mac_services")
+pub fn on_services(this: Obj, _cmd: Sel, _peripheral: Obj, error: Option<Obj>) {
+    provide { Apple, std.Unsafe } { tell_error(this, .Services, error) }
+}
+
+@c_fn("nea_mac_characteristics")
+pub fn on_characteristics(this: Obj, _cmd: Sel, _peripheral: Obj, _service: Obj, error: Option<Obj>) {
+    provide { Apple, std.Unsafe } { tell_error(this, .Characteristics, error) }
+}
+
+@c_fn("nea_mac_subscribed")
+pub fn on_subscribed(this: Obj, _cmd: Sel, _peripheral: Obj, _characteristic: Obj, error: Option<Obj>) {
+    provide { Apple, std.Unsafe } { tell_error(this, .Subscribed, error) }
+}
+
+@c_fn("nea_mac_value")
+pub fn on_value(this: Obj, _cmd: Sel, _peripheral: Obj, characteristic: Obj, error: Option<Obj>) {
+    provide { Apple, std.Unsafe } {
+        if error is .Some(_) { tell_error(this, .NoValue, error); return }
+        let pool = Apple.pool()
+        defer Apple.end_pool(pool)
+        let bytes: Vec<u8> = []
+        if Apple.value(characteristic) is .Some(d) { bytes = bytes_of(d) }
+        tell(this, .Value, bytes)
+    }
+}
+
+const TWO: std.ffi.CStr = c"v@:@"
+const THREE: std.ffi.CStr = c"v@:@@"
+const FOUR: std.ffi.CStr = c"v@:@@@"
+const FIVE: std.ffi.CStr = c"v@:@@@@"
+
+/// The class Apple calls back, registered the first time.
+fn delegate_class() -> Class needs { Apple } {
+    if Apple.get_class(c"NeaBluetoothReader") is .Some(known) { return known }
+    let c = Apple.new_class(Apple.object_class(), c"NeaBluetoothReader", 0)
+    for name in [c"CBCentralManagerDelegate", c"CBPeripheralDelegate"] {
+        if Apple.get_protocol(name) is .Some(p) { let _ = Apple.add_protocol(c, p) }
+    }
+    let _ = Apple.add_method(c, Apple.selector(c"centralManagerDidUpdateState:"), Apple.state_code().raw(), TWO)
+    let _ = Apple.add_method(c, Apple.selector(c"centralManager:didDiscoverPeripheral:advertisementData:RSSI:"), Apple.found_code().raw(), FIVE)
+    let _ = Apple.add_method(c, Apple.selector(c"centralManager:didConnectPeripheral:"), Apple.connected_code().raw(), THREE)
+    let _ = Apple.add_method(c, Apple.selector(c"centralManager:didFailToConnectPeripheral:error:"), Apple.failed_code().raw(), FOUR)
+    let _ = Apple.add_method(c, Apple.selector(c"centralManager:didDisconnectPeripheral:error:"), Apple.ended_code().raw(), FOUR)
+    let _ = Apple.add_method(c, Apple.selector(c"peripheral:didDiscoverServices:"), Apple.services_code().raw(), THREE)
+    let _ = Apple.add_method(c, Apple.selector(c"peripheral:didDiscoverCharacteristicsForService:error:"), Apple.characteristics_code().raw(), FOUR)
+    let _ = Apple.add_method(c, Apple.selector(c"peripheral:didUpdateNotificationStateForCharacteristic:error:"), Apple.subscribed_code().raw(), FOUR)
+    let _ = Apple.add_method(c, Apple.selector(c"peripheral:didUpdateValueForCharacteristic:error:"), Apple.value_code().raw(), FOUR)
+    Apple.register_class(c)
+    c
+}
+
+fn read_exactly(fd: i32, count: u64) -> Vec<u8> needs { Apple } {
+    let out: Vec<u8> = [0u8 for _ in 0..count]
+    let from: u64 = 0
+    while from < count {
+        let got = Apple.read(fd, mut out[from..])
+        if got <= 0 { break }
+        from += got.to_u64()
+    }
+    out
+}
+
+/// The next thing Apple reports before `until`.
+fn Running.event(r: Running, until: u64) -> Option<Event> needs { Apple, std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        let left = if until > now { std.num.min((until - now + 999_999) / 1_000_000, 60000) } else { 0 }
+        let w = Watched { fd: r.pipe.read, wanted: 1i16 }
+        if Apple.poll(mut w, 1u32, left.to_i32()) > 0 {
+            let head = read_exactly(r.pipe.read, 3)
+            let data = read_exactly(r.pipe.read, head[1].to_u64() * 256 + head[2].to_u64())
+            return .Some(Event { kind: KINDS[head[0].to_u64()], data })
+        }
+        if std.sys.Clock.now() >= until { return .None }
+    }
+}
+
+fn said(e: Event) -> str { std.text.from_utf8_lossy(e.data) }
+
+/// The device a `Found` report carries, now the caller's to release.
+fn device_in(e: Event) -> Obj { Obj { raw: std.bytes.load_u64_be(e.data, 0) } }
+
+fn lost() -> Failed { Failed.Said { why: "The Bluetooth connection was lost." } }
+
+/// Waits for one kind of report. A lost connection or a switched-off radio ends the wait.
+fn Central.wait_for(mut c: Central, wanted: Kind, other: Kind, until: u64) -> Option<Event> needs { Apple, std.sys.Clock } fails { Failed } {
+    let .Some(r) = c.running else { fail lost() }
+    while r.event(until) is .Some(e) {
+        if e.kind == wanted || e.kind == other { return .Some(e) }
+        match e.kind {
+            .State => check_state(r.manager)?
+            .Ended => { c.ends = .None; fail lost() }
+            .Found => Apple.release(device_in(e))
+            _ => {}
+        }
+    }
+    .None
+}
+
+fn check_state(manager: Obj) needs { Apple } fails { Failed } {
+    match Apple.state(manager) {
+        2 => fail .Said { why: "Bluetooth is unsupported" }
+        3 => fail .Said { why: "Bluetooth is not authorized. Check macOS privacy settings." }
+        4 => fail .Said { why: "Bluetooth is turned off" }
+        _ => {}
+    }
+}
+
+/// Apple's manager, started and switched on. The first time ever, macOS asks the user and this
+/// waits for the answer.
+fn Central.manager(mut c: Central) -> Obj needs { Apple, std.sys.Clock } fails { Failed } {
+    if c.running is .Some(r) { check_state(r.manager)?; return r.manager }
+    let allowed = Apple.authorization(Apple.manager_class())
+    if allowed == 1 { fail .Said { why: "Bluetooth access is restricted for the current application, e.g. by parental controls. Ask the admin to remove this restriction." } }
+    if allowed == 2 { fail .Said { why: "Bluetooth access is denied by the user for the current application. Check macOS privacy settings." } }
+    let pipe = Pipe {}
+    if Apple.pipe(mut pipe) != 0 { fail .Said { why: "Could not start Bluetooth." } }
+    let delegate = Apple.create(delegate_class(), 4)
+    let _ = Apple.put(Apple.extra(delegate), [pipe.write], 4)
+    let queue = Apple.new_queue(c"nea.bluetooth", 0)
+    let manager = Apple.init_central(Apple.alloc(c.maker ?? Apple.central_class()), delegate, queue)
+    c.running = .Some(Running { pipe, queue, delegate, manager })
+    let until = std.sys.Clock.now() + if allowed == 0 { 120 * SECOND } else { 10 * SECOND }
+    while Apple.state(manager) != POWERED_ON {
+        check_state(manager)?
+        if c.wait_for(.State, .State, until)? is .None {
+            fail .Said { why: if allowed == 0 { "Bluetooth is not authorized yet." } else { "Bluetooth state is unknown" } }
+        }
+    }
+    manager
+}
+
+pub fn Central.scan(mut c: Central) needs { Apple, std.sys.Clock } fails { Failed } {
+    let pool = Apple.pool()
+    defer Apple.end_pool(pool)
+    let manager = c.manager()?
+    c.is_scanning = true
+    Apple.scan(manager, .None, .None)
+}
+
+/// The next device heard within `wait_ms`.
+pub fn Central.next_found(mut c: Central, wait_ms: u64) -> Option<Found> needs { Apple, std.sys.Clock } fails { Failed } {
+    let pool = Apple.pool()
+    defer Apple.end_pool(pool)
+    let .Some(e) = c.wait_for(.Found, .Found, std.sys.Clock.now() + wait_ms * 1_000_000)? else { return .None }
+    let device = device_in(e)
+    if c.heard is .Some(before) { Apple.release(before) }
+    c.heard = .Some(device)
+    .Some(Found { name: std.text.from_utf8_lossy(e.data[9..]), address: address_of(device), has_service: e.data[8] == 1u8 })
+}
+
+fn address_of(peripheral: Obj) -> str needs { Apple } { text_of(Apple.identifier_text(Apple.identifier(peripheral))) }
+
+/// Finds the device with this address: the one just heard, one the Mac remembers, or one nearby.
+/// The caller releases it.
+fn Central.look_up(mut c: Central, manager: Obj, address: str, until: u64) -> Obj needs { Apple, std.sys.Clock } fails { Failed } {
+    if c.heard is .Some(h) { if address_of(h) == address { return Apple.retain(h) } }
+    if Apple.init_identifier(Apple.alloc(Apple.identifier_class()), text_object(address)) is .Some(id) {
+        let known = Apple.retrieve(manager, Apple.array(Apple.array_class(), id))
+        Apple.release(id)
+        if known is .Some(k) { if Apple.count(k) > 0 { return Apple.retain(Apple.at(k, 0)) } }
+        c.is_scanning = true
+        Apple.scan(manager, .None, .None)
+        while c.wait_for(.Found, .Found, until)? is .Some(e) {
+            let device = device_in(e)
+            if address_of(device) == address { return device }
+            Apple.release(device)
+        }
+    }
+    fail .Said { why: "Device with address $address was not found" }
+}
+
+/// Connects and finds the two characteristics the Néa talks through. Returns the packet size (MTU).
+pub fn Central.connect(mut c: Central, address: str, wait_ms: u64) -> u64 needs { Apple, std.sys.Clock } fails { Failed } {
+    let pool = Apple.pool()
+    defer Apple.end_pool(pool)
+    let manager = c.manager()?
+    let .Some(r) = c.running else { fail lost() }
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    let device = c.look_up(manager, address, until)?
+    c.peripheral = .Some(device)
+    if c.is_scanning { Apple.stop_scan(manager); c.is_scanning = false }
+    Apple.set_delegate(device, .Some(r.delegate))
+    Apple.connect(manager, device, .None)
+    let .Some(e) = c.wait_for(.Connected, .NotConnected, until)? else {
+        fail .Said { why: "The Néa did not answer within ${wait_ms / 1000} seconds. Wake its screen and retry." }
+    }
+    if e.kind == .NotConnected { fail .Said { why: "failed to connect: ${said(e)}" } }
+
+    let uuids = Apple.uuid_class()
+    let service_id = Apple.uuid(uuids, text_object(SERVICE))
+    let write_id = Apple.uuid(uuids, text_object(WRITE))
+    let notify_id = Apple.uuid(uuids, text_object(NOTIFY))
+    Apple.discover_services(device, Apple.array(Apple.array_class(), service_id))
+    c.finish(.Services, "Failed to discover services")?
+    let .Some(found) = with_uuid(Apple.services(device), service_id) else { fail .Said { why: "This device has no Néa service." } }
+    Apple.discover_characteristics(device, Apple.array_with(Apple.array(Apple.array_class(), write_id), notify_id), found)
+    c.finish(.Characteristics, "Failed to discover characteristics")?
+    let list = Apple.characteristics(found)
+    let .Some(writes) = with_uuid(list, write_id) else { fail .Said { why: "Characteristic $WRITE was not found!" } }
+    let .Some(notifies) = with_uuid(list, notify_id) else { fail .Said { why: "Characteristic $NOTIFY was not found!" } }
+    c.ends = .Some((writes, notifies))
+    Apple.longest_write(device, WITHOUT_RESPONSE) + 3
+}
+
+/// Waits for the end of a step that may carry an error.
+fn Central.finish(mut c: Central, step: Kind, complaint: str) needs { Apple, std.sys.Clock } fails { Failed } {
+    let .Some(e) = c.wait_for(step, step, std.sys.Clock.now() + 60 * SECOND)? else { fail .Said { why: "$complaint: no answer" } }
+    if e.data.len() > 0 { fail .Said { why: "$complaint: ${said(e)}" } }
+}
+
+/// The connected device with its two characteristics.
+fn Central.link(c: Central) -> (Obj, Obj, Obj) fails { Failed } {
+    let .Some(device) = c.peripheral else { fail lost() }
+    let .Some(ends) = c.ends else { fail lost() }
+    (device, ends.0, ends.1)
+}
+
+pub fn Central.subscribe(mut c: Central) needs { Apple, std.sys.Clock } fails { Failed } {
+    let pool = Apple.pool()
+    defer Apple.end_pool(pool)
+    let link = c.link()?
+    Apple.notify(link.0, true, link.2)
+    c.finish(.Subscribed, "Failed to update the notification status")?
+}
+
+/// Reads the notifying characteristic. macOS offers to pair when the device wants encryption.
+pub fn Central.offer_pairing(mut c: Central) needs { Apple, std.sys.Clock } {
+    let pool = Apple.pool()
+    defer Apple.end_pool(pool)
+    let link = c.link() catch { _ => return }
+    Apple.read_value(link.0, link.2)
+    let _ = try c.wait_for(.Value, .NoValue, std.sys.Clock.now() + 20 * SECOND)
+}
+
+pub fn Central.write(mut c: Central, packet: [u8]) needs { Apple } fails { Failed } {
+    let pool = Apple.pool()
+    defer Apple.end_pool(pool)
+    let link = c.link()?
+    if Apple.state(link.0) != CONNECTED { fail lost() }
+    Apple.write_value(link.0, Apple.data(Apple.data_class(), packet, packet.len()), link.1, WITHOUT_RESPONSE)
+}
+
+/// The next notification, or `.None` once `wait_ms` passed without one.
+pub fn Central.next(mut c: Central, wait_ms: u64) -> Option<Vec<u8>> needs { Apple, std.sys.Clock } fails { Failed } {
+    let pool = Apple.pool()
+    defer Apple.end_pool(pool)
+    let _ = c.link()?
+    let .Some(e) = c.wait_for(.Value, .Value, std.sys.Clock.now() + wait_ms * 1_000_000)? else { return .None }
+    .Some(e.data.clone())
+}
+
+/// Ends the connection and gives everything back. Bluetooth starts again at the next use.
+pub fn Central.close(mut c: Central) needs { Apple, std.sys.Clock } {
+    let .Some(r) = c.running else { return }
+    let pool = Apple.pool()
+    defer Apple.end_pool(pool)
+    if c.is_scanning { Apple.stop_scan(r.manager) }
+    if c.peripheral is .Some(device) {
+        if c.ends is .Some(ends) && Apple.state(device) == CONNECTED {
+            Apple.notify(device, false, ends.1)
+            let _ = try c.wait_for(.Subscribed, .Subscribed, std.sys.Clock.now() + SECOND)
+        }
+        let is_linked = Apple.state(device) != 0
+        Apple.cancel(r.manager, device)
+        if is_linked { let _ = try c.wait_for(.Ended, .Ended, std.sys.Clock.now() + 2 * SECOND) }
+        Apple.set_delegate(device, .None)
+        Apple.release(device)
+    }
+    Apple.set_delegate(r.manager, .None)
+    // After this no callback is still running, so the pipe can go.
+    Apple.run_on(r.queue, 0, Apple.nothing_code())
+    while r.event(0) is .Some(e) { if e.kind == .Found { Apple.release(device_in(e)) } }
+    if c.heard is .Some(h) { Apple.release(h) }
+    Apple.release(r.manager)
+    Apple.release(r.delegate)
+    Apple.release_queue(r.queue)
+    let _ = Apple.close(r.pipe.write)
+    let _ = Apple.close(r.pipe.read)
+    c = Central { maker: c.maker }
+}

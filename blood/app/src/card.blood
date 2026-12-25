@@ -1,0 +1,380 @@
+/// Reads one recording folder of a SEFAM card: `DATA_nnn` with a manifest, one file for each
+/// signal and an event log. Only the file headers are scrambled; the samples are plain.
+namespace nea.card
+
+pub const RECORD_SECONDS: u64 = 10
+pub const NO_SAMPLE: u8 = 0xFFu8
+
+const MASK: u8 = 0xBFu8
+const SIGNAL_HEADER: u64 = 71
+const LOG_HEADER: u64 = 38
+const TRAILER: u64 = 3
+const LOG_RECORD: u64 = 49
+
+pub struct Header { pub serial: str, pub civil: i64, pub epoch: i64, pub len: u64, pub version: i64 }
+
+pub struct Signal { pub name: str, pub rate: u64, pub bits: u64, pub low: i64, pub high: i64 }
+
+pub struct Track { pub signal: Signal, pub samples: Vec<u8> }
+
+pub struct LogEntry { pub epoch: i64, pub code: u8, pub arg: i64, pub body: Vec<u8> }
+
+/// The prescription a log entry carries. `.None` is what the card doesn't say.
+@derive(Copy)
+pub struct Settings {
+    pub is_known: bool = false
+    pub pressure: Option<f64> = .None
+    pub min_pressure: Option<f64> = .None
+    pub max_pressure: Option<f64> = .None
+    pub ramp_pressure: Option<f64> = .None
+    pub ramp_minutes: Option<i64> = .None
+    pub is_smart_ramp: bool = false
+    pub humidifier: Option<i64> = .None
+    pub mask_leak: Option<i64> = .None
+    pub comfort_level: Option<i64> = .None
+    pub circuit_mm: Option<i64> = .None
+    pub apnea_pressure: Option<f64> = .None
+    pub heated_tube: Option<i64> = .None
+}
+
+pub struct Recording {
+    pub folder: str
+    pub path: str
+    pub header: Header
+    pub created_by: str
+    pub firmware: str
+    pub records: u64
+    /// Every signal the manifest names, also those whose file could not be read.
+    pub signals: Vec<Signal>
+    pub tracks: Vec<Track>
+    pub log: Vec<LogEntry>
+    pub has_ahi: bool
+    pub settings: Settings
+    pub checksum: str
+    pub warnings: Vec<str>
+}
+
+pub fn Recording.track(r: Recording, name: str) -> Option<view Track> {
+    for i in 0..r.tracks.len() { if r.tracks[i].signal.name == name { return r.tracks.get_view(i) } }
+    .None
+}
+
+/// A signal's samples a second, 0 when the manifest doesn't name it.
+pub fn Recording.rate(r: Recording, name: str) -> u64 {
+    for s in r.signals { if s.name == name { return s.rate } }
+    0
+}
+
+fn digit(b: u8) -> Option<i64> { if b >= '0' && b <= '9' { .Some((b - '0').to_i64()) } else { .None } }
+
+fn two(bytes: [u8], at: u64) -> Option<i64> {
+    let a = digit(bytes[at])?
+    let b = digit(bytes[at + 1])?
+    .Some(a * 10 + b)
+}
+
+pub fn civil(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+        return .None
+    }
+    let m = std.time.Month.check(month.to_u8())?
+    if day > std.time.days_in_month(year.to_i32(), m).to_i64() { return .None }
+    let d = std.time.Day.check(day.to_u8())?
+    let date = std.time.date(year.to_i32(), m, d) catch { _ => return .None }
+    .Some(nea.clock.civil_seconds(date, hour, minute, second))
+}
+
+fn latin(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes { out.push_scalar(b.to_u32()) }
+    out
+}
+
+/// Unscrambles and reads the header at the start of a signal or log file.
+pub fn read_header(raw: [u8]) -> Option<Header> {
+    let b = [x ^ MASK for x in raw[..std.num.min(raw.len(), SIGNAL_HEADER)]]
+    if b.len() < LOG_HEADER || b[0] != '#' || b[3] != '/' || b[24] != '/' || b[37] != '/' { return .None }
+    let version = two(b, 1)?
+    let at = [two(b, 25)?, two(b, 27)?, two(b, 29)?, two(b, 31)?, two(b, 33)?, two(b, 35)?]
+    let start = civil(2000 + at[0], at[1], at[2], at[3], at[4], at[5])?
+    let epoch: i64 = 0
+    let len = LOG_HEADER
+    if b.len() >= SIGNAL_HEADER && b[70] == '/' && b[38..70].all({ x => std.text.is_ascii_hexdigit(x) }) {
+        epoch = (std.num.parse_u64_radix(latin(b[38..54]), 16) ?? 0).to_i64()
+        len = SIGNAL_HEADER
+    }
+    .Some(Header { serial: latin(b[4..24]).trim(), civil: start, epoch, len, version })
+}
+
+fn same_recording(a: Header, b: Header) -> bool {
+    a.serial == b.serial && a.civil == b.civil && (a.epoch == 0 || b.epoch == 0 || a.epoch == b.epoch)
+}
+
+pub struct Manifest { pub signals: Vec<Signal>, pub civil: Option<i64>, pub created_by: str, pub firmware: str }
+
+struct Section { name: str, keys: Vec<str>, values: Vec<str> }
+
+fn Section.get(s: Section, key: str) -> Option<str> {
+    let i = s.keys.index_of(key) catch { _ => return .None }
+    .Some(s.values[i].clone())
+}
+
+fn Section.whole(s: Section, key: str) -> Option<i64> {
+    let v = s.get(key)?
+    (try std.num.parse_i64(v.trim())).ok()
+}
+
+/// Reads the sections of a manifest; `.None` when a line has no place in it.
+fn read_sections(text: str) -> Option<Vec<Section>> {
+    let out: Vec<Section> = []
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.len() == 0 || t.starts_with("#") || t.starts_with(";") { continue }
+        if t.starts_with("[") && t.contains("]") {
+            let name = t[1..t.rfind("]") ?? 1].clone()
+            if out.view_of().any({ s => s.name == name }) { return .None }
+            out.push(Section { name, keys: [], values: [] })
+            continue
+        }
+        let cut = t.find_byte_from(0, { b => b == '=' || b == ':' })?
+        if out.len() == 0 { return .None }
+        let last = out.len() - 1
+        let key = t[..cut].trim()
+        if out[last].keys.contains(key) { return .None }
+        out[last].keys.push(key)
+        out[last].values.push(t[cut + 1..].trim())
+    }
+    .Some(out)
+}
+
+pub fn read_manifest(raw: [u8]) -> Manifest {
+    let none = Manifest { signals: [], civil: .None, created_by: "", firmware: "" }
+    let .Some(sections) = read_sections(latin(raw)) else { return none }
+    for s in sections {
+        if s.name == "Create Info" {
+            none.created_by = s.get("Created By") ?? ""
+            none.firmware = s.get("Version") ?? ""
+        }
+        if s.name == "Start Record" { none.civil = start_of(s) }
+    }
+    let i: u64 = 0
+    loop {
+        let found = sections.find_index({ s => s.name == "Chan$i" })
+        let .Some(k) = found else { break }
+        let name = sections[k].get("Name") ?? ""
+        if name.len() == 0 { break }
+        i += 1
+        if signal_of(sections[k], name) is .Some(s) {
+            let old = none.signals.find_index({ x => x.name == s.name })
+            if old is .Some(at) { none.signals[at] = move s } else { none.signals.push(move s) }
+        }
+    }
+    none
+}
+
+fn start_of(s: Section) -> Option<i64> {
+    civil(s.whole("Year")?, s.whole("Month")?, s.whole("Day")?, s.whole("Hour")?, s.whole("Min")?, s.whole("Sec")?)
+}
+
+fn signal_of(s: Section, name: str) -> Option<Signal> {
+    let n = [0i64, 8i64, 0i64, 0i64]
+    let keys = ["Freq", "Bit", "Min", "Max"]
+    for i in 0u64..4u64 { if s.get(keys[i]) is .Some(_) { n[i] = s.whole(keys[i])? } }
+    if n[0] <= 0 || (n[1] != 8 && n[1] != 16) { return .None }
+    .Some(Signal { name: name.clone(), rate: n[0].to_u64(), bits: n[1].to_u64(), low: n[2], high: n[3] })
+}
+
+@overflow(wrap)
+fn sum8(bytes: [u8]) -> u8 {
+    let sum: u8 = 0
+    for b in bytes { sum += b }
+    sum
+}
+
+/// Reads a signal's 10-second records. A bad checksum ends the signal there; records the numbering
+/// skips are filled with "no sample". Returns the samples and how many records they span.
+pub fn read_samples(name: str, payload: [u8], signal: Signal, mut warnings: Vec<str>) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    if payload.len() == 0 { return (move out, 0) }
+    let size = signal.rate * RECORD_SECONDS * (signal.bits / 8)
+    let record = size + TRAILER
+    if payload.len() % record != 0 {
+        warnings.push("$name: payload ${payload.len()} is not a multiple of record size $record")
+        return (move out, 0)
+    }
+    let total = payload.len() / record
+    if signal.bits != 8 { return (move out, total) }
+    out.reserve(total * size)
+    let expected: u64 = 1
+    let records: u64 = 0
+    for i in 0..total {
+        let data = payload[i * record..i * record + size]
+        let end = i * record + size
+        if sum8(data) != payload[end] {
+            warnings.push("$name: truncated at record $i/$total (checksum mismatch)")
+            break
+        }
+        let number = std.bytes.load_u16_be(payload, end + 1).to_u64()
+        let missing = (number + 65536 - expected) % 65536
+        if missing > 0 {
+            if missing > total - i {
+                warnings.push("$name: truncated at record $i/$total (implausible sequence jump $expected->$number)")
+                break
+            }
+            warnings.push("$name: filled $missing skipped record(s) before record $i")
+            out.resize_u8(out.len() + missing * size, NO_SAMPLE)
+            records += missing
+        }
+        out.push_bytes(data)
+        records += 1
+        expected = (number + 1) % 65536
+    }
+    (move out, records)
+}
+
+/// Reads an event log. `.None` when it is empty or its last entry is cut short: that entry may be
+/// the only event of a recording still being written.
+pub fn read_log(raw: [u8]) -> Option<(Header, Vec<LogEntry>)> {
+    let h = read_header(raw)?
+    if raw.len() <= h.len || (raw.len() - h.len) % LOG_RECORD != 0 { return .None }
+    let body = raw[h.len..]
+    if (body[0] == 0u8 || body[0] == NO_SAMPLE) && body.all({ b => b == body[0] }) { return .None }
+    let entries = [
+        LogEntry {
+            epoch: std.bytes.load_u32_le(body, i * LOG_RECORD).to_i64(),
+            code: body[i * LOG_RECORD + 8],
+            arg: std.bytes.load_u16_be(body, i * LOG_RECORD + 9).to_i64(),
+            body: body[i * LOG_RECORD + 11..(i + 1) * LOG_RECORD].to_vec(),
+        }
+        for i in 0u64..body.len() / LOG_RECORD
+    ]
+    .Some((move h, move entries))
+}
+
+fn tenths(b: u8) -> f64 { nea.num.round(b.to_f64() / 10.0, 1) }
+
+pub fn read_settings(e: LogEntry) -> Settings {
+    let p: [u8] = e.body
+    let smart = p[3] & 0x04u8 != 0u8
+    let fixed = e.arg / 256
+    let leak = e.arg % 128
+    let pressure: Option<f64> = .None
+    if p[6] == 0u8 && fixed != 80 && fixed > 0 { pressure = .Some(nea.num.round(fixed.to_f64() / 10.0, 1)) }
+    Settings {
+        is_known: true,
+        pressure,
+        min_pressure: .Some(tenths(p[5])),
+        max_pressure: .Some(tenths(p[4])),
+        ramp_pressure: .Some(tenths(p[0])),
+        ramp_minutes: .Some(if smart { p[2] } else { p[1] }.to_i64()),
+        is_smart_ramp: smart,
+        humidifier: .Some(p[11].to_i64()),
+        mask_leak: if leak >= 18 && leak <= 60 { .Some(leak) } else { .None },
+        comfort_level: .Some(if p[10] & 0x38u8 != 0u8 { (p[10] >> 6u8).to_i64() + 1 } else { 0 }),
+        circuit_mm: .Some(if p[10] & 1u8 != 0u8 { 15 } else { 22 }),
+        apnea_pressure: if p[8] > 0u8 { .Some(tenths(p[8])) } else { .None },
+        heated_tube: .Some(p[12].to_i64()),
+    }
+}
+
+/// A folder's files by their upper-case names, as a card reads the same on every system.
+pub fn files_in(path: str) -> std.Map<str, str> needs { std.sys.Fs } {
+    let out: std.Map<str, str> = std.Map.new()
+    for e in std.sys.Fs.list(path) ?? [] {
+        if e.kind is .Dir { continue }
+        let _ = out.insert(std.text.ascii_upper_str(e.name), "$path/${e.name}")
+    }
+    out
+}
+
+/// Reads a recording folder, or says why it can't be used.
+pub fn read_folder(path: str) -> Recording needs { std.sys.Fs } fails { nea.db.Failure } {
+    let folder = std.path.file_name(path) ?? ""
+    let stem = std.text.ascii_upper_str(folder)
+    let files = files_in(path)
+    let .Some(manifest_path) = files.get_view("$stem.INI") else { fail .Said { why: "$folder: missing .INI" } }
+    let manifest_raw = read_file(manifest_path)?
+    let m = read_manifest(manifest_raw)
+    if m.signals.len() == 0 { fail .Said { why: "$folder: empty or invalid .INI" } }
+
+    let hash = std.crypto.Sha256.new()
+    hash.update(manifest_raw)
+    let warnings: Vec<str> = []
+    let tracks: Vec<Track> = []
+    let header: Option<Header> = .None
+    let records: u64 = 0
+    let signals = m.signals.clone()
+    signals.sort_by_key({ s => s.name.clone() })
+    for s in signals {
+        let .Some(file) = files.get_view("$stem.${std.text.ascii_upper_str(s.name)}") else { continue }
+        let name = std.path.file_name(file) ?? ""
+        let raw = read_file(file)?
+        hash.update(std.text.ascii_upper_str(name))
+        hash.update("${raw.len()}")
+        let .Some(h) = read_header(raw) else {
+            warnings.push("$name: bad or missing #NN/ header")
+            continue
+        }
+        let (samples, spanned) = read_samples(name, raw[h.len..], s, mut warnings)
+        if samples.len() == 0 { continue }
+        let n = std.num.min(samples.len(), 256)
+        hash.update(samples[..n])
+        hash.update(samples[samples.len() - n..])
+        records = std.num.max(records, spanned)
+        tracks.push(Track { signal: s.clone(), samples: move samples })
+        if header is .Some(first) {
+            if !same_recording(first, h) { fail .Said { why: "$folder: mismatched recording headers in $name. Skipped." } }
+            if first.epoch != 0 { continue }
+        }
+        header = .Some(move h)
+    }
+    let .Some(head) = move header else { fail .Said { why: "$folder: no populated channels (stub directory)" } }
+    if m.civil is .Some(start) { if start != head.civil { fail .Said { why: "$folder: .INI and channel start times differ. Skipped." } } }
+
+    let log: Vec<LogEntry> = []
+    let issue = "missing .LOG"
+    if files.get_view("$stem.LOG") is .Some(file) {
+        let raw = read_file(file)?
+        hash.update(raw)
+        match read_log(raw) {
+            .None => issue = "empty, truncated or invalid .LOG"
+            .Some((h, entries)) => {
+                if same_recording(head, h) {
+                    log = entries.clone()
+                    issue = "missing session UTC timestamp"
+                } else { issue = ".LOG header belongs to another device or recording" }
+            }
+        }
+    }
+    let has_ahi = head.epoch != 0 && log.len() > 0
+    if !has_ahi { warnings.push("$folder: $issue. AHI unavailable.") }
+    let settings = Settings {}
+    if log.find_index({ e => e.code == 2u8 }) is .Some(i) { settings = read_settings(log[i]) }
+    Recording {
+        folder, path: path.clone(), header: head, created_by: m.created_by, firmware: m.firmware, records, signals: m.signals, tracks, log, has_ahi, settings,
+        checksum: nea.session.hex(hash.finish()), warnings,
+    }
+}
+
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { nea.db.Failure } {
+    std.sys.Fs.read(path) catch { _ => fail .Said { why: "Could not read $path." } }
+}
+
+test "settings come from the log's bytes" {
+    let body = [45u8, 15u8, 30u8, 0x19u8, 145u8, 60u8, 60u8, 60u8, 130u8, 200u8, 0x79u8, 4u8, 5u8, 3u8, 0u8]
+    let s = read_settings(LogEntry { epoch: 0, code: 2u8, arg: 80 * 256 + 128 + 34, body: body.to_vec() })
+    assert s.min_pressure is .Some(a) && a == 6.0
+    assert s.max_pressure is .Some(b) && b == 14.5
+    assert s.pressure is .None
+    assert s.mask_leak is .Some(c) && c == 34
+    assert s.comfort_level is .Some(d) && d == 2
+    assert s.circuit_mm is .Some(e) && e == 15
+    assert s.ramp_minutes is .Some(f) && f == 15
+}
+
+test "a manifest with a line outside its sections is refused" {
+    assert read_manifest("Name=X\n[Chan0]\nName=LK\nFreq=1\n").signals.len() == 0
+    let m = read_manifest("[Start Record]\nYear=2026\nMonth=12\nDay=8\nHour=22\nMin=5\nSec=0\n[Chan0]\nName=LK\nFreq=1\n")
+    assert m.signals.len() == 1 && m.signals[0].bits == 8
+    assert m.civil is .Some(c) && nea.clock.stamp(c) == "2026-12-08 22:05:00"
+}

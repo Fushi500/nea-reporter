@@ -1,0 +1,30 @@
+/// The Mac's own Bluetooth as the sync's radio.
+namespace nea
+
+fn said(f: nea_mac.Failed) -> nea.db.Failure { nea.db.Failure.Said { why: nea_mac.why(f) } }
+
+layer nea.MacRadio(move state: std.sync.Shared<std.sync.Mutex<nea_mac.Central>>): nea.Radio needs { nea_mac.Apple, std.sys.Clock } {
+    fn scan() fails { nea.db.Failure } {
+        std.sync.Shared.with_mutex(state) { mut c => c.scan() catch { e => fail said(e) } }
+    }
+    fn heard(wait_ms: u64) -> Option<nea.sync.Heard> fails { nea.db.Failure } {
+        std.sync.Shared.with_mutex(state) { mut c =>
+            let found = c.next_found(wait_ms) catch { e => fail said(e) }
+            if found is .Some(f) { .Some(nea.sync.Heard { name: f.name.clone(), address: f.address.clone(), has_service: f.has_service }) } else { .None }
+        }
+    }
+    fn connect(address: str, wait_ms: u64) -> u64 fails { nea.db.Failure } {
+        std.sync.Shared.with_mutex(state) { mut c => c.connect(address, wait_ms) catch { e => fail said(e) } }
+    }
+    fn subscribe() fails { nea.db.Failure } {
+        std.sync.Shared.with_mutex(state) { mut c => c.subscribe() catch { e => fail said(e) } }
+    }
+    fn offer_pairing() { std.sync.Shared.with_mutex(state) { mut c => c.offer_pairing() } }
+    fn write(packet: [u8]) fails { nea.db.Failure } {
+        std.sync.Shared.with_mutex(state) { mut c => c.write(packet) catch { e => fail said(e) } }
+    }
+    fn next(wait_ms: u64) -> Option<Vec<u8>> fails { nea.db.Failure } {
+        std.sync.Shared.with_mutex(state) { mut c => c.next(wait_ms) catch { e => fail said(e) } }
+    }
+    fn close() { std.sync.Shared.with_mutex(state) { mut c => c.close() } }
+}

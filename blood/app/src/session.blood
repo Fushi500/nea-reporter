@@ -1,0 +1,230 @@
+/// One recording as the Néa keeps it: a 79-byte header and 7 bytes for each minute. The figures
+/// follow SEFAM's own formulas and use 32-bit floats where the Python version does.
+namespace nea.session
+
+pub const HEADER: u64 = 79
+pub const MINUTE: u64 = 7
+pub const MAX_BYTES: u64 = 131072
+
+pub const LARGE_LEAK: f32 = 24.0f32
+
+/// The therapy settings a header carries, for the recording it opens.
+@derive(Copy)
+pub struct Settings {
+    pub pressure: f64
+    pub mask_leak: i64
+    pub mask_category: i64
+    pub ramp_pressure: f64
+    pub ramp_minutes: i64
+    pub max_ramp_minutes: i64
+    pub flags: i64
+    pub comfort_level: i64
+    pub max_pressure: f64
+    pub min_pressure: f64
+    pub is_auto: bool
+    pub auto_memory: i64
+    pub apnea_limit: f64
+    pub run_limit: f64
+    pub calibration: i64
+    pub humidifier: i64
+    pub heated_tube: i64
+    pub source: i64
+}
+
+@derive(Copy)
+pub struct Minute {
+    pub pressure_tenths: u8
+    pub leak_raw: u8
+    pub oa: u8
+    pub ca: u8
+    pub oh: u8
+    pub ch: u8
+    pub run: u8
+    pub mask_off: bool
+    pub no_breathing: bool
+    pub settings_changed: bool
+    pub snores: u8
+    pub ramp: bool
+    pub airway: u8
+    pub periodic: u8
+    /// Breathing was measured: the mask was on, the leak was known, and the minute didn't follow a
+    /// pause in breathing.
+    pub useful: bool
+    pub leak_unintended: f32
+}
+
+pub struct Session {
+    pub start_ptr: u32
+    pub end_ptr: u32
+    pub prev_ptr: u32
+    pub epoch: u32
+    pub zone_minutes: i64
+    /// Wall-clock seconds at the start, by the device's own clock and zone.
+    pub civil: i64
+    pub start_ms: i64
+    pub end_ms: i64
+    pub total_seconds: i64
+    pub useful_seconds: i64
+    pub apnea_seconds: i64
+    pub hypopnea_seconds: i64
+    pub settings: Settings
+    pub minutes: Vec<Minute>
+    pub raw: Vec<u8>
+    pub checksum: str
+}
+
+pub enum Bad { Header, Checksum }
+
+pub fn bad_text(b: Bad) -> str {
+    match b { .Header => "Invalid SEFAM Nea session header", .Checksum => "SEFAM Nea session checksum mismatch" }
+}
+
+pub fn has_header(raw: [u8]) -> bool { raw.len() >= 10 && raw[0] == 0xA1u8 && raw[1] == 0xFEu8 }
+
+@overflow(wrap)
+pub fn checksum_holds(raw: [u8]) -> bool {
+    if !has_header(raw) || raw.len() < HEADER { return false }
+    let sum: u8 = 0
+    for b in raw[3..] { sum += b }
+    sum == raw[2]
+}
+
+fn tenths(b: u8) -> f64 { nea.num.round(b.to_f64() * 0.1, 1) }
+
+fn read_settings(b: [u8]) -> Settings {
+    Settings {
+        pressure: tenths(b[0]),
+        mask_leak: (b[1] & 0x3Fu8).to_i64(),
+        mask_category: (b[1] >> 6u8).to_i64(),
+        ramp_pressure: tenths(b[2]),
+        ramp_minutes: b[3].to_i64(),
+        max_ramp_minutes: b[4].to_i64(),
+        flags: b[5].to_i64(),
+        comfort_level: nea.protocol.comfort_level(b[5]),
+        max_pressure: tenths(b[6]),
+        min_pressure: tenths(b[7]),
+        is_auto: b[8] > 0u8,
+        auto_memory: b[9].to_i64(),
+        apnea_limit: tenths(b[10]),
+        run_limit: tenths(b[11]),
+        calibration: b[12].to_i64(),
+        humidifier: b[13].to_i64(),
+        heated_tube: b[14].to_i64(),
+        source: b[15].to_i64(),
+    }
+}
+
+pub fn Settings.mode(s: Settings) -> str { if s.is_auto { "APAP" } else { "CPAP" } }
+
+pub fn Settings.write(s: Settings, mut w: nea.json.Writer) {
+    w.open()
+    w.real("pap_pressure", s.pressure)
+    w.int("mask_leak_setting", s.mask_leak)
+    w.int("mask_category", s.mask_category)
+    w.real("comfort_pressure", s.ramp_pressure)
+    w.int("ramp_minutes", s.ramp_minutes)
+    w.int("max_ramp_minutes", s.max_ramp_minutes)
+    w.int("enable_disable_flag", s.flags)
+    w.int("comfort_level", s.comfort_level)
+    w.real("max_pressure", s.max_pressure)
+    w.real("min_pressure", s.min_pressure)
+    w.int("auto_cpap_function", if s.is_auto { 1 } else { 0 })
+    w.text("therapy_mode", s.mode())
+    w.int("mem_auto_cpap", s.auto_memory)
+    w.real("max_press_on_apnea", s.apnea_limit)
+    w.real("max_press_on_run_lid", s.run_limit)
+    w.int("calibration_flag", s.calibration)
+    w.int("humidifier_level", s.humidifier)
+    w.int("heated_tube_level", s.heated_tube)
+    w.int("setting_source", s.source)
+    w.close()
+}
+
+/// The leak every mask is meant to have at this pressure, in the device's units, rounded down.
+fn intended_leak(mask_leak: i64, pressure_tenths: u8) -> i64 {
+    if mask_leak < 20 || mask_leak > 60 || pressure_tenths == 0u8 { return 0 }
+    let factor = (mask_leak.to_f64() * 100.0 / 60.0) / 120.0f64.sqrt()
+    (factor * pressure_tenths.to_f64().sqrt()).floor().to_i64()
+}
+
+fn read_minute(b: [u8], after_pause: bool, mask_leak: i64) -> Minute {
+    let mask_off = b[3] & 0x20u8 != 0u8
+    let no_breathing = b[3] & 0x40u8 != 0u8
+    let excess = std.num.max(b[1].to_i64() - intended_leak(mask_leak, b[0]), 0)
+    Minute {
+        pressure_tenths: b[0],
+        leak_raw: b[1],
+        oa: b[2] & 3u8,
+        ca: (b[2] >> 2u8) & 3u8,
+        oh: (b[2] >> 4u8) & 3u8,
+        ch: b[2] >> 6u8,
+        run: b[3] & 0x1Fu8,
+        mask_off,
+        no_breathing,
+        settings_changed: b[3] & 0x80u8 != 0u8,
+        snores: b[4] & 0x7Fu8,
+        ramp: b[4] & 0x80u8 != 0u8,
+        airway: b[5],
+        periodic: b[6],
+        useful: b[1] < 255u8 && !no_breathing && !after_pause && !mask_off,
+        leak_unintended: excess.to_f32() * 0.6f32,
+    }
+}
+
+pub fn Minute.leak_known(m: Minute) -> bool { m.leak_raw < 255u8 && !m.mask_off }
+
+pub fn Minute.pressure(m: Minute) -> f32 { m.pressure_tenths.to_f32() * 0.1f32 }
+
+pub fn Minute.leak_total(m: Minute) -> f32 { m.leak_raw.to_f32() * 0.6f32 }
+
+pub fn Minute.events(m: Minute) -> u64 { m.oa.to_u64() + m.ca.to_u64() + m.oh.to_u64() + m.ch.to_u64() }
+
+pub fn parse(raw: [u8], start_ptr: u32, end_ptr: u32) -> Session needs { std.sys.Clock } fails { Bad } {
+    if !has_header(raw) || raw.len() < HEADER { fail .Header }
+    if !checksum_holds(raw) { fail .Checksum }
+    let epoch = std.bytes.load_u32_le(raw, 10)
+    let zone = raw[20].to_i64()
+    let zone_minutes = (zone / 2 - 24) * 30 + if zone % 2 == 1 { 60 } else { 0 }
+    let civil = epoch.to_i64() + zone_minutes * 60
+    let total = std.bytes.load_u32_le(raw, 26).to_i64()
+    let paused = std.bytes.load_u32_le(raw, 30).to_i64() + std.bytes.load_u32_le(raw, 34).to_i64()
+    let spent = [std.bytes.load_u16_le(raw, 43 + i * 2).to_i64() for i in 0u64..8u64]
+    let settings = read_settings(raw[63..79])
+
+    let minutes: Vec<Minute> = Vec.with_capacity((raw.len() - HEADER) / MINUTE)
+    let after_pause = false
+    for i in 0..(raw.len() - HEADER) / MINUTE {
+        let m = read_minute(raw[HEADER + i * MINUTE..HEADER + (i + 1) * MINUTE], after_pause, settings.mask_leak)
+        after_pause = m.no_breathing
+        minutes.push(m)
+    }
+    let start_ms = nea.clock.instant(civil) * 1000 + std.bytes.load_u16_le(raw, 18).to_i64()
+    Session {
+        start_ptr,
+        end_ptr,
+        prev_ptr: std.bytes.load_u32_le(raw, 4),
+        epoch,
+        zone_minutes,
+        civil,
+        start_ms,
+        end_ms: start_ms + std.num.max(total, minutes.len().to_i64() * 60) * 1000,
+        total_seconds: total,
+        useful_seconds: std.num.max(total - paused, 0),
+        apnea_seconds: spent[0] + spent[1] + spent[4] + spent[5],
+        hypopnea_seconds: spent[2] + spent[3] + spent[6] + spent[7],
+        settings,
+        minutes,
+        raw: raw.to_vec(),
+        checksum: hex(std.crypto.sha256(raw))[..24].clone(),
+    }
+}
+
+pub fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes { out.push_hex(b.to_u64(), 2, std.enc.Case.Lower) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn Session.key(s: Session) -> str { "ble_qspi:${s.epoch}" }
+
+pub fn Session.sleep_date(s: Session) -> str { nea.clock.sleep_date(s.civil) }

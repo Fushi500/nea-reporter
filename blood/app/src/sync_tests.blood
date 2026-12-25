@@ -1,0 +1,345 @@
+/// A pretend Néa for the sync's tests: it serves generated recordings from a ring of memory and
+/// can lose a notification, damage a byte or stop answering.
+namespace nea.sync
+
+struct Trouble {
+    /// Loses this notification, counted from 1.
+    lose: u64 = 0
+    /// Damages this memory address each time it is read, for this many reads.
+    spoil_at: u32 = 0
+    spoil_times: u64 = 0
+    /// Answers this command with an error.
+    refuse: u8 = 0
+    needs_pairing: bool = false
+    absent_address: str = ""
+    nobody_near: bool = false
+    drops_link_at: u64 = 0
+}
+
+struct Pretend {
+    ring: nea.protocol.Ring
+    memory: Vec<u8>
+    newest: Vec<u8>
+    trouble: Trouble
+    joiner: nea.protocol.Joiner = nea.protocol.Joiner { parts: [] }
+    waiting: Vec<Vec<u8>> = []
+    asked: Vec<u8> = []
+    reads: Vec<(u32, u64)> = []
+    connects: Vec<str> = []
+    is_paired: bool = false
+    is_open: bool = false
+    heard: u64 = 0
+    sent: u64 = 0
+    /// Frames `nea.protocol.command` would not have built.
+    foreign: u64 = 0
+}
+
+service nea.sync.Bench {
+    fn asked() -> Vec<u8>;
+    fn reads() -> Vec<(u32, u64)>;
+    fn connects() -> Vec<str>;
+    fn foreign() -> u64;
+    fn is_open() -> bool;
+    /// Takes the device's trouble away, or gives it another.
+    fn trouble(move t: Trouble);
+}
+
+fn shared(move p: Pretend) -> std.sync.Shared<std.sync.Mutex<Pretend>> { std.sync.Shared.new_mutex<Pretend>(move p) }
+
+layer PretendNea(move state: std.sync.Shared<std.sync.Mutex<Pretend>>): nea.Radio, nea.sync.Bench needs { std.sys.Clock } {
+    fn scan() fails { nea.db.Failure } {}
+    fn heard(wait_ms: u64) -> Option<Heard> fails { nea.db.Failure } {
+        let n = std.sync.Shared.with_mutex(state) { mut p => p.heard += 1; if p.trouble.nobody_near { 0 } else { p.heard } }
+        match n {
+            1 => .Some(Heard { name: "Someone's headphones", address: "other", has_service: false })
+            2 => .Some(Heard { name: "1265R00000001BLE", address: "nea-1", has_service: false })
+            _ => { pause(wait_ms.to_i64()); .None }
+        }
+    }
+    fn connect(address: str, wait_ms: u64) -> u64 fails { nea.db.Failure } {
+        let is_absent = std.sync.Shared.with_mutex(state) { mut p =>
+            p.connects.push(address.clone())
+            p.is_open = p.trouble.absent_address != address
+            !p.is_open
+        }
+        if is_absent { pause(wait_ms.to_i64()); fail .Said { why: "Device with address $address was not found" } }
+        203
+    }
+    fn subscribe() fails { nea.db.Failure } {
+        let is_locked = std.sync.Shared.with_mutex(state) { mut p => p.trouble.needs_pairing && !p.is_paired }
+        if is_locked {
+            fail .Said { why: "Error Domain=CBATTErrorDomain Code=15 \"Encryption is insufficient.\"" }
+        }
+    }
+    fn offer_pairing() { std.sync.Shared.with_mutex(state) { mut p => p.is_paired = true } }
+    fn write(packet: [u8]) fails { nea.db.Failure } {
+        let is_lost = std.sync.Shared.with_mutex(state) { mut p => p.take(packet); p.trouble.drops_link_at > 0 && p.asked.len() >= p.trouble.drops_link_at }
+        if is_lost { fail .Said { why: "The Bluetooth connection was lost." } }
+    }
+    fn next(wait_ms: u64) -> Option<Vec<u8>> fails { nea.db.Failure } {
+        let got: Option<Vec<u8>> = std.sync.Shared.with_mutex(state) { mut p => (try p.waiting.remove(0)).ok() }
+        if got is .None { pause(wait_ms.to_i64()) }
+        got
+    }
+    fn close() { std.sync.Shared.with_mutex(state) { mut p => p.is_open = false } }
+    fn asked() -> Vec<u8> { std.sync.Shared.with_mutex(state) { mut p => p.asked.clone() } }
+    fn reads() -> Vec<(u32, u64)> { std.sync.Shared.with_mutex(state) { mut p => p.reads.clone() } }
+    fn connects() -> Vec<str> { std.sync.Shared.with_mutex(state) { mut p => p.connects.clone() } }
+    fn foreign() -> u64 { std.sync.Shared.with_mutex(state) { mut p => p.foreign } }
+    fn is_open() -> bool { std.sync.Shared.with_mutex(state) { mut p => p.is_open } }
+    fn trouble(move t: Trouble) { std.sync.Shared.with_mutex(state) { mut p => p.trouble = t.clone(); p.sent = 0; p.heard = 0 } }
+}
+
+@overflow(wrap)
+fn answer(opcode: u8, body: [u8]) -> Vec<u8> {
+    let f: Vec<u8> = ['@', 0u8, body.len().to_u8(), 2u8, opcode]
+    f.push_bytes(body)
+    f.push(0xFDu8)
+    let sum: u8 = 0
+    for b in f { sum += b }
+    f.push(sum)
+    f
+}
+
+/// Queues a frame the way the device sends it: in one packet when it fits, else in numbered parts.
+fn Pretend.reply(mut p: Pretend, frame: [u8]) {
+    let parts: Vec<Vec<u8>> = []
+    if frame.len() <= 60 { parts.push(frame.to_vec()) } else {
+        let total = (frame.len() + 55) / 56
+        for i in 0..total {
+            let part: Vec<u8> = ['#', '#', total.to_u8(), (i + 1).to_u8()]
+            part.push_bytes(frame[i * 56..std.num.min(frame.len(), (i + 1) * 56)])
+            parts.push(part)
+        }
+    }
+    for part in move parts {
+        p.sent += 1
+        if p.sent != p.trouble.lose { p.waiting.push(part) }
+    }
+}
+
+fn Pretend.take(mut p: Pretend, packet: [u8]) {
+    let .Some(frame) = p.joiner.feed(packet) else { return }
+    let args = frame[5..frame.len() - 2].to_vec()
+    let own = try nea.protocol.command(frame[4], args)
+    if !(own is .Ok(f) && f == frame) { p.foreign += 1 }
+    p.asked.push(frame[4])
+    if frame[4] == p.trouble.refuse { p.reply(answer(0xFBu8, [])); return }
+    let body: Vec<u8> = []
+    match frame[4] {
+        'g' => body = [0x38u8, 0u8]
+        '&' => body.push_bytes("1265R00000001")
+        'i' => body.push_bytes("VER :A010600")
+        '+' => { body.push_u32_be(3600u32 * 1234u32); body.push(0u8) }
+        '!' => body = [0u8; 34].to_vec()
+        'Y' => {
+            body.push_u16_be(8u16)
+            for n in [p.ring.start, p.ring.size, p.ring.last, p.ring.flash_start] { body.push_u32_be(n) }
+        }
+        'C' => body = p.newest.clone()
+        'U' => { p.memory_answer(args); return }
+        _ => {}
+    }
+    p.reply(answer(frame[4], body))
+}
+
+/// A block of memory in frames of 50 bytes, then the short one that ends it.
+fn Pretend.memory_answer(mut p: Pretend, args: [u8]) {
+    let at = std.bytes.load_u32_be(args, 0)
+    let size = std.bytes.load_u16_be(args, 4).to_u64()
+    p.reads.push((at, size))
+    let data: Vec<u8> = []
+    for i in 0..size {
+        let where_ = at + i.to_u32()
+        let b = p.memory[(where_ - p.ring.start).to_u64()]
+        if where_ == p.trouble.spoil_at && p.trouble.spoil_times > 0 { b = b ^ 0x01u8; p.trouble.spoil_times -= 1 }
+        data.push(b)
+    }
+    let from: u64 = 0
+    while from < size {
+        let to = std.num.min(size, from + 50)
+        let body: Vec<u8> = if from == 0 { [args[4], args[5]] } else { [] }
+        body.push_bytes(data[from..to])
+        p.reply(answer('U', body))
+        from = to
+    }
+    p.reply(answer('U', [0u8]))
+}
+
+/// One generated recording, laid out like `make_synthetic_ble_sessions` does.
+@overflow(wrap)
+fn recording(index: u64, minutes: u64, older: u32) -> Vec<u8> {
+    let b: Vec<u8> = [0u8; 79].to_vec()
+    b[0] = 0xA1u8
+    b[1] = 0xFEu8
+    b[3] = 4u8
+    b[20] = 0x35u8
+    let epoch = 1793052000u32 + index.to_u32() * 86400u32
+    let seconds = minutes.to_u32() * 60u32
+    for i in 0u64..4u64 {
+        let shift = (i * 8).to_u32()
+        b[4 + i] = ((older >> shift) & 0xFFu32).to_u8()
+        b[10 + i] = ((epoch >> shift) & 0xFFu32).to_u8()
+        b[26 + i] = ((seconds >> shift) & 0xFFu32).to_u8()
+    }
+    let settings = [80u8, 0x5Eu8, 40u8, 10u8, 30u8, 0x0Bu8, 140u8, 70u8, 60u8, 60u8, 60u8, 120u8, 0x79u8, 4u8, 3u8, 1u8]
+    for i in 0u64..16u64 { b[63 + i] = settings[i] }
+    for m in 0..minutes {
+        b.push_bytes([(68 + (m * 7 + index) % 50).to_u8(), (38 + m * 3 % 30).to_u8(), if m % 35 == 3 { 1u8 } else { 0u8 }, 0u8, (m % 4).to_u8(), 180u8, 0u8])
+    }
+    let sum: u8 = 0
+    for x in b[3..] { sum += x }
+    b[2] = sum
+    b
+}
+
+const START: u32 = 0x60010000u32
+
+/// A device with `count` recordings whose first one begins `offset` bytes into a ring of `size`.
+fn device(count: u64, minutes: u64, size: u32, offset: u32) -> Pretend {
+    let ring = nea.protocol.Ring { flash_size: 8u16, start: START, size, last: 0u32, flash_start: 0x60000000u32 }
+    let memory: Vec<u8> = [0xFFu8 for _ in 0u32..size]
+    let at = START + offset
+    let older = 0u32
+    for i in 0..count {
+        let raw = recording(i, minutes, older)
+        for k in 0..raw.len() { memory[(ring.advance(at, k.to_i64()) - START).to_u64()] = raw[k] }
+        older = at
+        at = ring.advance(at, raw.len().to_i64())
+    }
+    ring.last = at
+    Pretend { ring, memory, newest: recording(count, 0, older), trouble: Trouble {} }
+}
+
+const EACH: u32 = 499u32
+
+fn wanted() -> Wanted { Wanted { db: "" } }
+
+fn at_home() -> Heard { Heard { name: "1265R00000001BLE", address: "nea-1", has_service: true } }
+
+fn starts(r: Reading) -> Vec<i64> { [(s.epoch.to_i64() - 1793052000) / 86400 for s in r.sessions] }
+
+fn nothing() -> std.Set<str> { std.Set.new() }
+
+test "reads every recording, oldest first, in blocks of at most 98 bytes" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, PretendNea(shared(device(5, 60, 0x4000u32, 0u32))) } {
+        let r = visit(at_home(), nothing(), wanted())?
+        assert starts(r) == [0, 1, 2, 3, 4]
+        assert r.warnings.len() == 0 && !r.stopped_early
+        assert r.device.serial == "1265R00000001" && r.device.firmware == "VER :A010600" && r.device.hours_seconds == 3600u32 * 1234u32
+        for i in 0u64..5u64 { assert r.sessions[i].raw == recording(i, 60, r.sessions[i].prev_ptr) }
+        let reads = nea.sync.Bench.reads()
+        assert reads.view_of().all({ x => x.1 <= 98 })
+        // A header, then 420 bytes of minutes in five blocks.
+        assert reads.len() == 30
+        assert nea.sync.Bench.asked()[..7] == ['g', '&', 'i', '+', '!', 'Y', 'C']
+        assert nea.sync.Bench.foreign() == 0
+        assert !nea.sync.Bench.is_open()
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("[BLE]   [1] 2026-10-30 00:00 · 1.00h · 60 min")
+    }
+}
+
+test "follows the ring past its end, also inside a header" {
+    // The second recording's header, its minutes, or the whole recording cross the end.
+    for offset in [0x4000u32 - EACH - 40u32, 0x4000u32 - EACH - 200u32, 0x4000u32 - EACH, 0x4000u32 - EACH - 79u32] {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Null, PretendNea(shared(device(4, 60, 0x4000u32, offset))) } {
+            let r = visit(at_home(), nothing(), wanted())?
+            assert starts(r) == [0, 1, 2, 3]
+            assert r.warnings.len() == 0
+            for s in r.sessions { assert nea.session.checksum_holds(s.raw) }
+            assert nea.sync.Bench.reads().view_of().all({ x => x.0 >= START && x.0.to_u64() + x.1 <= START.to_u64() + 0x4000 })
+            assert nea.sync.Bench.foreign() == 0
+        }
+    }
+}
+
+test "a lost notification is asked for again" {
+    for lost in 1u64..=60u64 {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Null, PretendNea(shared(Pretend { trouble: Trouble { lose: lost }, ..device(2, 60, 0x4000u32, 0u32) })) } {
+            let r = visit(at_home(), nothing(), wanted())?
+            assert starts(r) == [0, 1]
+            assert r.warnings.len() == 0
+            assert nea.sync.Bench.foreign() == 0
+        }
+    }
+}
+
+test "a byte damaged once is read again; damaged for good, it ends the walk with a warning" {
+    let spoiled = START + EACH + 200u32
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, PretendNea(shared(Pretend { trouble: Trouble { spoil_at: spoiled, spoil_times: 1 }, ..device(3, 60, 0x4000u32, 0u32) })) } {
+        let r = visit(at_home(), nothing(), wanted())?
+        assert starts(r) == [0, 1, 2]
+        assert r.warnings.len() == 0
+        // The second try reads the whole recording, header included.
+        assert nea.sync.Bench.reads().len() == 18 + 6
+    }
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, PretendNea(shared(Pretend { trouble: Trouble { spoil_at: spoiled, spoil_times: 99 }, ..device(3, 60, 0x4000u32, 0u32) })) } {
+        let r = visit(at_home(), nothing(), wanted())?
+        assert starts(r) == [2]
+        assert r.warnings == ["Session at 0x600101f3 (499B) failed checksum; stopping ring walk"]
+    }
+}
+
+test "stops at a stored recording, unless everything is wanted again" {
+    let known: std.Set<str> = std.Set.new()
+    let _ = known.insert("ble_qspi:1793138400")
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, PretendNea(shared(device(4, 60, 0x4000u32, 0u32))) } {
+        let r = visit(at_home(), known, wanted())?
+        assert starts(r) == [2, 3] && r.stopped_early
+        let all = visit(at_home(), known, Wanted { full: true, ..wanted() })?
+        assert starts(all) == [0, 1, 2, 3] && !all.stopped_early
+        let two = visit(at_home(), nothing(), Wanted { max_sessions: 2, ..wanted() })?
+        assert starts(two) == [2, 3] && !two.stopped_early
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Reached already-synced session ble_qspi:1793138400; stopping early (fetched 2 new session(s)).")
+    }
+}
+
+test "says why the device could not be read" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, PretendNea(shared(Pretend { trouble: Trouble { refuse: 'Y' }, ..device(1, 60, 0x4000u32, 0u32) })) } {
+        let r = try visit(at_home(), nothing(), wanted())
+        assert r is .Err(e) && nea.db.failure_text(e) == "Device returned invalid/error frame for b'@Y' (chk_ok=True, err=True, hex=40000002fbfd3a)"
+        assert !nea.sync.Bench.is_open()
+    }
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, PretendNea(shared(Pretend { trouble: Trouble { drops_link_at: 9 }, ..device(1, 60, 0x4000u32, 0u32) })) } {
+        let r = try visit(at_home(), nothing(), wanted())
+        assert r is .Err(e) && nea.db.failure_text(e) == "The Bluetooth connection was lost."
+        assert !nea.sync.Bench.is_open()
+    }
+}
+
+test "offers to pair once when the device asks for it" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, PretendNea(shared(Pretend { trouble: Trouble { needs_pairing: true }, ..device(1, 60, 0x4000u32, 0u32) })) } {
+        assert starts(visit(at_home(), nothing(), wanted())?) == [0]
+    }
+    assert explain("Error Domain=CBATTErrorDomain Code=15 \"x\"").starts_with("BLE pairing required")
+    assert explain("Bluetooth access is denied by the user").starts_with("macOS Bluetooth permission denied.")
+    assert explain("Bluetooth is turned off") == "Bluetooth is turned off on this computer. Enable Bluetooth and retry."
+}
+
+test "knows a Néa by its name" {
+    assert is_nea_name("1265R00000001BLE") && is_nea_name("x1282r12345678ble2")
+    assert !is_nea_name("1265R0000001BLE") && !is_nea_name("1264R00000001BLE") && !is_nea_name("") && !is_nea_name("1265R")
+}
+
+test "stores what it read and next time goes straight to the same device" {
+    provide { std.sys.Host } {
+        let folder = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/nea-sync-test-${std.sys.Clock.now()}"
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        let w = Wanted { db: "$folder/nea.sqlite", raw_dir: .Some("$folder/raw") }
+        provide { std.sys.Clock.Test, PretendNea(shared(device(3, 60, 0x4000u32, 0u32))) } {
+            let first = run(w)?
+            assert first.added == 3 && first.archive is .Some(_)
+            let again = run(w)?
+            assert again.read == 0 && again.stopped_early
+            assert nea.sync.Bench.connects() == ["nea-1", "nea-1"]
+            // The remembered address no longer answers, so it listens for the device again.
+            nea.sync.Bench.trouble(Trouble { absent_address: "nea-1" })
+            let gone = try run(w)
+            assert gone is .Err(e) && nea.db.failure_text(e) == "Device with address nea-1 was not found"
+            nea.sync.Bench.trouble(Trouble { absent_address: "nea-1", nobody_near: true })
+            let nobody = try run(w)
+            assert nobody is .Err(e2) && nea.db.failure_text(e2).starts_with("No SEFAM Néa Auto found over Bluetooth.")
+            assert nea.sync.Bench.foreign() == 0
+        }
+    }
+}

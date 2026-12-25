@@ -1,0 +1,319 @@
+/// Turns a card recording into the figures and signals the database keeps. The arithmetic follows
+/// the Python version step by step, 32-bit where NumPy worked in 32 bits.
+namespace nea.night
+
+const NO_SAMPLE: u8 = nea.card.NO_SAMPLE
+const SMOOTHING_SECONDS: u64 = 10
+const OFF_BELOW: u8 = 20u8
+const OFF_SECONDS: u64 = 10
+
+@derive(Copy)
+struct Span { from_ms: i64, to_ms: i64 }
+
+@derive(Copy)
+pub struct Slice { pub start_ms: i64, pub end_ms: i64, pub is_on: bool }
+
+pub struct Figures {
+    pub usage: f64 = 0.0
+    pub slices: Vec<Slice> = []
+    pub events: Vec<nea.wave.Event> = []
+    pub chunks: Vec<nea.wave.Chunk> = []
+    pub has_waveforms: bool = false
+    pub pressure: Option<nea.num.Spread> = .None
+    pub breathing_out: Option<nea.num.Spread> = .None
+    pub breathing_in: Option<nea.num.Spread> = .None
+    pub leak_total: Option<nea.num.Spread> = .None
+    pub leak: Option<nea.num.Spread> = .None
+    pub large_leak_seconds: f64 = 0.0
+    pub large_leak_pct: f64 = 0.0
+    pub breaths: Option<Breaths> = .None
+}
+
+@derive(Copy)
+pub struct Breaths { pub rate: f64, pub volume: f64, pub minute_volume: f64 }
+
+/// A signal with its missing samples marked, so no value has to stand for "missing".
+struct Values { at: Vec<f32>, known: Vec<bool> }
+
+fn Values.empty() -> Values { Values { at: [], known: [] } }
+
+fn Values.packed(v: Values) -> Vec<i16> { [if v.known[i] { nea.wave.pack(v.at[i]) } else { nea.wave.MISSING } for i in 0..v.at.len()] }
+
+fn Values.spread(v: Values) -> Option<nea.num.Spread> {
+    let xs: Vec<f32> = Vec.with_capacity(v.at.len())
+    for i in 0..v.at.len() { if v.known[i] { xs.push(v.at[i]) } }
+    nea.num.spread(mut xs)
+}
+
+/// Stretches of 10 seconds or more in which the blower stood still.
+fn off_spans(samples: [u8], rate: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let step = (1000 / rate).to_i64()
+    let from: Option<u64> = .None
+    for i in 0..samples.len() + 1 {
+        let off = i < samples.len() && (samples[i] == NO_SAMPLE || samples[i] < OFF_BELOW)
+        if off { if from is .None { from = .Some(i) }; continue }
+        if from is .Some(a) {
+            if i - a >= OFF_SECONDS * rate { out.push(Span { from_ms: a.to_i64() * step, to_ms: i.to_i64() * step }) }
+            from = .None
+        }
+    }
+    out
+}
+
+fn clear_off(mut known: Vec<bool>, off: [Span], rate: u64) {
+    let step = (1000 / rate).to_i64()
+    if step <= 0 { return }
+    for s in off {
+        let to = std.num.min(known.len(), ((s.to_ms + step - 1) / step).to_u64())
+        for i in (s.from_ms / step).to_u64()..to { known[i] = false }
+    }
+}
+
+fn slices(start: i64, end: i64, off: [Span]) -> Vec<Slice> {
+    let out: Vec<Slice> = []
+    let at = start
+    for s in off {
+        let a = std.num.clamp(start + s.from_ms, start, end)
+        let b = std.num.clamp(start + s.to_ms, start, end)
+        if a > at { out.push(Slice { start_ms: at, end_ms: a, is_on: true }) }
+        if b > a { out.push(Slice { start_ms: a, end_ms: b, is_on: false }) }
+        at = std.num.max(at, b)
+    }
+    if at < end || off.len() == 0 { out.push(Slice { start_ms: at, end_ms: end, is_on: true }) }
+    out
+}
+
+/// A centred average over the known samples around each known sample.
+fn smooth(v: Values, window: u64) -> Values {
+    let n = v.at.len()
+    let half = (window | 1) / 2
+    let sums: Vec<f64> = Vec.with_capacity(n + 1)
+    let counts: Vec<u32> = Vec.with_capacity(n + 1)
+    let sum = 0.0
+    let count = 0u32
+    sums.push(0.0)
+    counts.push(0u32)
+    for i in 0..n {
+        if v.known[i] { sum += v.at[i].to_f64(); count += 1u32 }
+        sums.push(sum)
+        counts.push(count)
+    }
+    let at: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        if !v.known[i] { at.push(0.0f32); continue }
+        let lo = if i > half { i - half } else { 0 }
+        let hi = std.num.min(n, i + half + 1)
+        at.push(((sums[hi] - sums[lo]) / (counts[hi] - counts[lo]).to_f64()).to_f32())
+    }
+    Values { at, known: v.known.clone() }
+}
+
+/// NumPy's 5th percentile of 32-bit values.
+fn fifth_percentile(mut xs: Vec<f32>) -> f64 {
+    std.slice.sort_f32(mut xs.view_of_mut())
+    let at = (xs.len() - 1).to_f64() * 0.05
+    let low = at.to_u64()
+    if low + 1 >= xs.len() { return xs[xs.len() - 1].to_f64() }
+    let part = at - low.to_f64()
+    let gap = xs[low + 1] - xs[low]
+    if part >= 0.5 { (xs[low + 1] - gap * (1.0 - part).to_f32()).to_f64() } else { (xs[low] + gap * part.to_f32()).to_f64() }
+}
+
+/// Typical breathing rate, breath volume (mL) and minute volume (L), from the patient's own flow.
+fn breaths(flow: Values, rate: u64, marks: [u8]) -> Option<Breaths> {
+    let n = flow.at.len()
+    if n < rate * 10 { return .None }
+    let has_marks = marks.len() == n
+    let sums: Vec<f64> = Vec.with_capacity(n + 1)
+    let gaps: Vec<u32> = Vec.with_capacity(n + 1)
+    let sum = 0.0
+    let gap = 0u32
+    sums.push(0.0)
+    gaps.push(0u32)
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let was = false
+    for i in 0..n {
+        let in_breath = flow.known[i] && if has_marks { marks[i] & 0x20u8 != 0u8 && marks[i] != NO_SAMPLE } else { flow.at[i] > 2.5f32 }
+        if in_breath != was { if in_breath { starts.push(i) } else { ends.push(i) } }
+        was = in_breath
+        if !flow.known[i] { gap += 1u32 } else if flow.at[i] > 0.0f32 { sum += flow.at[i].to_f64() }
+        sums.push(sum)
+        gaps.push(gap)
+    }
+    if was { ends.push(n) }
+    if starts.len() < 5 { return .None }
+    let dt = 1.0 / rate.to_f64()
+    let rates: Vec<f64> = []
+    let volumes: Vec<f64> = []
+    let minutes: Vec<f64> = []
+    for i in 0..starts.len() - 1 {
+        let length = (starts[i + 1] - starts[i]).to_f64() * dt
+        let inhaling = (ends[i] - starts[i]).to_f64() * dt
+        let volume = (sums[ends[i]] - sums[starts[i]]) * (dt * (1000.0 / 60.0))
+        if length < 1.5 || length > 12.0 || inhaling < 0.3 || volume < 80.0 || volume > 2500.0 || gaps[ends[i]] != gaps[starts[i]] { continue }
+        let per_minute = 60.0 / length
+        rates.push(per_minute)
+        volumes.push(volume)
+        minutes.push(volume * 0.001 * per_minute)
+    }
+    if rates.len() < 5 { return .None }
+    .Some(Breaths {
+        rate: nea.num.round(nea.num.median(mut rates), 1),
+        volume: nea.num.round(nea.num.median(mut volumes), 0),
+        minute_volume: nea.num.round(nea.num.median(mut minutes), 2),
+    })
+}
+
+fn add_chunks(mut f: Figures, channel: str, v: Values, rate: u64, start_ms: i64) {
+    for c in move nea.wave.chunks(channel, v.packed(), rate, start_ms) { f.chunks.push(move c) }
+}
+
+/// `settings` are the ones in force: this recording's, or the last ones an earlier one carried.
+pub fn figures(r: nea.card.Recording, settings: nea.card.Settings, start_ms: i64) -> Figures {
+    let f = Figures {}
+    let end_ms = start_ms + (r.records * nea.card.RECORD_SECONDS * 1000).to_i64()
+    let nothing: Vec<u8> = []
+    let marks: Vec<u8> = if r.track("DET") is .Some(t) { t.samples.clone() } else { nothing }
+    let flow_rate = r.rate("FLW")
+    let off: Vec<Span> = []
+
+    let therapy = Values.empty()
+    let pressure_rate: u64 = 0
+    let mask = Values.empty()
+    if r.track("PRE") is .Some(t) {
+        pressure_rate = t.signal.rate
+        off = off_spans(t.samples, pressure_rate)
+        let known = [b != NO_SAMPLE for b in t.samples]
+        clear_off(mut known, off, pressure_rate)
+        mask = Values { at: [b.to_f32() * 0.1f32 for b in t.samples], known }
+        therapy = smooth(mask, pressure_rate * SMOOTHING_SECONDS)
+        f.pressure = therapy.spread()
+        if marks.len() > 0 && flow_rate > 0 {
+            let inward: Vec<f32> = []
+            let outward: Vec<f32> = []
+            for i in 0..mask.at.len() {
+                let mark = marks[std.num.min(i * flow_rate / pressure_rate, marks.len() - 1)]
+                if !mask.known[i] || mark == NO_SAMPLE { continue }
+                if mark & 0x20u8 != 0u8 { inward.push(mask.at[i]) } else { outward.push(mask.at[i]) }
+            }
+            if inward.len() > 10 { f.breathing_in = nea.num.spread(mut inward) }
+            if outward.len() > 10 { f.breathing_out = nea.num.spread(mut outward) }
+        }
+    }
+    f.slices = slices(start_ms, end_ms, off)
+    let used: i64 = 0
+    for s in f.slices { if s.is_on { used += s.end_ms - s.start_ms } }
+    f.usage = used.to_f64() / 1000.0
+
+    let total = Values.empty()
+    let leak = Values.empty()
+    let leak_rate: u64 = 0
+    if r.track("LK") is .Some(t) {
+        leak_rate = t.signal.rate
+        let known = [b != NO_SAMPLE for b in t.samples]
+        clear_off(mut known, off, leak_rate)
+        total = Values { at: [b.to_f32() * 0.6f32 for b in t.samples], known }
+        f.leak_total = total.spread()
+        if therapy.at.len() > 0 {
+            leak = unintended(total, therapy, pressure_rate, leak_rate, settings.mask_leak)
+            f.leak = leak.spread()
+            let large: u64 = 0
+            for i in 0..leak.at.len() { if leak.known[i] && leak.at[i] > nea.session.LARGE_LEAK { large += 1 } }
+            f.large_leak_seconds = large.to_f64() / leak_rate.to_f64()
+            if f.usage > 0.0 { f.large_leak_pct = f.large_leak_seconds / f.usage * 100.0 }
+        }
+    }
+
+    let flow = Values.empty()
+    if r.track("FLW") is .Some(t) {
+        if r.track("LK") is .Some(lk) && t.signal.high != t.signal.low { flow = patient_flow(t, lk, off) }
+    }
+    if flow.at.len() > 0 {
+        f.breaths = breaths(flow, flow_rate, marks)
+        add_chunks(mut f, "flow", flow, flow_rate, start_ms)
+    }
+    add_chunks(mut f, "mask_pressure", mask, pressure_rate, start_ms)
+    add_chunks(mut f, "therapy_pressure", therapy, pressure_rate, start_ms)
+    add_chunks(mut f, "leak_total", total, leak_rate, start_ms)
+    add_chunks(mut f, "leak_unintentional", leak, leak_rate, start_ms)
+    f.has_waveforms = flow.at.len() > 0 || mask.at.len() > 0
+    f.events = events(r, start_ms, end_ms)
+    f
+}
+
+/// The leak beyond what the mask's vent lets out, which grows with the square root of pressure.
+/// Without the mask's own figure the vent is estimated from the quietest moments.
+fn unintended(total: Values, therapy: Values, pressure_rate: u64, leak_rate: u64, mask_leak: Option<i64>) -> Values {
+    let n = total.at.len()
+    let pressure: Vec<f32> = Vec.with_capacity(n)
+    let known: Vec<bool> = Vec.with_capacity(n)
+    let measured: u64 = 0
+    for i in 0..n {
+        let k = std.num.min(i * pressure_rate / leak_rate, therapy.at.len() - 1)
+        let ok = total.known[i] && therapy.known[k] && therapy.at[k] > 0.5f32
+        pressure.push(therapy.at[k])
+        known.push(ok)
+        if ok { measured += 1 }
+    }
+    let vent = 34.0
+    if mask_leak is .Some(l) { vent = l.to_f64() }
+    else if measured > 30 {
+        let ratios: Vec<f32> = Vec.with_capacity(measured)
+        for i in 0..n { if known[i] { ratios.push(total.at[i] / (pressure[i] / 12.0f32).sqrt()) } }
+        vent = fifth_percentile(mut ratios)
+    }
+    let vent32 = vent.to_f32()
+    let at: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        if !known[i] { at.push(0.0f32); continue }
+        let over = total.at[i] - vent32 * (pressure[i] / 12.0f32).sqrt()
+        at.push(if over > 0.0f32 { over } else { 0.0f32 })
+    }
+    Values { at, known }
+}
+
+fn patient_flow(t: nea.card.Track, leak: nea.card.Track, off: [Span]) -> Values {
+    let gain = (t.signal.high - t.signal.low).to_f64() / 255.0
+    let zero = (-t.signal.low.to_f64() / gain).to_f32()
+    let gain32 = gain.to_f32()
+    let n = t.samples.len()
+    let at: Vec<f32> = Vec.with_capacity(n)
+    let known: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = i * leak.signal.rate / t.signal.rate
+        let inside = k < leak.samples.len()
+        let lk = if inside { leak.samples[k] } else { NO_SAMPLE }
+        at.push((t.samples[i].to_f32() - zero) * gain32 - lk.to_f32() * 0.6f32)
+        known.push(t.samples[i] != NO_SAMPLE && inside && lk != NO_SAMPLE)
+    }
+    clear_off(mut known, off, t.signal.rate)
+    Values { at, known }
+}
+
+fn events(r: nea.card.Recording, start_ms: i64, end_ms: i64) -> Vec<nea.wave.Event> {
+    let out: Vec<nea.wave.Event> = []
+    if r.header.epoch == 0 { return out }
+    for e in r.log {
+        if e.code < 3u8 || e.code > 8u8 { continue }
+        let offset = (e.epoch - r.header.epoch) * 1000
+        if offset < 0 || offset > end_ms - start_ms { continue }
+        // Only the two apneas carry a length, in tenths of a second.
+        let seconds = if e.code <= 4u8 { e.arg.to_f64() / 10.0 } else { 0.0 }
+        let at = start_ms + offset
+        out.push(nea.wave.Event {
+            code: e.code.to_i64(), start_ms: at - (seconds * 1000.0).round_ties_even().to_i64(), end_ms: at, seconds: nea.num.round(seconds, 1),
+        })
+    }
+    out
+}
+
+test "a pause of the blower splits the night" {
+    let xs: Vec<u8> = []
+    for i in 0u64..100u64 { xs.push(if i >= 20 && i < 80 { 2u8 } else { 80u8 }) }
+    let off = off_spans(xs, 5)
+    assert off.len() == 1 && off[0].from_ms == 4000 && off[0].to_ms == 16000
+    let s = slices(1000, 21000, off)
+    assert s.len() == 3 && !s[1].is_on && s[1].start_ms == 5000 && s[2].end_ms == 21000
+}

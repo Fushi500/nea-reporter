@@ -1,0 +1,306 @@
+/// A pretend CoreBluetooth: Objective-C classes that answer like Apple's, so the whole way from a
+/// scan to a notification runs without a radio, a permission or a device.
+namespace nea_mac
+
+extern service Pretend {
+    fn attach(o: Obj, key: u64, value: Option<Obj>, policy: u64) = "objc_setAssociatedObject";
+    fn attached(o: Obj, key: u64) -> Option<Obj> = "objc_getAssociatedObject";
+    fn later(q: Obj, what: Obj, work: std.ffi.CFn<fn(Obj) -> ()>) = "dispatch_async_f";
+    fn method(c: Class, name: Sel) -> Option<Obj> = "class_getInstanceMethod";
+    fn types(method: Obj) -> std.ffi.CStr = "method_getTypeEncoding";
+
+    @objc_class("CBMutableService") fn service_class() -> Class;
+    @objc_class("CBMutableCharacteristic") fn characteristic_class() -> Class;
+    @objc_class("NSDictionary") fn dictionary_class() -> Class;
+    @objc_class("NSError") fn error_class() -> Class;
+    @objc("initWithType:primary:") fn init_service(o: Obj, uuid: Obj, primary: bool) -> Obj;
+    @objc("initWithType:properties:value:permissions:") fn init_characteristic(o: Obj, uuid: Obj, properties: u64, value: Option<Obj>, permissions: u64) -> Obj;
+    @objc("setCharacteristics:") fn set_characteristics(service_: Obj, list: Obj);
+    @objc("setValue:") fn set_value(characteristic: Obj, data: Obj);
+    @objc("dictionaryWithObject:forKey:") fn dictionary(c: Class, value: Obj, key: Obj) -> Obj;
+    @objc("errorWithDomain:code:userInfo:") fn error(c: Class, domain: Obj, code: i64, info: Obj) -> Obj;
+
+    @objc("centralManagerDidUpdateState:") fn state_changed(to: Obj, central: Obj);
+    @objc("centralManager:didDiscoverPeripheral:advertisementData:RSSI:") fn found(to: Obj, central: Obj, peripheral: Obj, advert: Obj, strength: Option<Obj>);
+    @objc("centralManager:didConnectPeripheral:") fn connected(to: Obj, central: Obj, peripheral: Obj);
+    @objc("centralManager:didDisconnectPeripheral:error:") fn ended(to: Obj, central: Obj, peripheral: Obj, error: Option<Obj>);
+    @objc("peripheral:didDiscoverServices:") fn services_found(to: Obj, peripheral: Obj, error: Option<Obj>);
+    @objc("peripheral:didDiscoverCharacteristicsForService:error:") fn characteristics_found(to: Obj, peripheral: Obj, service_: Obj, error: Option<Obj>);
+    @objc("peripheral:didUpdateNotificationStateForCharacteristic:error:") fn subscribed(to: Obj, peripheral: Obj, characteristic: Obj, error: Option<Obj>);
+    @objc("peripheral:didUpdateValueForCharacteristic:error:") fn valued(to: Obj, peripheral: Obj, characteristic: Obj, error: Option<Obj>);
+
+    @c_symbol("nea_mac_test_state_later") fn state_later() -> std.ffi.CFn<fn(Obj) -> ()>;
+    @c_symbol("nea_mac_test_value_later") fn value_later() -> std.ffi.CFn<fn(Obj) -> ()>;
+    @c_symbol("nea_mac_test_init") fn c_init() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj) -> Obj>;
+    @c_symbol("nea_mac_test_manager_state") fn c_manager_state() -> std.ffi.CFn<fn(Obj, Sel) -> i64>;
+    @c_symbol("nea_mac_test_scan") fn c_scan() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>, Option<Obj>) -> ()>;
+    @c_symbol("nea_mac_test_stop") fn c_stop() -> std.ffi.CFn<fn(Obj, Sel) -> ()>;
+    @c_symbol("nea_mac_test_retrieve") fn c_retrieve() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> Option<Obj>>;
+    @c_symbol("nea_mac_test_connect") fn c_connect() -> std.ffi.CFn<fn(Obj, Sel, Obj, Option<Obj>) -> ()>;
+    @c_symbol("nea_mac_test_cancel") fn c_cancel() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("nea_mac_test_delegate") fn c_delegate() -> std.ffi.CFn<fn(Obj, Sel, Option<Obj>) -> ()>;
+    @c_symbol("nea_mac_test_identifier") fn c_identifier() -> std.ffi.CFn<fn(Obj, Sel) -> Obj>;
+    @c_symbol("nea_mac_test_name") fn c_name() -> std.ffi.CFn<fn(Obj, Sel) -> Obj>;
+    @c_symbol("nea_mac_test_link_state") fn c_link_state() -> std.ffi.CFn<fn(Obj, Sel) -> i64>;
+    @c_symbol("nea_mac_test_services") fn c_services() -> std.ffi.CFn<fn(Obj, Sel) -> Option<Obj>>;
+    @c_symbol("nea_mac_test_discover") fn c_discover() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("nea_mac_test_discover_more") fn c_discover_more() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj) -> ()>;
+    @c_symbol("nea_mac_test_notify") fn c_notify() -> std.ffi.CFn<fn(Obj, Sel, bool, Obj) -> ()>;
+    @c_symbol("nea_mac_test_read") fn c_read() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("nea_mac_test_write") fn c_write() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, i64) -> ()>;
+    @c_symbol("nea_mac_test_longest") fn c_longest() -> std.ffi.CFn<fn(Obj, Sel, i64) -> u64>;
+}
+
+// What the pretend objects remember, by key.
+const DELEGATE: u64 = 1
+const QUEUE: u64 = 2
+const PERIPHERAL: u64 = 3
+const CENTRAL: u64 = 4
+const LINKED: u64 = 5
+const PAIRED: u64 = 6
+const SERVICES: u64 = 7
+const ANSWER: u64 = 8
+const LOCKED: u64 = 9
+
+const KEEP: u64 = 0x301
+const PLAIN: u64 = 0
+
+const ADDRESS: str = "11111111-2222-3333-4444-555555555555"
+
+fn recall(o: Obj, key: u64) -> Obj needs { Pretend } { Pretend.attached(o, key) ?? o }
+
+fn remember(o: Obj, key: u64, v: Option<Obj>) needs { Pretend } { Pretend.attach(o, key, v, if key == DELEGATE || key == QUEUE || key == CENTRAL { PLAIN } else { KEEP }) }
+
+@c_fn("nea_mac_test_state_later")
+pub fn state_later(central: Obj) { provide { Pretend } { Pretend.state_changed(recall(central, DELEGATE), central) } }
+
+@c_fn("nea_mac_test_value_later")
+pub fn value_later(peripheral: Obj) {
+    provide { Pretend } { Pretend.valued(recall(peripheral, DELEGATE), peripheral, recall(peripheral, ANSWER), .None) }
+}
+
+@c_fn("nea_mac_test_init")
+pub fn p_init(this: Obj, _cmd: Sel, delegate: Obj, queue: Obj) -> Obj {
+    provide { Apple, Pretend } {
+        remember(this, DELEGATE, .Some(delegate))
+        remember(this, QUEUE, .Some(queue))
+        let p = Apple.create(Apple.get_class(c"NeaPretendPeripheral") ?? Apple.object_class(), 0)
+        remember(this, PERIPHERAL, .Some(p))
+        remember(p, CENTRAL, .Some(this))
+        remember(p, LOCKED, .Some(p))
+        Apple.release(p)
+        Pretend.later(queue, this, Pretend.state_later())
+        this
+    }
+}
+
+@c_fn("nea_mac_test_manager_state")
+pub fn p_manager_state(_this: Obj, _cmd: Sel) -> i64 { 5 }
+
+@c_fn("nea_mac_test_scan")
+pub fn p_scan(this: Obj, _cmd: Sel, _services: Option<Obj>, _options: Option<Obj>) {
+    provide { Apple, Pretend } {
+        let list = Apple.array(Apple.array_class(), Apple.uuid(Apple.uuid_class(), text_object(SERVICE)))
+        let advert = Pretend.dictionary(Pretend.dictionary_class(), list, text_object("kCBAdvDataServiceUUIDs"))
+        Pretend.found(recall(this, DELEGATE), this, recall(this, PERIPHERAL), advert, .None)
+    }
+}
+
+@c_fn("nea_mac_test_stop")
+pub fn p_stop(_this: Obj, _cmd: Sel) {}
+
+@c_fn("nea_mac_test_retrieve")
+pub fn p_retrieve(_this: Obj, _cmd: Sel, _identifiers: Obj) -> Option<Obj> { .None }
+
+@c_fn("nea_mac_test_connect")
+pub fn p_connect(this: Obj, _cmd: Sel, peripheral: Obj, _options: Option<Obj>) {
+    provide { Pretend } {
+        remember(peripheral, LINKED, .Some(peripheral))
+        Pretend.connected(recall(this, DELEGATE), this, peripheral)
+    }
+}
+
+@c_fn("nea_mac_test_cancel")
+pub fn p_cancel(this: Obj, _cmd: Sel, peripheral: Obj) {
+    provide { Pretend } {
+        remember(peripheral, LINKED, .None)
+        remember(peripheral, LOCKED, .None)
+        Pretend.ended(recall(this, DELEGATE), this, peripheral, .None)
+    }
+}
+
+@c_fn("nea_mac_test_delegate")
+pub fn p_delegate(this: Obj, _cmd: Sel, delegate: Option<Obj>) { provide { Pretend } { remember(this, DELEGATE, delegate) } }
+
+@c_fn("nea_mac_test_identifier")
+pub fn p_identifier(_this: Obj, _cmd: Sel) -> Obj { provide { Apple } { Apple.init_identifier(Apple.alloc(Apple.identifier_class()), text_object(ADDRESS)) ?? _this } }
+
+@c_fn("nea_mac_test_name")
+pub fn p_name(_this: Obj, _cmd: Sel) -> Obj { provide { Apple } { text_object("1265R00000001BLE") } }
+
+@c_fn("nea_mac_test_link_state")
+pub fn p_link_state(this: Obj, _cmd: Sel) -> i64 { provide { Pretend } { if Pretend.attached(this, LINKED) is .None { 0 } else { 2 } } }
+
+@c_fn("nea_mac_test_services")
+pub fn p_services(this: Obj, _cmd: Sel) -> Option<Obj> { provide { Pretend } { Pretend.attached(this, SERVICES) } }
+
+fn characteristic(uuid: str) -> Obj needs { Apple, Pretend } {
+    Pretend.init_characteristic(Apple.alloc(Pretend.characteristic_class()), Apple.uuid(Apple.uuid_class(), text_object(uuid)), 0x10u64, .None, 1u64)
+}
+
+@c_fn("nea_mac_test_discover")
+pub fn p_discover(this: Obj, _cmd: Sel, uuids: Obj) {
+    provide { Apple, Pretend } {
+        let s = Pretend.init_service(Apple.alloc(Pretend.service_class()), Apple.at(uuids, 0), true)
+        Pretend.set_characteristics(s, Apple.array_with(Apple.array(Apple.array_class(), characteristic(NOTIFY)), characteristic(WRITE)))
+        remember(this, SERVICES, .Some(Apple.array(Apple.array_class(), s)))
+        Pretend.services_found(recall(this, DELEGATE), this, .None)
+    }
+}
+
+@c_fn("nea_mac_test_discover_more")
+pub fn p_discover_more(this: Obj, _cmd: Sel, _uuids: Obj, s: Obj) {
+    provide { Pretend } { Pretend.characteristics_found(recall(this, DELEGATE), this, s, .None) }
+}
+
+/// Refuses as the Néa does until the Mac is paired.
+@c_fn("nea_mac_test_notify")
+pub fn p_notify(this: Obj, _cmd: Sel, on: bool, which: Obj) {
+    provide { Apple, Pretend } {
+        let error: Option<Obj> = .None
+        if on && Pretend.attached(this, LOCKED) is .Some(_) {
+            let info = Pretend.dictionary(Pretend.dictionary_class(), text_object("Encryption is insufficient."), text_object("NSLocalizedDescription"))
+            error = .Some(Pretend.error(Pretend.error_class(), text_object("CBATTErrorDomain"), 15, info))
+        }
+        Pretend.subscribed(recall(this, DELEGATE), this, which, error)
+    }
+}
+
+@c_fn("nea_mac_test_read")
+pub fn p_read(this: Obj, _cmd: Sel, which: Obj) {
+    provide { Pretend } {
+        remember(this, LOCKED, .None)
+        Pretend.valued(recall(this, DELEGATE), this, which, .None)
+    }
+}
+
+/// Sends every packet back, from Apple's thread as the real one would.
+@c_fn("nea_mac_test_write")
+pub fn p_write(this: Obj, _cmd: Sel, data: Obj, _which: Obj, kind: i64) {
+    provide { Apple, Pretend } {
+        if kind != WITHOUT_RESPONSE { return }
+        let echo = characteristic(NOTIFY)
+        Pretend.set_value(echo, data)
+        remember(this, ANSWER, .Some(echo))
+        Pretend.later(recall(recall(this, CENTRAL), QUEUE), this, Pretend.value_later())
+    }
+}
+
+@c_fn("nea_mac_test_longest")
+pub fn p_longest(_this: Obj, _cmd: Sel, _kind: i64) -> u64 { 197 }
+
+/// Registers the pretend classes and returns the manager's.
+fn pretend_classes() -> Class needs { Apple, Pretend } {
+    if Apple.get_class(c"NeaPretendCentral") is .Some(known) { return known }
+    let p = Apple.new_class(Apple.object_class(), c"NeaPretendPeripheral", 0)
+    let _ = Apple.add_method(p, Apple.selector(c"setDelegate:"), Pretend.c_delegate().raw(), c"v@:@")
+    let _ = Apple.add_method(p, Apple.selector(c"identifier"), Pretend.c_identifier().raw(), c"@@:")
+    let _ = Apple.add_method(p, Apple.selector(c"name"), Pretend.c_name().raw(), c"@@:")
+    let _ = Apple.add_method(p, Apple.selector(c"state"), Pretend.c_link_state().raw(), c"q@:")
+    let _ = Apple.add_method(p, Apple.selector(c"services"), Pretend.c_services().raw(), c"@@:")
+    let _ = Apple.add_method(p, Apple.selector(c"discoverServices:"), Pretend.c_discover().raw(), c"v@:@")
+    let _ = Apple.add_method(p, Apple.selector(c"discoverCharacteristics:forService:"), Pretend.c_discover_more().raw(), c"v@:@@")
+    let _ = Apple.add_method(p, Apple.selector(c"setNotifyValue:forCharacteristic:"), Pretend.c_notify().raw(), c"v@:B@")
+    let _ = Apple.add_method(p, Apple.selector(c"readValueForCharacteristic:"), Pretend.c_read().raw(), c"v@:@")
+    let _ = Apple.add_method(p, Apple.selector(c"writeValue:forCharacteristic:type:"), Pretend.c_write().raw(), c"v@:@@q")
+    let _ = Apple.add_method(p, Apple.selector(c"maximumWriteValueLengthForType:"), Pretend.c_longest().raw(), c"Q@:q")
+    Apple.register_class(p)
+    let m = Apple.new_class(Apple.object_class(), c"NeaPretendCentral", 0)
+    let _ = Apple.add_method(m, Apple.selector(c"initWithDelegate:queue:"), Pretend.c_init().raw(), c"@@:@@")
+    let _ = Apple.add_method(m, Apple.selector(c"setDelegate:"), Pretend.c_delegate().raw(), c"v@:@")
+    let _ = Apple.add_method(m, Apple.selector(c"state"), Pretend.c_manager_state().raw(), c"q@:")
+    let _ = Apple.add_method(m, Apple.selector(c"scanForPeripheralsWithServices:options:"), Pretend.c_scan().raw(), c"v@:@@")
+    let _ = Apple.add_method(m, Apple.selector(c"stopScan"), Pretend.c_stop().raw(), c"v@:")
+    let _ = Apple.add_method(m, Apple.selector(c"retrievePeripheralsWithIdentifiers:"), Pretend.c_retrieve().raw(), c"@@:@")
+    let _ = Apple.add_method(m, Apple.selector(c"connectPeripheral:options:"), Pretend.c_connect().raw(), c"v@:@@")
+    let _ = Apple.add_method(m, Apple.selector(c"cancelPeripheralConnection:"), Pretend.c_cancel().raw(), c"v@:@")
+    Apple.register_class(m)
+    m
+}
+
+test "scans, connects, pairs, talks and lets go, twice" {
+    if std.os.target() is .MacOs {
+        provide { Apple, Pretend, std.sys.Clock.Live } {
+            let pool = Apple.pool()
+            defer Apple.end_pool(pool)
+            let c = Central { maker: .Some(pretend_classes()) }
+            for _ in 0u64..2u64 {
+                c.scan()?
+                let .Some(f) = c.next_found(1000)? else { assert false; return }
+                assert f.name == "1265R00000001BLE" && f.address == ADDRESS && f.has_service
+                assert c.connect(f.address, 1000)? == 200
+                let first = try c.subscribe()
+                assert first is .Err(e) && why(e).contains("Encryption is insufficient") && why(e).contains("Code=15")
+                c.offer_pairing()
+                c.subscribe()?
+                assert c.next(0)? is .None
+                for n in 0u64..200u64 {
+                    let packet: Vec<u8> = [((i * 7 + n) % 256).to_u8() for i in 0..n % 97 + 1]
+                    c.write(packet)?
+                    assert c.next(1000)? is .Some(back) && back == packet
+                }
+                c.close()
+                assert (try c.next(0)) is .Err(e2) && why(e2) == "The Bluetooth connection was lost."
+            }
+            // The address alone is enough: the device is looked for nearby.
+            assert c.connect(ADDRESS, 1000)? == 200
+            c.close()
+            let gone = try c.connect("11111111-2222-3333-4444-000000000000", 50)
+            assert gone is .Err(e) && why(e) == "Device with address 11111111-2222-3333-4444-000000000000 was not found"
+            c.close()
+            assert (try c.connect("not an address", 50)) is .Err(_)
+            c.close()
+        }
+    }
+}
+
+fn types_of(class: std.ffi.CStr, name: std.ffi.CStr) -> str needs { Apple, Pretend } {
+    let .Some(c) = Apple.get_class(class) else { return "missing" }
+    let .Some(m) = Pretend.method(c, Apple.selector(name)) else { return "missing" }
+    let all: [u8] = Pretend.types(m).to_str() ?? ""
+    let out = ""
+    // The numbers are only offsets.
+    for b in all { if !std.text.is_ascii_digit(b) { out.push_byte(b) } }
+    out
+}
+
+test "Apple's classes have the methods this file calls, with the same types" {
+    if std.os.target() is .MacOs {
+        provide { Apple, Pretend } {
+            let central = c"CBCentralManager"
+            assert types_of(central, c"initWithDelegate:queue:") == "@@:@@"
+            assert types_of(central, c"setDelegate:") == "v@:@"
+            assert types_of(central, c"state") == "q@:"
+            assert types_of(central, c"scanForPeripheralsWithServices:options:") == "v@:@@"
+            assert types_of(central, c"stopScan") == "v@:"
+            assert types_of(central, c"retrievePeripheralsWithIdentifiers:") == "@@:@"
+            assert types_of(central, c"connectPeripheral:options:") == "v@:@@"
+            assert types_of(central, c"cancelPeripheralConnection:") == "v@:@"
+            let device = c"CBPeripheral"
+            assert types_of(device, c"setDelegate:") == "v@:@"
+            assert types_of(device, c"identifier") == "@@:"
+            assert types_of(device, c"name") == "@@:"
+            assert types_of(device, c"state") == "q@:"
+            assert types_of(device, c"services") == "@@:"
+            assert types_of(device, c"discoverServices:") == "v@:@"
+            assert types_of(device, c"discoverCharacteristics:forService:") == "v@:@@"
+            assert types_of(device, c"setNotifyValue:forCharacteristic:") == "v@:B@"
+            assert types_of(device, c"readValueForCharacteristic:") == "v@:@"
+            assert types_of(device, c"writeValue:forCharacteristic:type:") == "v@:@@q"
+            assert types_of(device, c"maximumWriteValueLengthForType:") == "Q@:q"
+            assert types_of(c"CBService", c"characteristics") == "@@:"
+            assert types_of(c"CBService", c"UUID") == "@@:"
+            assert types_of(c"CBCharacteristic", c"value") == "@@:"
+        }
+    }
+}

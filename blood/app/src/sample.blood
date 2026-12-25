@@ -1,0 +1,135 @@
+/// Thirty made-up nights for looking around before the first real one. They are always the same,
+/// and go through the same steps as a card's recordings.
+namespace nea.sd
+
+const NIGHTS: u64 = 30
+/// Changes with what is made below, so an older file is not taken for this one.
+const EDITION: u64 = 1
+
+/// Where the made-up nights are kept. The file can be thrown away at any time.
+pub fn sample_path(folder: str) -> str { "$folder/made-up-nights-$EDITION.sqlite" }
+
+/// A row of numbers that looks random and is the same every time (splitmix64).
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state += 0x9E3779B97F4A7C15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+fn Dice.between(mut d: Dice, low: f64, high: f64) -> f64 { low + (high - low) * ((d.next() >> 11).to_f64() / 9007199254740992.0) }
+
+/// Makes the file unless it is there. It gets its name only when it is whole.
+pub fn make_sample(path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { nea.db.Failure } {
+    if std.sys.Fs.exists(path) ?? false { return }
+    let draft = "$path.${std.sys.Process.pid()}"
+    nea.db.with(draft) { mut db => {
+        // A few at a time: all the nights at once would take the memory of a full card.
+        let sum = Summary {}
+        for first in 0..NIGHTS / 6 {
+            let some = std.tasks.par_map([first * 6 + k for k in 0u64..6u64], { night => night_of(night) })
+            let all: Vec<nea.card.Recording> = []
+            for x in move some { for r in move x { all.push(move r) } }
+            nea.db.change(mut db) { mut db => take_in(mut db, "1265R/00000000", all, .None, "sd_card", mut sum)? }?
+        }
+        let _ = db.exec("PRAGMA journal_mode = DELETE") catch { _ => fail .Said { why: "Could not make the sample nights." } }
+    } }?
+    std.sys.Fs.rename(draft, path) catch { _ => fail .Said { why: "Could not keep the sample nights in $path." } }
+}
+
+/// One night's recordings; one night was slept in two parts.
+fn night_of(n: u64) -> Vec<nea.card.Recording> {
+    let d = Dice { state: 1265 + n * 7919 }
+    let last = std.time.days_from_civil(std.time.parse_date("2026-12-08") ?? std.time.civil_from_days(0))
+    let start = (last - (NIGHTS - 1 - n).to_i64()) * 86400 + 22 * 3600 + d.between(600.0, 5400.0).to_i64()
+    let hours = if n == 4 { 3.4 } else { d.between(6.3, 8.1) }
+    let seconds = (hours * 360.0).to_u64() * 10
+    if n != 17 { return [recording(n, 0, start, seconds, mut d)] }
+    let half = seconds / 20 * 10
+    [recording(n, 0, start, half, mut d), recording(n, 1, start + half.to_i64() + 1500, seconds - half, mut d)]
+}
+
+@derive(Copy)
+struct Pause { from: u64, to: u64, left: f64, code: u8 }
+
+/// The breathing, the pressure that answers it and the leak of `seconds` of sleep.
+fn recording(n: u64, part: u64, start: i64, seconds: u64, mut d: Dice) -> nea.card.Recording {
+    // The first weeks go worse than the last ones.
+    let rate = 4.4 - n.to_f64() * 0.075 + d.between(-0.9, 0.9)
+    let log: Vec<nea.card.LogEntry> = []
+    let pauses: Vec<Pause> = []
+    let t = d.between(400.0, 1500.0)
+    while t < seconds.to_f64() - 90.0 {
+        let roll = d.between(0.0, 1.0)
+        let code = if roll < 0.36 { 3u8 } else if roll < 0.5 { 4u8 } else if roll < 0.82 { 5u8 } else { 6u8 }
+        let long = d.between(11.0, 24.0)
+        let end = t.to_u64()
+        pauses.push(Pause { from: end - long.to_u64(), to: end, left: if code < 5u8 { 0.05 } else { 0.42 }, code })
+        log.push(entry(start, end, code, if code < 5u8 { long.to_i64() * 10 } else { 0 }))
+        t += 45.0 + -(1.0 - d.between(0.0, 0.999)).ln() * 3600.0 / rate
+    }
+    for code in [7u8, 8u8] {
+        let count = seconds.to_f64() / 3600.0 * d.between(3.5, 9.0)
+        for _ in 0..count.to_u64() { log.push(entry(start, d.between(60.0, seconds.to_f64() - 20.0).to_u64(), code, 0)) }
+    }
+    log.sort_by_key({ e => e.epoch })
+
+    let flow: Vec<u8> = Vec.with_capacity(seconds * 10)
+    let marks: Vec<u8> = Vec.with_capacity(seconds * 10)
+    let pressure: Vec<u8> = Vec.with_capacity(seconds * 5)
+    let leak: Vec<u8> = Vec.with_capacity(seconds)
+    let comfort = if n < 20 { 2.0 } else { 3.0 }
+    let need: f64 = 7.6
+    let slip = if n % 3 == 1 { d.between(0.3, 0.8) * seconds.to_f64() } else { -9999.0 }
+    let phase: f64 = 0.0
+    let tempo: f64 = 0.24
+    let depth: f64 = 1.0
+    let next: u64 = 0
+    let gain = 460.0 / 255.0
+    for s in 0..seconds {
+        while next < pauses.len() && pauses[next].to < s { if pauses[next].code % 2u8 == 1u8 { need += 0.9 }; next += 1 }
+        let left = if next < pauses.len() && pauses[next].from <= s { pauses[next].left } else { 1.0 }
+        need += (7.6 - need) / 2400.0 + d.between(-0.012, 0.012)
+        tempo += (0.25 - tempo) / 200.0 + d.between(-0.002, 0.002)
+        depth += (1.0 - depth) / 90.0 + d.between(-0.02, 0.02)
+        let base = std.num.clamp(4.5 + (need - 4.5) * std.num.min(s.to_f64() / 900.0, 1.0), 4.5, 14.0)
+        let since = s.to_f64() - slip
+        let slipping = if since >= 0.0 && since < 260.0 { 26.0 } else { 0.0 }
+        let vent = 34.0 * (base / 12.0).sqrt()
+        let lost = std.num.clamp(((vent + std.num.max(d.between(-1.4, 5.2), 0.0) + slipping) / 0.6).round_ties_even(), 0.0, 254.0)
+        // The first seconds hold no reading yet, as on a real card.
+        leak.push(if s < 10 { nea.card.NO_SAMPLE } else { lost.to_u8() })
+        for k in 0u64..10u64 {
+            phase += tempo * 0.1
+            let wave = (phase * 6.283185307179586).sin()
+            let air = if wave >= 0.0 { 31.0 * wave * (1.25 - 0.25 * wave) } else { 24.0 * wave }
+            let seen = air * depth * left + d.between(-0.9, 0.9) + lost * 0.6
+            flow.push(if s < 10 { nea.card.NO_SAMPLE } else { std.num.clamp((seen / gain + 180.0 / gain).round_ties_even(), 0.0, 254.0).to_u8() })
+            marks.push(if wave > 0.15 { 0x22u8 } else { 0x02u8 })
+            if k % 2 == 0 { pressure.push(if s < 10 { nea.card.NO_SAMPLE } else { std.num.clamp(((base + 0.35 * wave - if wave < 0.0 { -wave * 0.26 * comfort } else { 0.0 }) * 10.0).round_ties_even(), 0.0, 254.0).to_u8() }) }
+        }
+    }
+    let settings = nea.card.Settings {
+        is_known: true, min_pressure: .Some(6.0), max_pressure: .Some(14.0), ramp_pressure: .Some(4.5), ramp_minutes: .Some(15), humidifier: .Some(4),
+        mask_leak: .Some(34), comfort_level: .Some(comfort.to_i64()), circuit_mm: .Some(15), apnea_pressure: .Some(13.0), heated_tube: .Some(3),
+    }
+    let tracks: Vec<nea.card.Track> = [
+        nea.card.Track { signal: signal("FLW", 10, -180, 280), samples: move flow },
+        nea.card.Track { signal: signal("PRE", 5, 0, 25), samples: move pressure },
+        nea.card.Track { signal: signal("LK", 1, 0, 153), samples: move leak },
+        nea.card.Track { signal: signal("DET", 10, 0, 255), samples: move marks },
+    ]
+    nea.card.Recording {
+        folder: "DATA_${n * 2 + part}", path: "", header: nea.card.Header { serial: "1265R00000000", civil: start, epoch: start, len: 71, version: 3 },
+        created_by: "NEA_AUTO", firmware: "Made up", records: seconds / 10, signals: [t.signal.clone() for t in tracks], tracks, log, has_ahi: true, settings,
+        checksum: "made-up-$EDITION-$n-$part", warnings: [],
+    }
+}
+
+fn signal(name: str, rate: u64, low: i64, high: i64) -> nea.card.Signal { nea.card.Signal { name: name.clone(), rate, bits: 8, low, high } }
+
+fn entry(start: i64, at: u64, code: u8, arg: i64) -> nea.card.LogEntry { nea.card.LogEntry { epoch: start + at.to_i64(), code, arg, body: [] } }

@@ -1,0 +1,273 @@
+/// What a night comes down to, in plain Romanian, for someone who is no specialist. It explains the
+/// device's figures. It names no illness, and never says to change the pressure.
+namespace nea.verdict
+
+/// Fewer events than this in an hour is in order.
+pub const EVENTS: f64 = 5.0
+/// The mask should be worn at least this long.
+pub const WEAR_MINUTES: i64 = 240
+/// The mask sat well when the air it let out passed the device's large-leak mark for less than
+/// this part of the night, in percent.
+pub const LEAKING: f64 = 5.0
+/// So many nights in a row with too many events are for the doctor to see.
+pub const FOR_DOCTOR: u64 = 3
+/// A leak much longer than usual is told even when it stays under the limit.
+const LEAK_MORE_MINUTES: i64 = 15
+
+/// One night as the device told it. `.None` is what it didn't tell.
+@derive(Copy)
+pub struct Night {
+    pub hours: f64
+    pub events: Option<f64>
+    /// The part of the night with a large leak, in percent.
+    pub leaking: Option<f64>
+    /// Whether a long time without recordings lies between it and the next one.
+    pub is_apart: bool = false
+}
+
+pub enum State { Good, Watch, Unknown }
+
+/// `value` is the figure, `under` the few words below it, `why` the explanation for who asks.
+pub struct Line { pub state: State, pub value: str, pub under: str, pub why: str }
+
+pub struct Verdict {
+    pub title: str = ""
+    pub lead: str = ""
+    pub lines: Vec<Line> = []
+    pub advice: str = ""
+    pub is_for_doctor: bool = false
+    /// Whether the mask let out enough air to say when.
+    pub is_leaking: bool = false
+}
+
+pub fn minutes(hours: f64) -> i64 { (hours * 60.0 + 0.5).floor().to_i64() }
+
+/// Romanian puts `de` between a number and its noun from 20 on, except after 101 to 119 and the like.
+pub fn count(n: i64, one: str, many: str) -> str {
+    if n == 1 { return one.clone() }
+    let last = n % 100
+    if n != 0 && (last == 0 || last >= 20) { "$n de $many" } else { "$n $many" }
+}
+
+/// `7 ore și 10 min`
+pub fn length(m: i64) -> str {
+    let hours = count(m / 60, "o oră", "ore")
+    let rest = count(m % 60, "1 min", "min")
+    if m < 60 { rest } else if m % 60 == 0 { hours } else { "$hours și $rest" }
+}
+
+/// About how long, for comparing: `7 ore`, `7 ore și jumătate`.
+fn about(m: i64) -> str {
+    if m < 45 { return length(m) }
+    let halves = (m + 15) / 30
+    let hours = count(halves / 2, "o oră", "ore")
+    if halves == 1 { "o jumătate de oră" } else if halves % 2 == 1 { "$hours și jumătate" } else { hours }
+}
+
+/// `6h 30`, or `57 de min` under an hour.
+pub fn short(m: i64) -> str { if m < 60 { count(m, "un minut", "min") } else { "${m / 60}h ${nea.clock.two(m % 60)}" } }
+
+fn round(x: f64) -> i64 { (x + 0.5).floor().to_i64() }
+
+/// `2 opriri`, in an hour. Rounding never carries a figure over the limit or back under it.
+fn rate(x: f64) -> str {
+    if x < 0.05 { return "nicio oprire" }
+    if x < 0.95 { return "sub o oprire" }
+    if x < EVENTS && round(x) >= EVENTS.to_i64() { return "aproape ${EVENTS.to_i64()} opriri" }
+    count(round(x), "o oprire", "opriri")
+}
+
+fn median(xs: [f64]) -> Option<f64> {
+    if xs.len() < 3 { return .None }
+    let all = xs.to_vec()
+    .Some(nea.num.median(mut all))
+}
+
+fn leak_minutes(n: Night) -> Option<i64> { if n.leaking is .Some(p) { .Some(minutes(n.hours * p / 100.0)) } else { .None } }
+
+/// How many nights in a row, ending with this one, had too many events. `before` comes latest first.
+/// A night without the figure ends the row, because it can't be counted, and so does a long pause.
+pub fn in_a_row(night: Night, before: [Night]) -> u64 {
+    let n: u64 = 0
+    if night.events is .Some(x) && x >= EVENTS { n = 1 } else { return 0 }
+    for b in before { if b.events is .Some(x) && x >= EVENTS && !b.is_apart { n += 1 } else { break } }
+    n
+}
+
+fn wear(m: i64, before: [Night]) -> Line {
+    let usual = median([b.hours for b in before])
+    let how = ""
+    if usual is .Some(u) {
+        let gap = m - minutes(u)
+        how = if gap > 45 { "Mai mult ca de obicei. De obicei o porți cam ${about(minutes(u))}. " }
+            else if gap < -45 { "Mai puțin ca de obicei. De obicei o porți cam ${about(minutes(u))}. " }
+            else { "Cam ca de obicei. " }
+    }
+    let is_good = m >= WEAR_MINUTES
+    Line { state: if is_good { .Good } else { .Watch }, value: short(m), under: "cu masca, bine e peste 4 ore", why: "$how${if is_good { "Bine e să treci de 4 ore în fiecare noapte." } else { "Bine e să ajungi la cel puțin 4 ore." }}" }
+}
+
+fn breathing(night: Night, before: [Night]) -> Line {
+    let .Some(x) = night.events else { return Line { state: .Unknown, value: "nu se știe", under: "cum ai respirat", why: "Aparatul nu a dat cifra asta pentru noaptea aleasă." } }
+    let known: Vec<f64> = []
+    for b in before { if b.events is .Some(e) { known.push(e) } }
+    let how = if x < 0.95 { "Respirația aproape că nu s-a oprit și nu a slăbit." } else { "Respirația s-a oprit sau a slăbit cam ${if round(x) == 1 { "o dată" } else { "de ${count(round(x), "", "ori")}" }} pe oră." }
+    let usual = ""
+    if median(known) is .Some(u) {
+        let gap = x - u
+        if gap >= 1.5 || gap <= -1.5 { usual = " De obicei sunt ${if u < 0.95 { "sub una" } else { "cam ${round(u)}" }}." }
+    }
+    Line { state: if x < EVENTS { .Good } else { .Watch }, value: rate(x), under: "pe oră, bine e sub 5", why: "$how$usual ${if x < EVENTS { "Sub 5 e în regulă." } else { "În regulă ar fi sub 5." }}" }
+}
+
+fn mask(night: Night, before: [Night]) -> Line {
+    let .Some(m) = leak_minutes(night) else { return Line { state: .Unknown, value: "nu se știe", under: "cât aer a scăpat", why: "Aparatul nu a spus cât aer a scăpat pe lângă mască." } }
+    let known: Vec<f64> = []
+    for b in before { if leak_minutes(b) is .Some(k) { known.push(k.to_f64()) } }
+    let usual = median(known)
+    let is_much = (night.leaking ?? 0.0) >= LEAKING
+    let is_more = false
+    if usual is .Some(u) { is_more = m >= LEAK_MORE_MINUTES && m.to_f64() >= u * 3.0 }
+    if !is_much && !is_more {
+        return Line { state: .Good, value: "a stat bine", under: if m < 1 { "masca, fără aer scăpat" } else { "masca, aproape tot timpul" }, why: if m < 1 { "Aproape deloc aer scăpat pe lângă mască." } else { "A scăpat mult aer doar ${length(m)}." } }
+    }
+    let how = ""
+    if usual is .Some(u) { how = if u < 1.0 { " De obicei nu scapă aproape deloc." } else if is_more || m.to_f64() > u * 1.5 { " De obicei scapă cam ${length(round(u))}." } else { " Cam așa e de obicei la tine." } }
+    Line { state: .Watch, value: short(m), under: "masca a scăpat aer", why: "Atât timp a ieșit mult aer pe lângă mască.$how" }
+}
+
+const REFIT: str = "Diseară potrivește masca stând întins, cu aparatul pornit. Dacă se repetă câteva nopți, verifică perna măștii."
+
+/// `before` are the nights before this one, latest first.
+pub fn judge(night: Night, before: [Night]) -> Verdict {
+    let m = minutes(night.hours)
+    let v = Verdict { lines: [wear(m, before), breathing(night, before), mask(night, before)] }
+    let row = in_a_row(night, before)
+    let is_short = m < WEAR_MINUTES
+    let is_bad = row > 0
+    let is_leaking = v.lines[2].state is .Watch
+    v.is_leaking = is_leaking
+    let has_leak = !(v.lines[2].state is .Unknown)
+
+    if row >= FOR_DOCTOR {
+        v.is_for_doctor = true
+        v.title = "Arată-i medicului."
+        v.lead = "În ultimele ${count(row.to_i64(), "", "nopți")} cu masca, respirația s-a oprit sau a slăbit de cel puțin 5 ori pe oră."
+        v.advice = "Trimite-i medicului foaia de mai jos. Nu schimba singur setările aparatului."
+    } else if is_bad {
+        v.title = "Ai respirat mai slab."
+        v.lead = "Au fost mai multe opriri decât e bine${if is_short { ", iar masca ai purtat-o puțin" } else { ", dar masca ai purtat-o destul" }}."
+        v.advice = "O noapte mai slabă se întâmplă. Dacă se repetă, arată-i medicului."
+    } else if is_short {
+        v.title = if m < 1 { "Masca nu a fost purtată." } else { "Ai purtat masca puțin." }
+        v.lead = if night.events is .None { "Cum ai respirat nu se știe." } else { "Cât ai purtat-o, ai respirat bine." }
+        v.advice = "Pune masca de cum te culci și pune-o la loc dacă te trezești. Dacă te supără ceva la ea, spune-i medicului."
+    } else if is_leaking {
+        v.title = "Masca a scăpat aer."
+        v.lead = if night.events is .None { "Ai purtat-o destul, dar nu a stat lipită o parte din noapte. Cum ai respirat nu se știe." } else { "Ai respirat bine, dar masca nu a stat lipită o parte din noapte." }
+    } else if night.events is .None {
+        v.title = "Ai purtat masca destul."
+        v.lead = "Cum ai respirat nu se știe, așa că nu pot spune dacă a fost o noapte bună."
+        v.advice = "Nimic acum. Cardul din aparat poate avea cifrele care lipsesc."
+    } else {
+        v.title = "A fost o noapte bună."
+        v.lead = "Ai purtat masca destul și ai respirat liniștit.${if has_leak { " Nu ai nimic de făcut." } else { " Cât aer a scăpat masca nu se știe." }}"
+        v.advice = "Nimic. Continuă la fel."
+    }
+    if is_leaking {
+        if is_bad || is_short { v.lead.push(" Masca a și scăpat aer.") }
+        v.advice = if v.advice.len() > 0 { "${v.advice} $REFIT" } else { REFIT.clone() }
+    }
+    v
+}
+
+/// The part of the night in which most of the leak fell, when it was one part: `Mai ales după ora 4.`
+/// `large` says of each stretch of `step` seconds whether much air got out; `start` is the clock at
+/// the first, in seconds of the day.
+pub fn when(large: [bool], step: i64, start: i64) -> str {
+    let all: u64 = 0
+    for x in large { if x { all += 1 } }
+    if all < 5 { return "" }
+    let from: u64 = 0
+    let to = large.len()
+    let seen: u64 = 0
+    for i in 0..large.len() {
+        if !large[i] { continue }
+        seen += 1
+        if seen * 10 <= all { from = i }
+        if seen * 10 <= all * 9 { to = i + 1 }
+    }
+    let n = large.len()
+    let after = ((start + from.to_i64() * step) / 3600) % 24
+    let until = ((start + to.to_i64() * step) / 3600 + 1) % 24
+    if from * 2 >= n { return " Mai ales după ora $after." }
+    if to * 2 <= n { return " Mai ales până la ora $until." }
+    ""
+}
+
+fn told(hours: f64, events: f64, leaking: f64) -> Night { Night { hours, events: .Some(events), leaking: .Some(leaking) } }
+
+test "the limits themselves" {
+    let usual = [told(7.0, 2.0, 0.0); 5]
+    assert judge(told(7.1, 2.0, 0.0), usual).title == "A fost o noapte bună."
+    assert judge(told(4.0, 4.999, 4.99), []).title == "A fost o noapte bună."
+    assert judge(told(3.98, 2.0, 0.0), usual).title == "Ai purtat masca puțin."
+    // What is shown as 4 hours counts as 4 hours.
+    assert judge(told(3.995, 2.0, 0.0), usual).lines[0].state is .Good
+    assert judge(told(7.0, 5.0, 0.0), usual).title == "Ai respirat mai slab."
+    assert judge(told(7.0, 2.0, 5.0), []).title == "Masca a scăpat aer."
+}
+
+test "rounding doesn't contradict the limit" {
+    assert judge(told(7.0, 4.7, 0.0), []).lines[1].value == "aproape 5 opriri"
+    assert judge(told(7.0, 5.2, 0.0), []).lines[1].value == "5 opriri"
+    assert judge(told(7.0, 5.2, 0.0), []).lines[1].state is .Watch
+    assert judge(told(7.0, 1.2, 0.0), []).lines[1].value == "o oprire"
+    assert judge(told(7.0, 0.0, 0.0), []).lines[1].value == "nicio oprire"
+}
+
+test "only nights in a row go to the doctor, and a missing one breaks the row" {
+    let bad = told(7.0, 6.0, 0.0)
+    let good = told(7.0, 2.0, 0.0)
+    let unknown = Night { hours: 7.0, events: .None, leaking: .None }
+    assert judge(bad, [bad, bad]).is_for_doctor
+    assert judge(bad, [bad, bad, good]).lead.contains("ultimele 3 nopți")
+    assert !judge(bad, [bad, good, bad]).is_for_doctor
+    assert !judge(bad, [bad, unknown, bad]).is_for_doctor
+    assert !judge(bad, [bad, Night { hours: 7.0, events: .Some(6.0), leaking: .None, is_apart: true }]).is_for_doctor
+    assert !judge(good, [bad, bad, bad]).is_for_doctor
+}
+
+test "what is missing is said to be missing, never good" {
+    let v = judge(Night { hours: 7.0, events: .None, leaking: .None }, [])
+    assert v.title == "Ai purtat masca destul." && v.lines[1].state is .Unknown && v.lines[2].state is .Unknown
+    assert v.lead.contains("nu se știe")
+    let w = judge(Night { hours: 7.0, events: .Some(2.0), leaking: .None }, [])
+    assert w.title == "A fost o noapte bună." && w.lead.contains("nu se știe") && !w.lead.contains("nimic de făcut")
+    assert judge(Night { hours: 3.0, events: .None, leaking: .None }, []).lead == "Cum ai respirat nu se știe."
+    assert judge(Night { hours: 0.0, events: .None, leaking: .None }, []).title == "Masca nu a fost purtată."
+    // Too few nights say nothing about what is usual.
+    assert !judge(told(7.0, 2.0, 0.0), [told(3.0, 9.0, 9.0); 2]).lines[0].why.contains("obicei")
+}
+
+test "troubles together are all told" {
+    let v = judge(told(3.0, 8.0, 20.0), [])
+    assert v.title == "Ai respirat mai slab." && v.lead.contains("purtat-o puțin") && v.lead.contains("scăpat aer")
+    assert v.advice.contains("medicului") && v.advice.contains("Diseară")
+    // Under the limit, but far more than usual.
+    assert judge(told(8.0, 2.0, 4.0), [told(8.0, 2.0, 0.5); 5]).title == "Masca a scăpat aer."
+}
+
+test "numbers read as Romanian" {
+    assert length(430) == "7 ore și 10 min" && short(430) == "7h 10" && short(57) == "57 de min" && short(485) == "8h 05"
+    assert length(60) == "o oră" && length(61) == "o oră și 1 min" && length(45) == "45 de min" && length(0) == "0 min"
+    assert count(20, "", "nopți") == "20 de nopți" && count(119, "", "nopți") == "119 nopți" && count(100, "", "nopți") == "100 de nopți"
+    assert about(424) == "7 ore" && about(445) == "7 ore și jumătate"
+}
+
+test "when the air got out" {
+    let late = [i >= 300 && i < 380 for i in 0u64..480u64]
+    assert when(late, 60, 23 * 3600) == " Mai ales după ora 4."
+    assert when([i < 60 for i in 0u64..480u64], 60, 23 * 3600) == " Mai ales până la ora 0."
+    assert when([i % 7 == 0 for i in 0u64..480u64], 60, 23 * 3600) == ""
+}

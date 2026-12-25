@@ -1,0 +1,479 @@
+/// Stores the recordings read over Bluetooth, or kept in an archive file, and works out each
+/// one's figures.
+namespace nea.ble
+
+pub struct Device {
+    pub name: str = ""
+    pub address: str = ""
+    pub serial: str = ""
+    pub model: str = "Néa Auto"
+    pub model_code: str = "1265R"
+    pub kind: Option<u8> = .None
+    pub firmware: str = ""
+    pub hours_seconds: u32 = 0
+    /// The settings answer as JSON, `{}` when unknown.
+    pub settings: str = "{}"
+    pub ring: Option<nea.protocol.Ring> = .None
+}
+
+pub struct Summary {
+    pub read: u64 = 0
+    pub added: u64 = 0
+    pub updated: u64 = 0
+    pub skipped: u64 = 0
+    pub stopped_early: bool = false
+    pub dates: Vec<str> = []
+    pub archive: Option<str> = .None
+    pub warnings: Vec<str> = []
+}
+
+fn hex32(n: u32) -> str { "0x${std.text.fmt_hex_u64(n.to_u64(), 8)}" }
+
+fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+
+pub fn Device.write(d: Device, mut w: nea.json.Writer) {
+    w.open()
+    w.text("ble_name", d.name)
+    w.text("ble_address", d.address)
+    w.text("serial", d.serial)
+    w.text("model", d.model)
+    w.text("model_code", d.model_code)
+    w.int_opt("device_type_byte", if d.kind is .Some(k) { .Some(k.to_i64()) } else { .None })
+    w.text("firmware", d.firmware)
+    w.int("hour_meter_seconds", d.hours_seconds.to_i64())
+    w.real("hour_meter_hours", nea.num.round(d.hours_seconds.to_f64() / 3600.0, 2))
+    w.raw("settings", d.settings)
+    if d.ring is .Some(r) {
+        w.key("ram_layout")
+        w.open()
+        w.int("qspi_size", r.flash_size.to_i64())
+        w.text("session_buffer_addr", hex32(r.start))
+        w.int("session_buffer_size", r.size.to_i64())
+        w.text("last_session_pointer", hex32(r.last))
+        w.text("qspi_start_pointer", hex32(r.flash_start))
+        w.close()
+    } else { w.null("ram_layout") }
+    w.close()
+}
+
+/// The name a device is stored under.
+pub fn Device.stored_serial(d: Device) -> str {
+    if d.serial.len() > 0 { return d.serial.clone() }
+    let from_name = d.name.replace("BLE", "")
+    if from_name.len() > 0 { from_name } else { "1265R_BLE" }
+}
+
+/// Keeps the bytes exactly as the device sent them, before anything is worked out from them.
+fn archive(folder: str, d: Device, sessions: [nea.session.Session], warnings: [str]) -> str needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let now = std.sys.Clock.wall()
+    let civil = nea.clock.civil_of(now.ns / 1_000_000_000)
+    let digits = ""
+    let stamp: [u8] = nea.clock.stamp(civil)
+    for b in stamp { if std.text.is_ascii_digit(b) { digits.push_byte(b) } else if b == ' ' { digits.push("_") } }
+    let serial = ""
+    let named: [u8] = d.stored_serial()
+    for b in named { if serial.len() < 64 { serial.push_byte(if is_word(b) { b } else { '_' }) } }
+    let micros = "${now.ns / 1000 % 1_000_000 + 1_000_000}"
+    let path = "$folder/ble_sync_${serial}_${digits}_${micros[1..]}.json"
+
+    let bytes: u64 = 2000
+    for s in sessions { bytes += s.raw.len() * 2 + 400 }
+    let w = nea.json.Writer.with_capacity(bytes)
+    w.open()
+    w.text("captured_at", std.time.format_rfc3339(now))
+    w.key("device")
+    d.write(mut w)
+    w.null("qspi_probe")
+    w.key("sessions")
+    w.open_list()
+    for s in sessions {
+        w.open()
+        w.text("session_key", s.key())
+        w.text("sleep_date", s.sleep_date())
+        w.text("start_ptr", hex32(s.start_ptr))
+        w.text("end_ptr", hex32(s.end_ptr))
+        w.text("prev_ptr", hex32(s.prev_ptr))
+        w.bool("checksum_valid", true)
+        w.int("start_epoch", s.epoch.to_i64())
+        w.int("tz_offset_min", s.zone_minutes)
+        w.int("total_duration_sec", s.total_seconds)
+        w.int("useful_duration_sec", s.useful_seconds)
+        w.int("minute_count", s.minutes.len().to_i64())
+        w.text("raw_hex", nea.session.hex(s.raw))
+        w.close()
+    }
+    w.close_list()
+    w.key("warnings")
+    w.open_list()
+    for x in warnings { w.add_text(x) }
+    w.close_list()
+    w.close()
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(path, w.view_of())?
+    } catch { _ => fail .Said { why: "Could not keep the Bluetooth copy in $folder." } }
+    path
+}
+
+fn model_code(serial: str) -> str {
+    let b: [u8] = serial
+    if b.len() >= 5 && std.text.is_ascii_digit(b[0]) && std.text.is_ascii_digit(b[1]) && std.text.is_ascii_digit(b[2]) && std.text.is_ascii_digit(b[3]) && std.text.is_ascii_alpha(b[4]) {
+        return serial[..5].clone()
+    }
+    "1265R"
+}
+
+/// One stored version of a recording, to decide whether the one just read replaces it.
+struct Known { id: i64, date: str, checksum: str, seconds: f64, minutes: i64, is_current: bool }
+
+fn known_sessions(mut db: bsqlite.Database, device: i64) -> std.Map<str, Known> needs { std.sys.Fs } fails { nea.db.Failure } {
+    let r = nea.db.Rows.of(nea.db.query(
+        mut db,
+        r#"SELECT s.id, s.session_key, s.sleep_date, s.content_checksum, s.span_seconds, s.raw_metadata_json,
+                  (SELECT MAX(sample_count) FROM waveform_chunks w WHERE w.session_id = s.id AND resolution = 'raw') AS minutes
+           FROM sessions s WHERE s.device_id = ? AND s.source_type = 'ble'"#,
+        [nea.db.int(device)],
+    )?)
+    let out: std.Map<str, Known> = std.Map.new()
+    for i in 0..r.len() {
+        let _ = out.insert(r.string(i, "session_key"), Known {
+            id: r.whole(i, "id"),
+            date: r.string(i, "sleep_date"),
+            checksum: r.string(i, "content_checksum"),
+            seconds: r.number(i, "span_seconds") ?? 0.0,
+            minutes: r.whole(i, "minutes"),
+            is_current: stats_version(r.string(i, "raw_metadata_json")) == nea.db.STATS_VERSION,
+        })
+    }
+    out
+}
+
+pub fn stats_version(metadata: str) -> i64 {
+    let v = std.json.Value.parse(metadata) ?? std.json.Value.Null
+    if v.get_view("stats_version") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+}
+
+pub fn store(
+    mut db: bsqlite.Database, d: Device, sessions: [nea.session.Session], raw_dir: Option<str>, warnings: Vec<str>, stopped_early: bool,
+) -> Summary needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let sum = Summary { read: sessions.len(), stopped_early, warnings: warnings.clone() }
+    if raw_dir is .Some(folder) { sum.archive = .Some(archive("$folder/ble", d, sessions, warnings)?) }
+    nea.db.change(mut db) { mut db => store_all(mut db, d, sessions, mut sum)? }?
+    sum
+}
+
+fn store_all(mut db: bsqlite.Database, d: Device, sessions: [nea.session.Session], mut sum: Summary) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let serial = d.stored_serial()
+    nea.db.run(
+        mut db,
+        r#"INSERT INTO devices (serial, brand, model, model_code, firmware, ble_address, last_imported_at)
+           VALUES (?, 'Sefam', ?, ?, ?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(serial) DO UPDATE SET
+               model = excluded.model, model_code = excluded.model_code,
+               firmware = COALESCE(NULLIF(excluded.firmware, ''), devices.firmware),
+               ble_address = COALESCE(NULLIF(excluded.ble_address, ''), devices.ble_address),
+               last_imported_at = CURRENT_TIMESTAMP"#,
+        [nea.db.text(serial), nea.db.text(d.model), nea.db.text(model_code(serial)), text_or_null(d.firmware), text_or_null(d.address)],
+    )?
+    let device = nea.db.whole(nea.db.query(mut db, "SELECT id FROM devices WHERE serial = ?", [nea.db.text(serial)])?.rows[0].vals[0])
+
+    let note = nea.json.Writer.new()
+    note.open()
+    note.text("serial", serial)
+    note.text("firmware", d.firmware)
+    note.int("sessions_read", sessions.len().to_i64())
+    note.bool("incremental_stopped", sum.stopped_early)
+    note.text_opt("archive_path", sum.archive.clone())
+    note.close()
+    nea.db.run(
+        mut db,
+        "INSERT INTO ble_probe_logs (device_name, device_address, event_type, service_uuid, decoded_json) VALUES (?, ?, 'ble_qspi_sync', ?, ?)",
+        [nea.db.text(d.name), nea.db.text(d.address), nea.db.text(nea.protocol.SERVICE), nea.db.text(note.to_str())],
+    )?
+
+    let known = known_sessions(mut db, device)?
+    let device_settings = std.json.Value.parse(d.settings) ?? std.json.Value.Null
+    for s in sessions {
+        let before = known.get_view(s.key())
+        if before is .Some(k) {
+            if k.checksum == s.checksum && k.is_current { sum.skipped += 1; continue }
+            if s.minutes.len().to_i64() < k.minutes || span(s).to_f64() < k.seconds {
+                sum.warnings.push("Kept longer Bluetooth recording for ${s.sleep_date()}.")
+                sum.skipped += 1
+                continue
+            }
+            note_date(mut sum.dates, k.date)
+            nea.db.run(mut db, "DELETE FROM sessions WHERE id = ?", [nea.db.int(k.id)])?
+            sum.updated += 1
+        } else { sum.added += 1 }
+        store_session(mut db, device, s, device_settings)?
+        note_date(mut sum.dates, s.sleep_date())
+    }
+    std.slice.sort(mut sum.dates.view_of_mut())
+    if sum.dates.len() > 0 { nea.db.rebuild_nights(mut db, .Some(sum.dates.clone()))? }
+    let source = if sum.archive is .Some(path) { path.clone() } else { d.address.clone() }
+    nea.db.run(
+        mut db,
+        "INSERT INTO import_runs (source_type, source_path, sessions_added, sessions_updated, sessions_skipped, status, notes) VALUES ('ble', ?, ?, ?, ?, 'ok', ?)",
+        [
+            nea.db.text(source), nea.db.int(sum.added.to_i64()), nea.db.int(sum.updated.to_i64()), nea.db.int(sum.skipped.to_i64()),
+            nea.db.text("BLE QSPI sync from $serial (${if d.firmware.len() > 0 { d.firmware.clone() } else { "n/a" }})"),
+        ],
+    )?
+}
+
+pub fn note_date(mut dates: Vec<str>, date: str) { if !dates.contains(date) { dates.push(date.clone()) } }
+
+fn text_or_null(s: str) -> bsqlite.OwnedVal { if s.len() > 0 { nea.db.text(s) } else { .Null } }
+
+fn span(s: nea.session.Session) -> i64 { std.num.max(s.total_seconds, s.minutes.len().to_i64() * 60) }
+
+fn rounded(xs: Option<nea.num.Spread>) -> [bsqlite.OwnedVal; 5] {
+    let .Some(s) = xs else { return [.Null, .Null, .Null, .Null, .Null] }
+    [nea.db.real(nea.num.round(s.min, 2)), nea.db.real(nea.num.round(s.median, 2)), nea.db.real(nea.num.round(s.mean, 2)),
+        nea.db.real(nea.num.round(s.p95, 2)), nea.db.real(nea.num.round(s.max, 2))]
+}
+
+/// The recording's own settings, and those only the device itself reported.
+fn settings_with(own: nea.session.Settings, device_settings: std.json.Value) -> str {
+    let w = nea.json.Writer.new()
+    own.write(mut w)
+    let all = w.to_str()
+    let known = std.json.Value.parse(all) ?? std.json.Value.Null
+    let .Object { keys, values } = device_settings else { return all }
+    let more = nea.json.Writer.new()
+    more.open()
+    for i in 0..keys.len() { if known.get_view(keys[i]) is .None { more.raw(keys[i], values[i].encode()) } }
+    let extra = more.to_str()
+    if extra.len() > 1 { "${all[..all.len() - 1]},${extra[1..]}}" } else { all }
+}
+
+fn store_session(mut db: bsqlite.Database, device: i64, s: nea.session.Session, device_settings: std.json.Value) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let oa: i64 = 0
+    let ca: i64 = 0
+    let oh: i64 = 0
+    let ch: i64 = 0
+    let snores: i64 = 0
+    let periodic: i64 = 0
+    let large: i64 = 0
+    let pressures: Vec<f32> = []
+    let totals: Vec<f32> = []
+    let leaks: Vec<f32> = []
+    let airway: Vec<f32> = []
+    for m in s.minutes {
+        oa += m.oa.to_i64()
+        ca += m.ca.to_i64()
+        oh += m.oh.to_i64()
+        ch += m.ch.to_i64()
+        snores += m.snores.to_i64()
+        if m.periodic != 0u8 { periodic += 1 }
+        if !m.useful { continue }
+        pressures.push(m.pressure())
+        totals.push(m.leak_total())
+        leaks.push(m.leak_unintended)
+        airway.push(m.airway.to_f32())
+        if m.leak_unintended >= nea.session.LARGE_LEAK { large += 1 }
+    }
+    let useful = pressures.len().to_i64()
+    let usage = if s.useful_seconds > 0 { s.useful_seconds.to_f64() } else { (useful * 60).to_f64() }
+    let hours = usage / 3600.0
+    let hypopneas = oh + ch
+    let rates = [
+        nea.db.real(if hours > 0.0 { nea.num.round(n.to_f64() / hours, 3) } else { 0.0 })
+        for n in [oa + ca + hypopneas, oa + ca + oh, oa + oh, ca + ch, oa, ca, hypopneas, snores]
+    ]
+    // Minutes and the header's seconds differ in precision, so the share counts minutes on both sides.
+    let share = if useful > 0 { large.to_f64() / useful.to_f64() } else { 0.0 }
+    let typical_airway: Option<f64> = if nea.num.spread(mut airway) is .Some(a) { .Some(nea.num.round(a.median, 1)) } else { .None }
+
+    let meta = nea.json.Writer.new()
+    meta.open()
+    meta.text("source", "ble_qspi")
+    meta.int("stats_version", nea.db.STATS_VERSION)
+    meta.text("start_ptr", hex32(s.start_ptr))
+    meta.text("end_ptr", hex32(s.end_ptr))
+    meta.text("prev_ptr", hex32(s.prev_ptr))
+    meta.bool("checksum_valid", true)
+    meta.int("tz_offset_min", s.zone_minutes)
+    meta.int("minute_count", s.minutes.len().to_i64())
+    meta.int("useful_minutes", useful)
+    meta.int("apnea_duration_sec", s.apnea_seconds)
+    meta.int("hypopnea_duration_sec", s.hypopnea_seconds)
+    meta.int("rcs_minutes", periodic)
+    meta.real_opt("uaw_tendency_median", typical_airway)
+    meta.int("heated_tube_level", s.settings.heated_tube)
+    meta.raw("ble_settings", settings_with(s.settings, device_settings))
+    meta.close()
+
+    let row: Vec<bsqlite.OwnedVal> = [
+        nea.db.int(device), nea.db.text(s.key()),
+        nea.db.text(if s.start_ptr != 0u32 { "BLE_${std.text.fmt_hex_u64_upper(s.start_ptr.to_u64(), 8)}" } else { "BLE_QSPI" }),
+        nea.db.text(s.sleep_date()), nea.db.int(s.start_ms), nea.db.int(s.end_ms), nea.db.int(s.epoch.to_i64()),
+        nea.db.real(span(s).to_f64()), nea.db.real(usage), bsqlite.OwnedVal.bool(s.minutes.len() > 0), nea.db.text(s.checksum),
+        nea.db.int(oa), nea.db.int(ca), nea.db.int(oh), nea.db.int(ch), nea.db.int(hypopneas), nea.db.int(snores),
+    ]
+    for x in move rates { row.push(move x) }
+    for x in rounded(nea.num.spread(mut pressures)) { row.push(x.clone()) }
+    for xs in [rounded(nea.num.spread(mut totals)), rounded(nea.num.spread(mut leaks))] {
+        row.push(xs[1].clone())
+        row.push(xs[3].clone())
+        row.push(xs[4].clone())
+    }
+    row.push(nea.db.real(usage * share))
+    row.push(nea.db.real(nea.num.round(share * 100.0, 2)))
+    let set = s.settings
+    row.push(nea.db.text(set.mode()))
+    for x in [set.pressure, set.min_pressure, set.max_pressure] { row.push(nea.db.real(x)) }
+    row.push(nea.db.int(set.ramp_minutes))
+    row.push(nea.db.real(set.ramp_pressure))
+    for n in [set.comfort_level, set.humidifier, set.mask_leak] { row.push(nea.db.int(n)) }
+    row.push(nea.db.text(meta.to_str()))
+    nea.db.run(
+        mut db,
+        r#"INSERT INTO sessions (
+               device_id, session_key, source_type, dir_name, sleep_date, start_time_ms, end_time_ms, utc_epoch,
+               span_seconds, usage_seconds, has_waveforms, content_checksum,
+               oa_count, ca_count, oh_count, ch_count, hypopnea_count, snore_count, rera_count, fl_count,
+               ahi, ahi_no_ch, oahi, cahi, oa_index, ca_index, h_index, snore_index, rera_index, fl_index,
+               pressure_min, pressure_median, pressure_avg, pressure_p95, pressure_max,
+               leak_total_median, leak_total_p95, leak_total_max,
+               leak_unintentional_median, leak_unintentional_p95, leak_unintentional_max,
+               large_leak_seconds, large_leak_pct, therapy_mode, prescribed_pressure, min_pressure, max_pressure,
+               ramp_minutes, ramp_pressure, comfort_level, humidifier_level, mask_leak_setting, raw_metadata_json)
+           VALUES (?,?,'ble',?,?,?,?,?, ?,?,?,?, ?,?,?,?,?,?,0,0, ?,?,?,?,?,?,?,?,0,0, ?,?,?,?,?, ?,?,?, ?,?,?, ?,?,?,?,?,?, ?,?,?,?,?,?)"#,
+        row,
+    )?
+    let id = db.last_insert_rowid()
+    store_slices(mut db, id, s)?
+    store_events(mut db, id, s)?
+    if s.minutes.len() > 0 { store_tracks(mut db, id, s)? }
+}
+
+/// Stretches with the mask on (1) and off (0).
+fn store_slices(mut db: bsqlite.Database, id: i64, s: nea.session.Session) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let n = s.minutes.len()
+    let end = std.num.max(s.end_ms, s.start_ms + std.num.max(n.to_i64(), 1) * 60000)
+    let from: u64 = 0
+    loop {
+        let on = n == 0 || s.minutes[from].leak_known()
+        let to = from + 1
+        while to < n && s.minutes[to].leak_known() == on { to += 1 }
+        let stop = if to >= n { end } else { s.start_ms + to.to_i64() * 60000 }
+        nea.db.run(
+            mut db, "INSERT INTO session_slices (session_id, start_ms, end_ms, status) VALUES (?, ?, ?, ?)",
+            [nea.db.int(id), nea.db.int(s.start_ms + from.to_i64() * 60000), nea.db.int(stop), bsqlite.OwnedVal.bool(on)],
+        )?
+        if to >= n { break }
+        from = to
+    }
+}
+
+/// The device only says which minute an event fell in, so its length stays 0 for unknown.
+fn store_events(mut db: bsqlite.Database, id: i64, s: nea.session.Session) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let rows: Vec<nea.wave.Event> = []
+    for i in 0..s.minutes.len() {
+        let m = s.minutes[i]
+        let at = s.start_ms + i.to_i64() * 60000
+        let found = [m.oa, m.ca, m.oh, m.ch]
+        for k in 0u64..4u64 {
+            let kind = k.to_i64() + 3
+            for _ in 0u8..found[k] { rows.push(nea.wave.Event { code: kind, start_ms: at, end_ms: at + 60000, seconds: 0.0 }) }
+        }
+    }
+    for i in 0..s.minutes.len() {
+        let at = s.start_ms + i.to_i64() * 60000
+        if s.minutes[i].snores > 0u8 { rows.push(nea.wave.Event { code: 7, start_ms: at, end_ms: at + 60000, seconds: 0.0 }) }
+    }
+    nea.wave.store_events(mut db, id, rows)?
+}
+
+fn store_tracks(mut db: bsqlite.Database, id: i64, s: nea.session.Session) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let pressure = [if m.useful { nea.wave.pack(m.pressure()) } else { nea.wave.MISSING } for m in s.minutes]
+    let total = [if m.leak_known() { nea.wave.pack(m.leak_total()) } else { nea.wave.MISSING } for m in s.minutes]
+    let leak = [if m.leak_known() { nea.wave.pack(m.leak_unintended) } else { nea.wave.MISSING } for m in s.minutes]
+    let chunks = [
+        nea.wave.minute_chunk("therapy_pressure", pressure, s.start_ms),
+        nea.wave.minute_chunk("mask_pressure", pressure, s.start_ms),
+        nea.wave.minute_chunk("leak_total", total, s.start_ms),
+        nea.wave.minute_chunk("leak_unintentional", leak, s.start_ms),
+    ]
+    nea.wave.store_chunks(mut db, id, chunks)?
+}
+
+/// Whether a file already is one of the kept copies.
+pub fn is_kept(path: str, raw_dir: str) -> bool needs { std.sys.Fs } {
+    let name = std.path.file_name(path) ?? ""
+    let here = std.sys.Fs.resolve(std.path.parent(path) ?? ".") ?? ""
+    let kept = std.sys.Fs.resolve("$raw_dir/ble") ?? "none"
+    here == kept && name.starts_with("ble_sync_") && name.ends_with(".json")
+}
+
+/// Reads an archive file again. Its bytes are checked afresh; nothing else in it is believed.
+pub fn read_archive(bytes: [u8], mut warnings: Vec<str>) -> (Device, Vec<nea.session.Session>) needs { std.sys.Clock } fails { nea.db.Failure } {
+    let parsed = std.json.Value.parse_bytes(bytes) ?? std.json.Value.Null
+    let .Some(raw) = parsed.get_view("device") else { fail .Said { why: "This file is not a Néa Bluetooth archive." } }
+    if !raw.is_object() { fail .Said { why: "This file is not a Néa Bluetooth archive." } }
+    let name = member(raw, "ble_name")
+    let serial = member(raw, "serial")
+    if serial.len() == 0 { serial = if name.ends_with("BLE") { name[..name.len() - 3].clone() } else { name.clone() } }
+    let letters: [u8] = serial
+    if letters.len() == 0 || letters.len() > 64 || !letters.all({ b => is_word(b) }) {
+        fail .Said { why: "Missing or invalid device serial in Bluetooth archive." }
+    }
+    let settings = "{}"
+    if raw.get_view("settings") is .Some(v) { if v.is_object() { settings = v.encode() } }
+    let d = Device {
+        name,
+        // An uploaded address must never pick the device a later sync talks to.
+        address: "",
+        serial,
+        model: or_else(member(raw, "model"), "Néa Auto"),
+        model_code: or_else(member(raw, "model_code"), "1265R"),
+        firmware: member(raw, "firmware"),
+        settings,
+    }
+    let count: u64 = if parsed.get_view("sessions") is .Some(v) { if v.is_array() { v.len() } else { 0 } } else { 0 }
+    if count == 0 { fail .Said { why: "This Bluetooth archive contains no sessions." } }
+    let .Some(items) = parsed.get_view("sessions") else { fail .Said { why: "This Bluetooth archive contains no sessions." } }
+    let out: Vec<nea.session.Session> = []
+    for i in 0..count {
+        let .Some(item) = items.at_view(i) else { continue }
+        let got = try read_item(item)
+        match move got {
+            .Err(e) => warnings.push("Skipped Bluetooth session ${i + 1}. ${nea.db.failure_text(e)}")
+            .Ok(s) => {
+                let same = out.view_of().find_index({ o => o.epoch == s.epoch })
+                match same {
+                    .None => out.push(move s)
+                    .Some(k) => { if s.minutes.len() > out[k].minutes.len() { out[k] = move s } }
+                }
+            }
+        }
+    }
+    if out.len() == 0 { fail .Said { why: if warnings.len() > 0 { warnings[0].clone() } else { "No valid Bluetooth sessions." } } }
+    (move d, move out)
+}
+
+fn or_else(s: str, fallback: str) -> str { if s.len() > 0 { s.clone() } else { fallback.clone() } }
+
+pub fn member(v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(m) { m.as_str() ?? "" } else { "" }
+}
+
+fn pointer(v: std.json.Value, name: str) -> u32 {
+    let s = member(v, name)
+    if !s.starts_with("0x") { return 0u32 }
+    let n = std.num.parse_u64_radix(s[2..].clone(), 16) ?? 0
+    if n < 4294967296 { n.to_u32() } else { 0u32 }
+}
+
+pub fn read_item(item: std.json.Value) -> nea.session.Session needs { std.sys.Clock } fails { nea.db.Failure } {
+    let hex = member(item, "raw_hex")
+    if hex.len() == 0 { fail .Said { why: "missing session bytes" } }
+    if hex.len() > nea.session.MAX_BYTES * 2 { fail .Said { why: "session is too large" } }
+    let raw = std.text.from_hex(hex) catch { _ => fail .Said { why: "session bytes are not valid hex" } }
+    if raw.len() <= nea.session.HEADER || (raw.len() - nea.session.HEADER) % nea.session.MINUTE != 0 {
+        fail .Said { why: "incomplete minute data" }
+    }
+    nea.session.parse(raw, pointer(item, "start_ptr"), pointer(item, "end_ptr")) catch { e => fail .Said { why: nea.session.bad_text(e) } }
+}

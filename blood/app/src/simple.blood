@@ -1,0 +1,232 @@
+/// The first screen, in Romanian, for someone who only wants to know how the night was: one sentence,
+/// the night as a clock, three figures, what to do, and the last seven nights. `clock.js` draws the
+/// clocks from what is handed out here. Everything else is behind a link.
+namespace nea.page
+
+const DAYS_RO: [str; 7] = ["duminică", "luni", "marți", "miercuri", "joi", "vineri", "sâmbătă"]
+const MONTHS_RO: [str; 12] = ["ianuarie", "februarie", "martie", "aprilie", "mai", "iunie", "iulie", "august", "septembrie", "octombrie", "noiembrie", "decembrie"]
+
+/// How many nights the picture shows.
+const WEEK: u64 = 7
+
+/// What the device told of the night in row `i`.
+fn told_of(r: nea.db.Rows, i: u64) -> nea.verdict.Night {
+    nea.verdict.Night {
+        hours: r.number(i, "usage_hours") ?? 0.0,
+        events: if r.whole(i, "has_ahi") != 0 { r.number(i, "ahi") } else { .None },
+        leaking: if r.whole(i, "has_large_leak") != 0 { r.number(i, "large_leak_pct") } else { .None },
+        is_apart: i + 1 < r.len() && midnight(r.string(i + 1, "sleep_date")) - midnight(r.string(i, "sleep_date")) > 7 * 86400,
+    }
+}
+
+/// The nights before row `i`, latest first, as many as say what is usual.
+fn before(r: nea.db.Rows, i: u64) -> Vec<nea.verdict.Night> { [told_of(r, i - 1 - k) for k in 0..std.num.min(i, USUAL)] }
+
+fn weekday_of(date: str) -> u64 { (midnight(date) / 86400 + 4).rem_floor(7).to_u64() }
+
+/// `Azi-noapte, marți spre miercuri, 8 decembrie`: a night has the date of its evening.
+fn which(date: str) -> str needs { std.sys.Clock } {
+    let days = nea.clock.civil_of(std.sys.Clock.wall().ns.div_floor(1000000000)).div_floor(86400) - midnight(date) / 86400
+    let d = std.time.civil_from_days(midnight(date) / 86400)
+    let day = weekday_of(date)
+    let when = if days < 0 { "" } else if days == 0 { "Astăzi, " } else if days == 1 { "Azi-noapte, " } else { "Acum ${nea.verdict.count(days, "", "nopți")}, " }
+    "$when${DAYS_RO[day]} spre ${DAYS_RO[(day + 1) % 7]}, ${d.day.to_i64()} ${MONTHS_RO[d.month.to_u64() - 1]}"
+}
+
+pub fn draw_simple(mut db: bsqlite.Database, v: View) -> str needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let p = nea.report.period(mut db, .None, .None, .None)?
+    let r = p.nights
+    let h = ""
+    head("ro", ["style.css", "simple.css"], ["clock.js", "simple.js", "page.js"], "Néa", mut h)
+    h.push("<body class='simple'${if v.is_sample { " data-sample='1'" } else { "" }}><header><strong>Néa</strong><button class='go' data-sync>Adu nopțile noi</button><button data-open='add'>Adaugă fișiere</button></header><main>")
+    if v.is_sample { h.push("<p class='made-up'>Nopțile acestea sunt inventate. <a href='/'>Vezi-le pe ale tale</a></p>") }
+    if r.len() == 0 { welcome(p, mut h) }
+    else {
+        let i = r.len() - 1
+        if v.night.len() > 0 { while i > 0 && r.string(i, "sleep_date") > v.night { i -= 1 } }
+        tonight(mut db, p, v, i, mut h)?
+    }
+    h.push("</main>")
+    add_dialog(true, mut h)
+    h.push("</body></html>")
+    h
+}
+
+fn tonight(mut db: bsqlite.Database, p: nea.report.Period, v: View, i: u64, mut h: str) needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let r = p.nights
+    let date = r.string(i, "sleep_date")
+    let night = told_of(r, i)
+    let now = nea.verdict.judge(night, before(r, i))
+    let to = "night=$date${if v.is_sample { "&amp;data=sample" } else { "" }}"
+    // The seven nights the chosen one belongs to.
+    let end = if i + WEEK >= r.len() { r.len() } else { i + 1 }
+    let start = if end > WEEK { end - WEEK } else { 0 }
+    let courses = [course(mut db, r.string(k, "sleep_date"), told_of(r, k))? for k in start..end]
+    let .Some(c) = courses.get_view(i - start) else { return }
+    h.push("<script type='application/json' id='nights'>[")
+    for k in 0..courses.len() { h.push("${if k > 0 { "," } else { "" }}${courses[k].to_json()}") }
+    h.push("]</script><p class='which'>${which(date)}</p><h1>${now.title}</h1><p class='lead'>${now.lead}</p>")
+    let has_clock = c.parts.len() > 0
+    let m = nea.verdict.minutes(night.hours)
+    h.push("<div class='dial' data-clock='${i - start}'${if has_clock { " tabindex='0' role='group' aria-label='Noaptea ca un ceas. Săgețile merg de la o oprire la alta, Enter o arată din nou.'" } else { "" }}><canvas aria-hidden='true'></canvas>")
+    h.push("<div class='mid'><b data-big>${nea.verdict.short(m)}</b><span data-line>cu masca pe față</span></div><p class='unseen' aria-live='polite' data-said></p></div>")
+    h.push("<p class='hint'>${if has_clock { "Atinge o rază și îți spun ce a fost atunci." } else if m < 1 { "" } else { "Pentru noaptea asta știu cât ai purtat masca, dar nu și la ce oră." }}</p>")
+
+    // One figure is explained from the start: the first that needs a look.
+    let told: u64 = 3
+    for k in 0..now.lines.len() { if told == 3 && now.lines[k].state is .Watch { told = k } }
+    h.push("<ul class='three'>")
+    let why = ""
+    for k in 0..now.lines.len() {
+        let .Some(l) = now.lines.get_view(k) else { continue }
+        let mark = match l.state { .Good => ("good", "în regulă"), .Watch => ("watch", "de urmărit"), .Unknown => ("unknown", "nu se știe") }
+        let more = "${l.why}${if k == 2 && now.is_leaking { leak_when(c) } else { "" }}"
+        h.push("<li class='${mark.0}'><button aria-expanded='${told == k}' aria-controls='why' data-why='$more'><i aria-hidden='true'>")
+        if k == 0 { gauge(night.hours * 10.0, .Some(nea.verdict.WEAR_MINUTES.to_f64() / 6.0), mut h) }
+        else if k == 1 { dots(night.events, mut h) }
+        else { gauge(night.leaking ?? 0.0, .None, mut h) }
+        h.push("</i><b>${l.value}</b><span>${l.under}</span><span class='unseen'>${mark.1}</span></button></li>")
+        if told == k { why = more }
+    }
+    h.push("</ul><p id='why'${if told == 3 { " hidden" } else { "" }}>$why</p><section class='do'><h2>Ce poți face</h2><p>${now.advice}</p>")
+    if now.is_for_doctor { h.push("<a class='button go' href='/sheet?days=30${if v.is_sample { "&amp;data=sample" } else { "" }}'>Foaia pentru medic</a>") }
+    h.push("</section>")
+    week(r, start, end, i, v, mut h)
+    h.push("<footer><span>Aplicația îți explică cifrele aparatului. Nu pune diagnostic.</span><a href='/details?$to'>Vreau toate detaliile</a></footer>")
+}
+
+/// A bar filled up to `part` percent, with a line at the mark to reach.
+fn gauge(part: f64, mark: Option<f64>, mut h: str) {
+    h.push("<em><s style='width:${nea.num.round(std.num.min(part, 100.0), 1)}%'></s>")
+    if mark is .Some(x) { h.push("<u style='left:${nea.num.round(x, 1)}%'></u>") }
+    h.push("</em>")
+}
+
+/// Five dots, one for each stop in an hour. The fifth lights only at the limit, never by rounding.
+fn dots(events: Option<f64>, mut h: str) {
+    let n = if events is .Some(x) { if x >= nea.verdict.EVENTS { 5 } else { std.num.min((x + 0.5).floor().to_i64(), 4) } } else { 0 }
+    for k in 0i64..5 { h.push(if k < n { "<q class='on'></q>" } else { "<q></q>" }) }
+}
+
+/// The nights around the chosen one as small clocks. Each opens its own.
+fn week(r: nea.db.Rows, start: u64, end: u64, chosen: u64, v: View, mut h: str) {
+    h.push("<nav class='week' aria-label='Ultimele nopți'>")
+    for k in start..end {
+        let date = r.string(k, "sleep_date")
+        let m = nea.verdict.minutes(r.number(k, "usage_hours") ?? 0.0)
+        let all = nea.verdict.judge(told_of(r, k), before(r, k))
+        let is_watched = all.lines.view_of().any({ l => l.state is .Watch })
+        let day = DAYS_RO[weekday_of(date)]
+        h.push("<a href='${v.to("/", date, 0)}'${if k == chosen { " aria-current='true'" } else { "" }} aria-label='$day ${midnight_day(date)}, ${nea.verdict.length(m)}${if is_watched { ", de urmărit" } else { "" }}'>")
+        h.push("<canvas data-small='${k - start}'></canvas><b>${short_day(day)} ${midnight_day(date)}</b><span>${nea.verdict.short(m)}</span></a>")
+    }
+    h.push("</nav>")
+}
+
+/// `mie` of `miercuri`: the first three letters.
+fn short_day(day: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in day.chars() { if n < 3 { out.push_char(c) }; n += 1 }
+    out
+}
+
+fn midnight_day(date: str) -> i64 { std.time.civil_from_days(midnight(date) / 86400).day.to_i64() }
+
+/// What the picture of a night is drawn from, in minutes from the midnight that starts its date:
+/// when the mask was on, each stop, and the minutes in which much air got out.
+struct Course { parts: Vec<(i64, i64)>, stops: Vec<Stop>, leaks: Vec<(i64, i64)>, by_minute: bool, breaths: f64, knows_stops: bool, knows_air: bool }
+
+/// `kind` 0 is a stop, 1 a weakening. Bluetooth tells only the minute, and how many fell in it.
+@derive(Copy)
+struct Stop { at: f64, kind: i64, seconds: f64, count: i64 }
+
+fn course(mut db: bsqlite.Database, date: str, night: nea.verdict.Night) -> Course needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let c = Course { parts: [], stops: [], leaks: [], by_minute: false, breaths: 0.0, knows_stops: night.events is .Some(_), knows_air: night.leaking is .Some(_) }
+    let r = nea.db.Rows.of(nea.db.query(
+        mut db,
+        r#"SELECT s.id, s.start_time_ms, s.end_time_ms, s.source_type, s.resp_rate_median FROM daily_session_links l JOIN sessions s ON s.id = l.session_id
+           WHERE l.sleep_date = ? AND s.has_waveforms != 0 ORDER BY s.start_time_ms"#,
+        [nea.db.text(date)],
+    )?)
+    for k in 0..r.len() {
+        let id = r.whole(k, "id")
+        let from = r.whole(k, "start_time_ms")
+        // Minutes from the start of the date to the start of the recording.
+        let zero = (nea.clock.civil_of(from.div_floor(1000)) - midnight(date)).to_f64() / 60.0
+        let is_ble = r.string(k, "source_type") == "ble"
+        c.by_minute = c.by_minute || is_ble
+        if r.number(k, "resp_rate_median") is .Some(x) { c.breaths = x }
+        // Stretches with the blower stopped count as mask off, as in the hours of use.
+        let on = nea.db.query(mut db, "SELECT start_ms, end_ms FROM session_slices WHERE session_id = ? AND status = 1 ORDER BY start_ms", [nea.db.int(id)])?
+        for x in on.rows { c.parts.push(((zero + (nea.db.whole(x.vals[0]) - from).to_f64() / 60000.0).floor().to_i64(), (zero + (nea.db.whole(x.vals[1]) - from).to_f64() / 60000.0).ceil().to_i64())) }
+        let events = nea.db.query(mut db, "SELECT event_type, start_ms, duration_sec FROM respiratory_events WHERE session_id = ? AND counts_for_ahi = 1 ORDER BY start_ms", [nea.db.int(id)])?
+        for e in events.rows {
+            let kind = nea.db.string(e.vals[0])
+            let after = (nea.db.whole(e.vals[1]) - from).to_f64() / 60000.0
+            let s = Stop { at: nea.num.round(zero + if is_ble { after.floor() } else { after }, 2), kind: if kind == "OA" || kind == "CA" { 0 } else { 1 }, seconds: if is_ble { 0.0 } else { nea.db.number(e.vals[2]) ?? 0.0 }, count: 1 }
+            let last = c.stops.len()
+            if is_ble && last > 0 && c.stops[last - 1].at == s.at && c.stops[last - 1].kind == s.kind { c.stops[last - 1].count += 1 } else { c.stops.push(s) }
+        }
+        let leak = nea.db.query(mut db, "SELECT start_ms, sample_rate_hz, data_blob FROM waveform_chunks WHERE session_id = ? AND channel = 'leak_unintentional' AND resolution = 'raw' ORDER BY chunk_index", [nea.db.int(id)])?
+        for x in leak.rows {
+            let rate = nea.db.number(x.vals[1]) ?? 0.0
+            let .Blob(b) = x.vals[2] else { continue }
+            if rate <= 0.0 { continue }
+            let at = zero + (nea.db.whole(x.vals[0]) - from).to_f64() / 60000.0
+            let values = nea.wave.unpack(b)?
+            for i in 0..values.len() {
+                if values[i] == nea.wave.MISSING || values[i].to_f32() * 0.1f32 <= nea.session.LARGE_LEAK { continue }
+                let minute = (at + i.to_f64() / rate / 60.0).floor().to_i64()
+                let last = c.leaks.len()
+                if last > 0 && c.leaks[last - 1].0 == minute { c.leaks[last - 1].1 += 1 } else { c.leaks.push((minute, 1)) }
+            }
+        }
+        if is_ble { for i in 0..c.leaks.len() { if c.leaks[i].1 < 60 { c.leaks[i].1 = 60 } } }
+    }
+    c
+}
+
+fn Course.to_json(c: Course) -> str {
+    let w = nea.json.Writer.new()
+    w.open()
+    w.bool("byMinute", c.by_minute)
+    w.real("breaths", c.breaths)
+    w.bool("knowsStops", c.knows_stops)
+    w.bool("knowsAir", c.knows_air)
+    w.key("parts")
+    w.open_list()
+    for p in c.parts { w.open_list(); w.add_int(p.0); w.add_int(p.1); w.close_list() }
+    w.close_list()
+    w.key("stops")
+    w.open_list()
+    for s in c.stops { w.open_list(); w.add_real(s.at); w.add_int(s.kind); w.add_real(s.seconds); w.add_int(s.count); w.close_list() }
+    w.close_list()
+    // A minute, and how many of its seconds let much air out.
+    w.key("leaks")
+    w.open_list()
+    for l in c.leaks { w.open_list(); w.add_int(l.0); w.add_int(std.num.min(l.1, 60)); w.close_list() }
+    w.close_list()
+    w.close()
+    w.to_str()
+}
+
+/// When the mask let the air out, said in words.
+fn leak_when(c: Course) -> str {
+    if c.parts.len() == 0 { return "" }
+    let from = c.parts[0].0
+    let to = c.parts[c.parts.len() - 1].1
+    let large = [false for _ in 0..std.num.max(to - from, 1).to_u64()]
+    for l in c.leaks { if l.1 >= 20 && l.0 >= from && l.0 < to { large[(l.0 - from).to_u64()] = true } }
+    nea.verdict.when(large, 60, from.rem_floor(1440) * 60)
+}
+
+/// What stands here before any night is in.
+fn welcome(p: nea.report.Period, mut h: str) {
+    h.push("<h1>Adu prima noapte.</h1><p class='lead'>Apoi îți spun aici, pe înțeles, cum a fost.</p><ol>")
+    h.push("<li><button class='go' data-sync>Citește prin Bluetooth</button><p>Trezește aparatul și pornește Bluetooth-ul din meniul lui. Aplicația doar citește, nu schimbă nimic în aparat.</p></li>")
+    h.push("<li><button data-open='add'>Adaugă fișiere</button><p>Folderul de pe cardul SD sau un raport Access Lite.</p></li>")
+    h.push("<li><a class='button' href='/?data=sample'>Vezi un exemplu</a><p>Treizeci de nopți inventate.</p></li></ol><footer><span>Totul rămâne pe calculatorul ăsta.</span>")
+    if p.reports.len() > 0 { h.push("<a href='/details'>Vezi mediile din rapoarte</a>") }
+    h.push("</footer>")
+}

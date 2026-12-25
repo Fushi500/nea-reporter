@@ -1,0 +1,346 @@
+/// The sheet for a doctor: one period on paper. The figures first, then every night on one time
+/// line, the kinds of events, the settings, and a table of the nights.
+namespace nea.page
+
+/// What the sheet covers.
+pub struct Sheet {
+    pub is_sample: bool = false
+    /// The last so many days; 0 for everything there is. Dates, when given, go before it.
+    pub days: i64 = 30
+    pub start: Option<str> = .None
+    pub end: Option<str> = .None
+    pub has_notes: bool = false
+}
+
+/// The period a sheet covers. It never starts before the first recording: the days before it say
+/// nothing about how the device was used.
+pub fn covered(mut db: bsqlite.Database, s: Sheet) -> nea.report.Period needs { std.sys.Fs } fails { nea.db.Failure } {
+    if s.start is .Some(_) || s.end is .Some(_) { return nea.report.period(mut db, .None, s.start.clone(), s.end.clone())? }
+    let b = nea.db.query(mut db, "SELECT MIN(sleep_date), MAX(sleep_date) FROM daily_summaries", [])?
+    let first = nea.db.string(b.rows[0].vals[0])
+    let last = nea.db.string(b.rows[0].vals[1])
+    if s.days == 0 || last.len() == 0 { return nea.report.period(mut db, .None, .None, .None)? }
+    let from = midnight(last) / 86400 - s.days + 1
+    if from <= midnight(first) / 86400 { return nea.report.period(mut db, .None, .None, .None)? }
+    nea.report.period(mut db, .None, .Some(std.time.format_date(std.time.civil_from_days(from))), .None)?
+}
+
+fn Sheet.query(s: Sheet) -> str {
+    let out = if s.is_sample { "data=sample&amp;" } else { "" }
+    if s.start is .Some(d) { out.push("start=${nea.show.esc(d)}&amp;") }
+    if s.end is .Some(d) { out.push("end=${nea.show.esc(d)}&amp;") }
+    if s.start is .None && s.end is .None { out.push("days=${s.days}&amp;") }
+    out
+}
+
+pub fn draw_sheet(mut db: bsqlite.Database, s: Sheet) -> str needs { std.sys.Clock, std.sys.Fs } fails { nea.db.Failure } {
+    let p = covered(mut db, s)?
+    let h = ""
+    head("en", ["style.css", "sheet.css"], ["sheet.js"], "For the doctor", mut h)
+    h.push("<body class='paper'>")
+    bar(p, s, mut h)
+    h.push("<main><header><div><h1>${if p.nights.len() > 0 { "Therapy, ${nea.show.span(p.range.start, p.range.end)}" } else { "Therapy" }}</h1><p>")
+    if s.is_sample { h.push("<strong class='made-up'>Made-up nights</strong> ") }
+    machine(p, s, mut h)
+    h.push("</p></div><div class='who'>")
+    for f in [("name", "Name"), ("doctor", "Doctor")] { h.push("<p><span>${f.1}</span><b contenteditable='plaintext-only' role='textbox' aria-label='${f.1}' data-keep='${f.0}' data-hint='Write it here'></b></p>") }
+    h.push("</div></header>")
+    for w in p.warnings { h.push("<p class='warning' role='alert'>${nea.show.esc(w)}</p>") }
+    if p.nights.len() > 0 {
+        summary(p, mut h)
+        let parts = parts_between(mut db, p.nights)?
+        time_line(p, parts, mut h)
+        h.push("<div class='columns'>")
+        kinds(p, mut h)
+        levels(p, mut h)
+        settings(p, mut h)
+        h.push("</div>")
+        remarks(mut h)
+        let notes: std.Map<str, str> = std.Map.new()
+        if s.has_notes && !s.is_sample {
+            let r = nea.db.query(mut db, "SELECT sleep_date, note FROM night_notes WHERE sleep_date BETWEEN ? AND ? AND note != ''", [nea.db.text_opt(p.range.start), nea.db.text_opt(p.range.end)])?
+            for n in r.rows { let _ = notes.insert(nea.db.string(n.vals[0]), nea.db.string(n.vals[1])) }
+        }
+        nights_table(p.nights, parts, notes, mut h)
+        reports_table(p, mut h)
+        h.push("<footer>All figures are the device's own estimates. AHI counts apneas and hypopneas for each hour of use. The 95% level of leak and pressure is the one the night stayed at or below for 95% of the time; for several nights it is their average, weighed by hours of use. A dash means it was not recorded.</footer>")
+    } else if p.reports.len() > 0 { reports_table(p, mut h); remarks(mut h) }
+    else { h.push("<p>No nights in this period.</p>") }
+    h.push("</main></body></html>")
+    h
+}
+
+/// The choices above the sheet, which stay off the paper.
+fn bar(p: nea.report.Period, s: Sheet, mut h: str) {
+    let sample = if s.is_sample { "data=sample&amp;" } else { "" }
+    h.push("<form class='bar' action='/sheet'><a class='button' href='/details${if s.is_sample { "?data=sample" } else { "" }}'>Back to the nights</a>")
+    if s.is_sample { h.push("<input type='hidden' name='data' value='sample'>") }
+    if p.first is .Some(first) && p.last is .Some(last) {
+        let all = (midnight(last) - midnight(first)) / 86400 + 1
+        let is_dated = s.start is .Some(_) || s.end is .Some(_)
+        let keep = if s.has_notes { "&amp;notes=1" } else { "" }
+        if all > 30 { h.push("<div class='choice' role='group' aria-label='Period'>") }
+        for c in [(30i64, "30 nights"), (90, "90 nights"), (365, "A year"), (0, "All")] {
+            if c.0 >= all || all <= 30 { continue }
+            h.push("<a href='/sheet?${sample}days=${c.0}$keep'${if !is_dated && s.days == c.0 { " aria-current='true'" } else { "" }}>${c.1}</a>")
+        }
+        if all > 30 { h.push("</div>") }
+        h.push("<label>From <input type='date' name='start' min='$first' max='$last' value='${p.range.start ?? ""}'></label><label>to <input type='date' name='end' min='$first' max='$last' value='${p.range.end ?? ""}'></label><button>Show</button>")
+        if !s.is_sample { h.push("<label><input type='checkbox' name='notes' value='1'${if s.has_notes { " checked" } else { "" }}>With my notes</label>") }
+        if p.nights.len() > 0 { h.push("<a class='button end' href='/nights.csv?${s.query()}'>Save as table</a>") }
+    }
+    h.push("<button type='button' class='go' data-print>Print or save as PDF</button></form>")
+}
+
+fn machine(p: nea.report.Period, s: Sheet, mut h: str) {
+    let r = p.nights
+    let sources: Vec<str> = []
+    for i in 0..r.len() { nea.ble.note_date(mut sources, nea.show.source(r.string(i, "primary_source"))) }
+    let model = "Néa Auto"
+    let serial = ""
+    if p.device is .Some(d) {
+        if d.string(0, "model").len() > 0 { model = d.string(0, "model") }
+        if !s.is_sample && !d.string(0, "serial").contains("ACCESS-LITE") { serial = d.string(0, "serial") }
+    }
+    h.push("SEFAM ${nea.show.esc(model)}")
+    if serial.len() > 0 { h.push(", serial ${nea.show.esc(serial)}") }
+    if sources.len() > 0 { h.push(". Read from ") }
+    for i in 0..sources.len() { h.push("${if i == 0 { "" } else if i + 1 == sources.len() { " and " } else { ", " }}${nea.show.esc(sources[i])}") }
+}
+
+fn dash(x: Option<f64>, digits: u64) -> str { if x is .Some(_) { nea.show.num(x, digits) } else { "–" } }
+
+fn figure(name: str, value: str, unit: str, mut h: str) { h.push("<div><dt>$name</dt><dd><strong>$value</strong><small>$unit</small></dd></div>") }
+
+fn summary(p: nea.report.Period, mut h: str) {
+    let u = p.usage
+    let n = p.nights.len()
+    h.push("<dl class='sums'>")
+    figure("Nights used", "$n", "of ${p.range.days}", mut h)
+    figure("4 hours or more", "${u.long}", "nights, ${nea.show.plain(u.long_calendar_pct)}% of all", mut h)
+    figure("Average use", nea.show.hours_marked(u.mean), "on nights used", mut h)
+    figure("AHI", if p.nights_with_ahi > 0 { nea.show.num(.Some(p.events.total), 1) } else { "–" }, "events an hour", mut h)
+    figure("Leak", dash(p.mean("leak_unintentional_p95"), 1), "L/min, 95% level", mut h)
+    figure("Pressure", dash(p.mean("pressure_p95"), 1), "cmH₂O, 95% level", mut h)
+    h.push("</dl>")
+}
+
+/// Every recording of the nights in `r`, in order.
+fn parts_between(mut db: bsqlite.Database, r: nea.db.Rows) -> nea.db.Rows needs { std.sys.Fs } fails { nea.db.Failure } {
+    nea.db.Rows.of(nea.db.query(
+        mut db,
+        r#"SELECT l.sleep_date, s.start_time_ms, s.end_time_ms FROM daily_session_links l JOIN sessions s ON s.id = l.session_id
+           WHERE l.sleep_date BETWEEN ? AND ? AND s.has_waveforms != 0 ORDER BY l.sleep_date, s.start_time_ms"#,
+        [nea.db.text(r.string(0, "sleep_date")), nea.db.text(r.string(r.len() - 1, "sleep_date"))],
+    )?)
+}
+
+/// A night takes ten units across; the row's height is `tall` units.
+struct Row { days: i64, tall: i64, shapes: str, marks: str }
+
+fn Row.new(days: i64, tall: i64) -> Row { Row { days, tall, shapes: "", marks: "" } }
+
+/// A level written on the left, at `y` units from the top.
+fn Row.mark(mut r: Row, y: f64, text: str) {
+    r.marks.push("<i style='top:${nea.num.round(y * 100.0 / r.tall.to_f64(), 2)}%'>$text</i>")
+    r.shapes.push("<path class='rule' d='M-1.5 ${nea.num.round(y, 1)}H${r.days * 10 - 2}.5'/>")
+}
+
+fn Row.box(mut r: Row, class: str, day: i64, top: f64, tall: f64) {
+    r.shapes.push("<rect class='$class' x='${day * 10}' y='${nea.num.round(top, 1)}' width='7' height='${nea.num.round(tall, 1)}'/>")
+}
+
+fn Row.write(r: Row, class: str, name: str, unit: str, mut h: str) {
+    h.push("<div class='row $class'><div><b>$name</b><small>$unit</small></div><div class='marks'>${r.marks}</div><svg viewBox='-1.5 0 ${r.days * 10} ${r.tall}' preserveAspectRatio='none' aria-hidden='true'>${r.shapes}</svg></div>")
+}
+
+/// The nights side by side: when the mask was on, and what came of it.
+fn time_line(p: nea.report.Period, parts: nea.db.Rows, mut h: str) needs { std.sys.Clock } {
+    let r = p.nights
+    let days = p.range.days
+    let zero = midnight(p.range.start ?? "")
+    h.push("<section class='line' aria-label='Night by night'>")
+
+    // Hours, evening at the top. A nap by day makes the row taller.
+    let tops: Vec<(i64, f64, f64)> = []
+    let dusk = 21.0
+    let dawn = 32.0
+    for k in 0..parts.len() {
+        let date = midnight(parts.string(k, "sleep_date"))
+        let from = (nea.clock.civil_of(parts.whole(k, "start_time_ms").div_floor(1000)) - date).to_f64() / 3600.0
+        let to = from + (parts.whole(k, "end_time_ms") - parts.whole(k, "start_time_ms")).to_f64() / 3600000.0
+        tops.push(((date - zero) / 86400, from, to))
+        if from < dusk { dusk = from.floor() }
+        if to > dawn { dawn = to.ceil() }
+    }
+    let hours = Row.new(days, ((dawn - dusk) * 10.0).to_i64())
+    for t in dusk.to_i64()..dawn.to_i64() + 1 { if t % 3 == 0 { hours.mark((t.to_f64() - dusk) * 10.0, "${nea.clock.two(t % 24)}:00") } }
+    for t in tops { hours.box("on", t.0, (t.1 - dusk) * 10.0, (t.2 - t.1) * 10.0) }
+    hours.write("bed", "Mask on", "hour of the night", mut h)
+
+    // Events an hour: central on top of obstructive; grey where only the total is known.
+    let most = 6.0
+    for i in 0..r.len() { if r.whole(i, "has_ahi") != 0 { let x = r.number(i, "ahi") ?? 0.0; if x > most { most = x.ceil() } } }
+    let events = Row.new(days, 100)
+    let step = if most > 40.0 { 20.0 } else if most > 15.0 { 10.0 } else { 5.0 }
+    let y = 0.0
+    while y <= most { events.mark(100.0 - y * 100.0 / most, "${y.to_i64()}"); y += step }
+    for i in 0..r.len() {
+        if r.whole(i, "has_ahi") == 0 { continue }
+        let day = (midnight(r.string(i, "sleep_date")) - zero) / 86400
+        let all = (r.number(i, "ahi") ?? 0.0) * 100.0 / most
+        let central = r.whole(i, "ca_count") + r.whole(i, "ch_count")
+        let known = central + r.whole(i, "oa_count") + r.whole(i, "oh_count")
+        if r.whole(i, "has_waveforms") == 0 || known == 0 { events.box("x", day, 100.0 - all, all); continue }
+        let c = all * central.to_f64() / known.to_f64()
+        events.box("o", day, 100.0 - all + c, all - c)
+        events.box("c", day, 100.0 - all, c)
+    }
+    events.write("ahi", "AHI", "events an hour", mut h)
+    level(r, "leak_unintentional_p95", "Leak", "L/min, 95% level", days, zero, mut h)
+    level(r, "pressure_p95", "Pressure", "cmH₂O, 95% level", days, zero, mut h)
+
+    h.push("<div class='row axis'><div></div><div></div><div>")
+    let first = zero / 86400
+    let gap: i64 = if days <= 45 { 7 } else { 0 }
+    for d in 0..days {
+        let c = std.time.civil_from_days(first + d)
+        let is_first = c.day.to_i64() == 1
+        let at = nea.num.round((d.to_f64() + 0.35) * 100.0 / days.to_f64(), 2)
+        if gap > 0 { if d % gap == 0 { h.push("<i style='left:$at%'>${nea.show.date(std.time.format_date(c))}</i>") } }
+        else if is_first && (days <= 400 || c.month.to_i64() % 3 == 1) { h.push("<i style='left:$at%'>${nea.show.date(std.time.format_date(c))[..3]}</i>") }
+    }
+    h.push("</div></div><p class='key'><span class='o'>Obstructive</span><span class='c'>Central</span>")
+    if p.nights_with_ahi > p.nights_detailed { h.push("<span class='x'>Kind not known</span>") }
+    let without = r.len().to_i64() - nights_with_hours(r)
+    if without > 0 { h.push("<em>$without ${if without == 1 { "night has" } else { "nights have" }} totals only, without the hours.</em>") }
+    h.push("</p></section>")
+}
+
+fn nights_with_hours(r: nea.db.Rows) -> i64 {
+    let n: i64 = 0
+    for i in 0..r.len() { if r.whole(i, "has_waveforms") != 0 { n += 1 } }
+    n
+}
+
+/// A level for each night, on a scale that fits it.
+fn level(r: nea.db.Rows, column: str, name: str, unit: str, days: i64, zero: i64, mut h: str) {
+    let low = 1.0e9
+    let high = -1.0
+    for i in 0..r.len() { if r.number(i, column) is .Some(x) { if x < low { low = x }; if x > high { high = x } } }
+    if high < 0.0 { return }
+    low = (low - 0.5).floor()
+    high = (high + 0.5).ceil()
+    if low < 0.0 { low = 0.0 }
+    let row = Row.new(days, 100)
+    row.mark(0.0, "${high.to_i64()}")
+    row.mark(100.0, "${low.to_i64()}")
+    for i in 0..r.len() {
+        let .Some(x) = r.number(i, column) else { continue }
+        row.box("level", (midnight(r.string(i, "sleep_date")) - zero) / 86400, (high - x) * 92.0 / (high - low), 8.0)
+    }
+    row.write("small", name, unit, mut h)
+}
+
+fn line(name: str, value: str, mut h: str) { h.push("<tr><th>$name</th><td>$value</td></tr>") }
+
+fn kinds(p: nea.report.Period, mut h: str) {
+    if p.nights_detailed == 0 { return }
+    let e = p.events
+    let n = e.counts
+    h.push("<table><caption>Kinds of events</caption><thead><tr><td></td><th>count</th><th>an hour</th></tr></thead><tbody>")
+    let row = [("Obstructive apnea", n[0], "o"), ("Obstructive hypopnea", n[2], "o"), ("Central apnea", n[1], "c"), ("Central hypopnea", n[3], "c")]
+    for x in row { h.push("<tr class='${x.2}'><th>${x.0}</th><td>${x.1}</td><td>${nea.show.num(.Some(e.rate(x.1)), 2)}</td></tr>") }
+    let sums = [("All obstructive", n[0] + n[2], e.obstructive()), ("All central", n[1] + n[3], e.central()), ("Without central hypopnea", n[0] + n[1] + n[4] - n[3], e.without_ch())]
+    for x in sums { h.push("<tr class='sum'><th>${x.0}</th><td>${x.1}</td><td>${nea.show.num(.Some(x.2), 2)}</td></tr>") }
+    for x in [("Effort arousal", n[5]), ("Flow limitation", n[7]), ("Snoring", n[6])] { if x.1 > 0 { h.push("<tr class='x'><th>${x.0}</th><td>${x.1}</td><td>${nea.show.num(.Some(e.rate(x.1)), 2)}</td></tr>") } }
+    h.push("</tbody>")
+    if p.nights_detailed < p.nights.len().to_i64() { h.push("<tfoot><tr><td colspan='3'>Known for ${p.nights_detailed} of ${p.nights.len()} nights</td></tr></tfoot>") }
+    h.push("</table>")
+}
+
+fn levels(p: nea.report.Period, mut h: str) {
+    h.push("<table><caption>Pressure and leak</caption><thead><tr><td></td><th>middle</th><th>95%</th></tr></thead><tbody>")
+    for x in [("Pressure, cmH₂O", "pressure"), ("Leak, L/min", "leak_unintentional"), ("Leak with the vent, L/min", "leak_total"), ("Breathing in, cmH₂O", "ipap"), ("Breathing out, cmH₂O", "epap")] {
+        let middle = p.mean("${x.1}_median")
+        let high = p.mean("${x.1}_p95")
+        if middle is .None && high is .None { continue }
+        h.push("<tr><th>${x.0}</th><td>${dash(middle, 1)}</td><td>${dash(high, 1)}</td></tr>")
+    }
+    if p.pressure_min is .Some(_) { h.push("<tr><th>Lowest and highest pressure</th><td>${dash(p.pressure_min, 1)}</td><td>${dash(p.pressure_max, 1)}</td></tr>") }
+    if p.mean("large_leak_pct") is .Some(x) { h.push("<tr><th>Time in large leak</th><td colspan='2'>${nea.show.num(.Some(x), 2)}%</td></tr>") }
+    h.push("</tbody></table>")
+}
+
+fn whole_or(r: nea.db.Rows, name: str, unit: str) -> str { if r.cell(0, name).is_null() { "" } else { "${r.whole(0, name)}$unit" } }
+
+/// The settings of the last night, those that are known.
+fn settings(p: nea.report.Period, mut h: str) {
+    let .Some(s) = p.latest else { return }
+    let mode = s.string(0, "therapy_mode")
+    let pressure = if mode == "CPAP" { if s.number(0, "prescribed_pressure") is .Some(x) { nea.show.num(.Some(x), 1) } else { "" } }
+        else if s.number(0, "min_pressure") is .Some(low) && s.number(0, "max_pressure") is .Some(high) { "${nea.show.num(.Some(low), 1)} to ${nea.show.num(.Some(high), 1)}" } else { "" }
+    let ramp = whole_or(s, "ramp_minutes", " min")
+    if ramp.len() > 0 && s.number(0, "ramp_pressure") is .Some(x) { ramp.push(" from ${nea.show.num(.Some(x), 1)}") }
+    let known = [
+        ("Mode", nea.show.esc(mode)), ("Pressure, cmH₂O", pressure), ("Ramp", ramp), ("Comfort", whole_or(s, "comfort_level", "")),
+        ("Humidifier", whole_or(s, "humidifier_level", "")), ("Mask vent", whole_or(s, "mask_leak_setting", " L/min")), ("Tube", whole_or(s, "patient_circuit_mm", " mm")),
+    ]
+    if !known.any({ k => k.1.len() > 0 }) { return }
+    h.push("<table><caption>Settings on the last night</caption><tbody>")
+    for k in known { if k.1.len() > 0 { line(k.0, k.1, mut h) } }
+    for x in [("Breaths a minute", "resp_rate_median", 1u64), ("Air per breath, mL", "tidal_volume_median", 0), ("Air per minute, L", "minute_vent_median", 1)] {
+        if s.number(0, x.1) is .Some(v) { line(x.0, nea.show.num(.Some(v), x.2), mut h) }
+    }
+    h.push("</tbody></table>")
+}
+
+fn remarks(mut h: str) {
+    h.push("<section class='remarks'><h2>Questions and remarks</h2><div contenteditable='plaintext-only' role='textbox' aria-multiline='true' aria-label='Questions and remarks' data-keep='remarks' data-hint='What you want to ask or tell. It stays in this tab and goes on the paper.'></div></section>")
+}
+
+/// Averages of whole periods, from Access Lite reports. They stay apart from the nights.
+fn reports_table(p: nea.report.Period, mut h: str) {
+    let r = p.reports
+    if r.len() == 0 { return }
+    h.push("<table class='wide'><caption>Whole periods, from Access Lite reports</caption><thead><tr><td></td><th>use a night</th><th>AHI</th><th>pressure<small>middle or average</small></th><th>pressure<small>95%</small></th><th>leak<small>middle or average</small></th><th>leak<small>95%</small></th></tr></thead><tbody>")
+    for i in 0..r.len() {
+        h.push("<tr><th>${nea.show.span(r.cell(i, "start_date").as_str(), r.cell(i, "end_date").as_str())}</th><td>${if r.number(i, "usage_hours") is .Some(x) { nea.show.short_hours(x) } else { "–" }}</td><td>${dash(r.number(i, "ahi"), 1)}</td>")
+        for name in ["pressure_median", "pressure_p95", "leak_unintentional_median", "leak_unintentional_p95"] { h.push("<td>${dash(r.number(i, name), 1)}</td>") }
+        h.push("</tr>")
+    }
+    h.push("</tbody></table>")
+}
+
+fn nights_table(r: nea.db.Rows, parts: nea.db.Rows, notes: std.Map<str, str>, mut h: str) needs { std.sys.Clock } {
+    h.push("<table class='wide nights-table'><caption>The nights</caption><thead><tr><td></td><th>mask on</th><th>hours</th><th>AHI</th><th>obstr.<small>apnea</small></th><th>obstr.<small>hypopnea</small></th><th>central<small>apnea</small></th><th>central<small>hypopnea</small></th><th>leak<small>95%</small></th><th>large leak<small>of the night</small></th><th>pressure<small>95%</small></th></tr></thead>")
+    let k = parts.len()
+    let month = ""
+    for step in 0..r.len() {
+        let i = r.len() - 1 - step
+        let date = r.string(i, "sleep_date")
+        if date[..7] != month[..] {
+            if month.len() > 0 { h.push("</tbody>") }
+            month = date[..7].clone()
+            let (hours, ahi) = month_of(r, i)
+            h.push("<tbody><tr class='month'><th>${nea.show.month(date)}</th><td>average</td><td>${nea.show.short_hours(hours)}</td><td>${dash(ahi, 1)}</td><td colspan='7'></td></tr>")
+        }
+        let last: i64 = 0
+        let first: i64 = 0
+        let n: u64 = 0
+        while k > 0 && parts.string(k - 1, "sleep_date") >= date {
+            k -= 1
+            if n == 0 { last = parts.whole(k, "end_time_ms") }
+            first = parts.whole(k, "start_time_ms")
+            n += 1
+        }
+        let has_ahi = r.whole(i, "has_ahi") != 0
+        let is_detailed = has_ahi && r.whole(i, "has_waveforms") != 0
+        h.push("<tr><th>${nea.show.weekday(date)}</th><td>${if n > 0 { "${nea.show.clock(first)} to ${nea.show.clock(last)}" } else { "–" }}${if n > 1 { ", $n parts" } else { "" }}</td>")
+        h.push("<td>${nea.show.short_hours(r.number(i, "usage_hours") ?? 0.0)}</td><td>${if has_ahi { dash(r.number(i, "ahi"), 1) } else { "–" }}</td>")
+        for e in ["oa", "oh", "ca", "ch"] { h.push("<td>${if is_detailed { "${r.whole(i, "${e}_count")}" } else { "–" }}</td>") }
+        h.push("<td>${dash(r.number(i, "leak_unintentional_p95"), 1)}</td><td>${if r.whole(i, "has_large_leak") != 0 { "${nea.show.num(r.number(i, "large_leak_pct"), 1)}%" } else { "–" }}</td><td>${dash(r.number(i, "pressure_p95"), 1)}</td></tr>")
+        if notes.get_view(date) is .Some(note) { h.push("<tr class='noted'><td></td><td colspan='10'>${nea.show.esc(note)}</td></tr>") }
+    }
+    h.push("</tbody></table>")
+}

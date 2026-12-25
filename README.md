@@ -16,6 +16,18 @@ Open [Néa Reporter](http://127.0.0.1:8765). The first launch installs dependenc
 
 On Linux with a systemd user session, `./start --install-desktop` adds **Néa Reporter** to your app launcher. Opening the shortcut starts the local server on demand. You can also use `./start --background` to start it without opening a window. Stop the background server with `systemctl --user stop nea-reporter`. The shortcut references this checkout, so rerun the installer if you move it.
 
+## The Blood version
+
+[`blood/`](blood) holds the same reporter as one small program, written in [Blood](blood/workspace.blood), with no Python, Node or React. It gives the same numbers: `blood/parity.py` compares both on generated recordings. The Python version stays and works as before.
+
+```bash
+cd blood
+./dev.sh build          # or ./dev.sh app on a Mac, for a program to double-click
+./build/nea             # opens the page in the browser and leaves it running; ./build/nea stop ends it
+```
+
+It opens on a plain screen in Romanian that shows the night as a clock. The detailed screen, the doctor's sheet and the CSV export are in English. Bluetooth works only on a Mac here. It keeps its own database, apart from `data/`. `./build/nea import FOLDER` reads a card, and `./build/nea csv FOLDER` writes everything as tables. Blood is an early language, so the version is pinned.
+
 ## Bring in recordings
 
 An empty database opens a read-only **Sample data** view. These 30 generated nights live in a separate temporary database. Select the × beside the label to see the empty library, or import your recordings directly from the sample view.

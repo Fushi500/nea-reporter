@@ -26,7 +26,7 @@ cd blood
 ./build/nea             # opens the page in the browser and leaves it running; ./build/nea stop ends it
 ```
 
-It opens on a plain screen in Romanian that shows the night as a clock. The detailed screen, the doctor's sheet and the CSV export are in English. Bluetooth works only on a Mac here. It keeps its own database, apart from `data/`. `./build/nea import FOLDER` reads a card, and `./build/nea csv FOLDER` writes everything as tables. Blood is an early language, so the version is pinned.
+It opens on a plain screen in Romanian that shows the night as a clock. The doctor's sheet is in Romanian too; the detailed screen and the CSV export are in English. The address is `http://127.0.0.1:8766`, one above the Python version's. Bluetooth works only on a Mac here. It keeps its own database, apart from `data/`. `./build/nea import FOLDER` reads a card, and `./build/nea csv FOLDER` writes everything as tables. Blood is an early language, so the version is pinned.
 
 ## Bring in recordings
 

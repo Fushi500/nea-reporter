@@ -40,7 +40,8 @@ fn read_options() -> Options needs { std.sys.Env } fails { nea.db.Failure } {
         }
     }
     let home = data_folder()
-    if o.port == 0 { o.port = std.num.parse_u16(std.sys.Env.var_non_empty("NEA_PORT") ?? "8765") catch { _ => fail .Said { why: "NEA_PORT needs a number." } } }
+    // One above the Python version's, so that both can be open.
+    if o.port == 0 { o.port = std.num.parse_u16(std.sys.Env.var_non_empty("NEA_PORT") ?? "8766") catch { _ => fail .Said { why: "NEA_PORT needs a number." } } }
     if o.sample.len() == 0 { o.sample = nea.sd.sample_path("${std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "${std.sys.Env.var_non_empty("HOME") ?? "."}/.cache"}/nea-reporter") }
     if o.db.len() == 0 { o.db = std.sys.Env.var_non_empty("NEA_DB_PATH") ?? "$home/nea.sqlite" }
     if o.raw_dir.len() == 0 { o.raw_dir = std.sys.Env.var_non_empty("NEA_RAW_DIR") ?? "$home/raw" }

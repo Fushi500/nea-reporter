@@ -14,7 +14,8 @@ export TMPDIR="$PWD/.blood/tmp"; mkdir -p "$TMPDIR"
 # Blood can't read a file into a program, so the page's files go in as text it can.
 assets() {
     local out=app/src/assets.blood version
-    version=$(cat app/web/* | openssl dgst -sha256 -r | cut -c1-12)
+    # The version covers the program too: a newer one on the same port replaces the one that runs.
+    version=$(cat app/web/* $(ls app/src/*.blood mac/src/* | grep -v assets.blood) | openssl dgst -sha256 -r | cut -c1-12)
     if grep -qs "\"$version\"" "$out"; then return; fi
     {
         echo '/// Made by dev.sh from the files in app/web. Do not edit.'

@@ -23,7 +23,9 @@
   function raysOf(course, step) {
     const rays = [];
     for (const [from, to] of course.parts) for (let m = from; m < to; m += step) rays.push({ at: m, end: Math.min(m + step, to), stops: [], air: 0 });
-    const find = (m) => rays.find((r) => m >= r.at && m < r.end);
+    // A recording may tell of a stop just outside the minutes the blower ran: it goes to the nearest ray.
+    const off = (r, m) => (m < r.at ? r.at - m : m >= r.end ? m - r.end + 0.01 : 0);
+    const find = (m) => rays.find((r) => !off(r, m)) ?? rays.filter((r) => off(r, m) < 5).sort((p, q) => off(p, m) - off(q, m))[0];
     for (const [at, kind, seconds, n] of course.stops) find(at)?.stops.push({ at, kind, seconds, n });
     for (const [at, seconds] of course.leaks) { const r = find(at); if (r) r.air = Math.max(r.air, seconds / 60); }
     return rays;
@@ -71,15 +73,17 @@
 
   // The large one. `host` holds a canvas and the words in its middle.
   function open(host, course) {
-    const canvas = host.querySelector("canvas"), big = host.querySelector("[data-big]"), line = host.querySelector("[data-line]");
+    const canvas = host.querySelector("canvas"), big = host.querySelector("[data-big]"), line = host.querySelector("[data-line]"), said = host.querySelector("[data-said]");
     const rest = [big.textContent, line.textContent];
     const [first, last] = spanOf(course), round = roundOf(course);
     const still = matchMedia("(prefers-reduced-motion: reduce)");
     const angleOf = (m) => (m / round) * TAU - Math.PI / 2;
     let rays = [], width = 2, frame = 0, before = 0, clock = 0, plan = null, chosen = null, puffs = [], phase = 0, orb = 0.8, flash = 0, held = 1;
 
+    let laid = 0;
     function lay() {
-      const half = canvas.clientWidth / 2, gap = (half * 0.58 * TAU) / round;
+      laid = canvas.clientWidth;
+      const half = laid / 2, gap = (half * 0.58 * TAU) / round;
       const step = [1, 2, 3, 4, 5, 6, 8, 10].find((n) => n * gap >= 3.1) ?? 12;
       width = Math.min(step * gap * 0.55, 3.4);
       rays = raysOf(course, step);
@@ -124,7 +128,7 @@
       // The hours, where a clock has them.
       ctx.fillStyle = "#b9b6c9"; ctx.font = `600 ${Math.max(11, half * 0.056)}px system-ui, sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
       const every = round === 1440 ? 180 : 60;
-      for (let m = Math.ceil((first - 30) / every) * every; m <= last + 30; m += every) ctx.fillText(((m / 60) % 24 + 24) % 24, Math.cos(angleOf(m)) * half * 0.95, Math.sin(angleOf(m)) * half * 0.95);
+      if (rays.length) for (let m = Math.ceil((first - 30) / every) * every; m <= last + 30; m += every) ctx.fillText(((m / 60) % 24 + 24) % 24, Math.cos(angleOf(m)) * half * 0.95, Math.sin(angleOf(m)) * half * 0.95);
       for (const p of puffs) {
         ctx.globalAlpha = Math.max(0, 1 - p.age / p.life) * 0.8; ctx.fillStyle = AIR;
         ctx.beginPath(); ctx.arc(Math.cos(p.angle) * p.far, Math.sin(p.angle) * p.far, p.size, 0, TAU); ctx.fill();
@@ -141,19 +145,24 @@
       for (let k = 0; k < n; k++) puffs.push({ angle: angleOf(r.at) + (Math.random() - 0.3) * 0.05, far: half * 0.82, drift: (Math.random() - 0.2) * 0.12, speed: half * (0.1 + Math.random() * 0.12), size: half * (0.006 + Math.random() * 0.01), age: 0, life: 0.9 + Math.random() * 0.7 });
     }
 
-    // What the middle does for a touched moment: breathe, and stop as long as the breath did.
+    // What the middle does for a touched moment: breathe as often as that night, and stop as long as
+    // the breath did. Where the recording doesn't tell how long, the ring only flashes.
     function act(dt) {
-      const a = chosen;
+      const a = chosen, pace = course.breaths ? 60 / course.breaths : 0;
       a.t += dt;
-      const pace = 60 / (course.breaths || 15);
-      const breath = (t) => 0.8 + 0.2 * Math.sin((t / pace) * TAU - Math.PI / 2) * a.depth;
-      if (!a.stop) { orb = breath(a.t); if (a.air) puff(a.ray, Math.random() < 0.35 ? 1 : 0); return a.t < pace * 2; }
-      const hold = a.stop.seconds || 3;
-      if (a.stop.kind === 1) { a.depth = a.t < pace ? 1 : a.t < pace * 3 ? 0.3 : 1; orb = breath(a.t); return a.t < pace * 4; }
-      if (a.t < pace) orb = breath(a.t);
-      else if (a.t < pace + hold) { orb = 0.6; flash = 0.9; held = (a.t - pace) / hold; if (a.stop.seconds) big.textContent = `${Math.min(Math.floor(a.t - pace) + 1, Math.round(hold))} s`; }
-      else { flash = 0; orb = breath(a.t - pace - hold); if (big.textContent !== time(a.at)) big.textContent = time(a.at); }
-      return a.t < pace * 2 + hold;
+      if (a.air && a.t < 2.5) puff(a.ray, Math.random() < 0.35 ? 1 : 0);
+      if (a.stop && !a.stop.seconds) { flash = Math.max(0, 1 - a.t / 1.2); return a.t < 1.2; }
+      if (!pace) return a.air && a.t < 2.5;
+      const breath = (t) => 0.8 + 0.2 * Math.sin((t / pace) * TAU - Math.PI / 2);
+      if (!a.stop) { orb = breath(a.t); return a.t < pace * 2; }
+      const hold = a.stop.seconds, during = a.t - pace;
+      if (during < 0) orb = breath(a.t);
+      else if (during < hold) {
+        orb = a.stop.kind === 0 ? 0.6 : 0.66 + 0.06 * Math.sin((during / pace) * TAU - Math.PI / 2);
+        flash = 0.9; held = during / hold;
+        big.textContent = `${Math.min(Math.floor(during) + 1, Math.round(hold))} s`;
+      } else { flash = 0; orb = breath(during - hold); big.textContent = time(a.at); }
+      return during < hold + pace;
     }
 
     function tick(now) {
@@ -194,18 +203,20 @@
         if (stop.seconds) return `Aici ${what} ${count(Math.round(stop.seconds), "o secundă", "secunde")}.`;
         return `Aici ${what}${stop.n > 1 ? ` de ${count(stop.n, "", "ori")}` : ""}.`;
       }
-      return r.air > 0.15 ? "Aici masca scăpa aer." : "Aici respirai liniștit.";
+      if (r.air > 0.15) return "Aici masca scăpa aer.";
+      return course.knowsStops ? "Aici ai respirat fără opriri." : "Aici aveai masca pe față.";
     }
     function choose(r, stop) {
       plan = null; puffs = []; flash = 0; held = 1;
       const at = stop?.at ?? (r.at + r.end) / 2;
-      chosen = { ray: r, at, stop, air: !stop && r.air > 0.15, t: 0, depth: 1 };
+      chosen = { ray: r, at, stop, air: !stop && r.air > 0.15, t: 0 };
       say(time(at), wordsFor(r, stop));
+      said.textContent = `${time(at)}. ${wordsFor(r, stop)}`;
       if (still.matches) { orb = 0.9; paint(clock, at); } else wake();
     }
     const special = () => rays.filter((r, i) => r.stops.length || (r.air > 0.15 && !(rays[i - 1]?.air > 0.15)));
 
-    canvas.addEventListener("pointerdown", (e) => {
+    canvas.addEventListener("click", (e) => {
       const b = canvas.getBoundingClientRect(), x = e.clientX - b.left - b.width / 2, y = e.clientY - b.top - b.height / 2, far = Math.hypot(x, y) / (b.width / 2);
       if (far < 0.42 || far > 1.05) return play();
       const a = (Math.atan2(y, x) + Math.PI / 2 + TAU) % TAU;
@@ -225,7 +236,13 @@
       const r = way > 0 ? all.find((x) => x.at > at) : all.findLast((x) => x.at < at);
       if (r) choose(r, r.stops[0]);
     });
-    new ResizeObserver(() => { lay(); if (!frame) paint(clock, chosen?.at ?? null); }).observe(canvas);
+    new ResizeObserver(() => {
+      if (canvas.clientWidth === laid) return;
+      const hand = plan ? minuteAt(clock) : 0;
+      lay();
+      if (plan) for (const r of rays) if (r.at <= hand) plan.born.set(r, -1);
+      if (!frame) paint(clock, chosen?.at ?? null);
+    }).observe(canvas);
     lay();
     play();
     return { play };

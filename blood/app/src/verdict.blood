@@ -27,7 +27,8 @@ pub struct Night {
 
 pub enum State { Good, Watch, Unknown }
 
-pub struct Line { pub state: State, pub name: str, pub value: str, pub why: str }
+/// `value` is the figure, `under` the few words below it, `why` the explanation for who asks.
+pub struct Line { pub state: State, pub value: str, pub under: str, pub why: str }
 
 pub struct Verdict {
     pub title: str = ""
@@ -63,14 +64,17 @@ fn about(m: i64) -> str {
     if halves == 1 { "o jumătate de oră" } else if halves % 2 == 1 { "$hours și jumătate" } else { hours }
 }
 
+/// `6h 30`, or `57 de min` under an hour.
+pub fn short(m: i64) -> str { if m < 60 { count(m, "un minut", "min") } else { "${m / 60}h ${nea.clock.two(m % 60)}" } }
+
 fn round(x: f64) -> i64 { (x + 0.5).floor().to_i64() }
 
-/// `2 opriri pe oră`. Rounding never carries a figure over the limit or back under it.
+/// `2 opriri`, in an hour. Rounding never carries a figure over the limit or back under it.
 fn rate(x: f64) -> str {
     if x < 0.05 { return "nicio oprire" }
-    if x < 0.95 { return "sub o oprire pe oră" }
-    if x < EVENTS && round(x) >= EVENTS.to_i64() { return "aproape ${EVENTS.to_i64()} opriri pe oră" }
-    "${count(round(x), "o oprire", "opriri")} pe oră"
+    if x < 0.95 { return "sub o oprire" }
+    if x < EVENTS && round(x) >= EVENTS.to_i64() { return "aproape ${EVENTS.to_i64()} opriri" }
+    count(round(x), "o oprire", "opriri")
 }
 
 fn median(xs: [f64]) -> Option<f64> {
@@ -100,12 +104,11 @@ fn wear(m: i64, before: [Night]) -> Line {
             else { "Cam ca de obicei. " }
     }
     let is_good = m >= WEAR_MINUTES
-    Line { state: if is_good { .Good } else { .Watch }, name: "Cât ai purtat masca", value: length(m), why: "$how${if is_good { "Bine e să treci de 4 ore în fiecare noapte." } else { "Bine e să ajungi la cel puțin 4 ore." }}" }
+    Line { state: if is_good { .Good } else { .Watch }, value: short(m), under: "cu masca, bine e peste 4 ore", why: "$how${if is_good { "Bine e să treci de 4 ore în fiecare noapte." } else { "Bine e să ajungi la cel puțin 4 ore." }}" }
 }
 
 fn breathing(night: Night, before: [Night]) -> Line {
-    let name = "Cum ai respirat"
-    let .Some(x) = night.events else { return Line { state: .Unknown, name, value: "nu se știe", why: "Aparatul nu a dat cifra asta pentru noaptea aleasă." } }
+    let .Some(x) = night.events else { return Line { state: .Unknown, value: "nu se știe", under: "cum ai respirat", why: "Aparatul nu a dat cifra asta pentru noaptea aleasă." } }
     let known: Vec<f64> = []
     for b in before { if b.events is .Some(e) { known.push(e) } }
     let how = if x < 0.95 { "Respirația aproape că nu s-a oprit și nu a slăbit." } else { "Respirația s-a oprit sau a slăbit cam ${if round(x) == 1 { "o dată" } else { "de ${count(round(x), "", "ori")}" }} pe oră." }
@@ -114,12 +117,11 @@ fn breathing(night: Night, before: [Night]) -> Line {
         let gap = x - u
         if gap >= 1.5 || gap <= -1.5 { usual = " De obicei sunt ${if u < 0.95 { "sub una" } else { "cam ${round(u)}" }}." }
     }
-    Line { state: if x < EVENTS { .Good } else { .Watch }, name, value: rate(x), why: "$how$usual ${if x < EVENTS { "Sub 5 e în regulă." } else { "În regulă ar fi sub 5." }}" }
+    Line { state: if x < EVENTS { .Good } else { .Watch }, value: rate(x), under: "pe oră, bine e sub 5", why: "$how$usual ${if x < EVENTS { "Sub 5 e în regulă." } else { "În regulă ar fi sub 5." }}" }
 }
 
 fn mask(night: Night, before: [Night]) -> Line {
-    let name = "Masca pe față"
-    let .Some(m) = leak_minutes(night) else { return Line { state: .Unknown, name, value: "nu se știe", why: "Aparatul nu a spus cât aer a scăpat pe lângă mască." } }
+    let .Some(m) = leak_minutes(night) else { return Line { state: .Unknown, value: "nu se știe", under: "cât aer a scăpat", why: "Aparatul nu a spus cât aer a scăpat pe lângă mască." } }
     let known: Vec<f64> = []
     for b in before { if leak_minutes(b) is .Some(k) { known.push(k.to_f64()) } }
     let usual = median(known)
@@ -127,11 +129,11 @@ fn mask(night: Night, before: [Night]) -> Line {
     let is_more = false
     if usual is .Some(u) { is_more = m >= LEAK_MORE_MINUTES && m.to_f64() >= u * 3.0 }
     if !is_much && !is_more {
-        return Line { state: .Good, name, value: "a stat bine", why: if m < 1 { "Aproape deloc aer scăpat pe lângă mască." } else { "A scăpat mult aer doar ${length(m)}." } }
+        return Line { state: .Good, value: "a stat bine", under: if m < 1 { "masca, fără aer scăpat" } else { "masca, aproape tot timpul" }, why: if m < 1 { "Aproape deloc aer scăpat pe lângă mască." } else { "A scăpat mult aer doar ${length(m)}." } }
     }
     let how = ""
     if usual is .Some(u) { how = if u < 1.0 { " De obicei nu scapă aproape deloc." } else if is_more || m.to_f64() > u * 1.5 { " De obicei scapă cam ${length(round(u))}." } else { " Cam așa e de obicei la tine." } }
-    Line { state: .Watch, name, value: "a scăpat aer ${length(m)}", why: "Atât timp a ieșit mult aer pe lângă mască.$how" }
+    Line { state: .Watch, value: short(m), under: "masca a scăpat aer", why: "Atât timp a ieșit mult aer pe lângă mască.$how" }
 }
 
 const REFIT: str = "Diseară potrivește masca stând întins, cu aparatul pornit. Dacă se repetă câteva nopți, verifică perna măștii."
@@ -217,10 +219,10 @@ test "the limits themselves" {
 }
 
 test "rounding doesn't contradict the limit" {
-    assert judge(told(7.0, 4.7, 0.0), []).lines[1].value == "aproape 5 opriri pe oră"
-    assert judge(told(7.0, 5.2, 0.0), []).lines[1].value == "5 opriri pe oră"
+    assert judge(told(7.0, 4.7, 0.0), []).lines[1].value == "aproape 5 opriri"
+    assert judge(told(7.0, 5.2, 0.0), []).lines[1].value == "5 opriri"
     assert judge(told(7.0, 5.2, 0.0), []).lines[1].state is .Watch
-    assert judge(told(7.0, 1.2, 0.0), []).lines[1].value == "o oprire pe oră"
+    assert judge(told(7.0, 1.2, 0.0), []).lines[1].value == "o oprire"
     assert judge(told(7.0, 0.0, 0.0), []).lines[1].value == "nicio oprire"
 }
 
@@ -257,7 +259,7 @@ test "troubles together are all told" {
 }
 
 test "numbers read as Romanian" {
-    assert length(430) == "7 ore și 10 min"
+    assert length(430) == "7 ore și 10 min" && short(430) == "7h 10" && short(57) == "57 de min" && short(485) == "8h 05"
     assert length(60) == "o oră" && length(61) == "o oră și 1 min" && length(45) == "45 de min" && length(0) == "0 min"
     assert count(20, "", "nopți") == "20 de nopți" && count(119, "", "nopți") == "119 nopți" && count(100, "", "nopți") == "100 de nopți"
     assert about(424) == "7 ore" && about(445) == "7 ore și jumătate"
